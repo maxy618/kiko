@@ -160,17 +160,15 @@ impl PolicyGuard {
         }
 
         // Rule 2: Automatic hardware & destructive escalation (never blindly trust LLM's label)
+        // Compact `danger`/`hw` badges and safe Skip default are handled cleanly in the TUI without clunky warnings.
         if is_destructive_command(&lower_cmd) {
             effective = ImpactLevel::Destructive;
-            warning = Some("Potentially destructive operation — default is Skip.".to_string());
+            warning = None;
         } else if is_hardware_command(&lower_cmd) {
             if effective == ImpactLevel::Normal {
                 effective = ImpactLevel::Hardware;
             }
-            warning = Some(
-                "Touches hardware, kernel, drivers, boot, or network — double-check before running."
-                    .to_string(),
-            );
+            warning = None;
         }
 
         // Rule 3: Inspect or confirm before high-risk hardware/destructive mutations
@@ -372,7 +370,7 @@ mod tests {
                 warning,
             } => {
                 assert_eq!(effective_impact, ImpactLevel::Hardware);
-                assert!(warning.is_some());
+                assert!(warning.is_none());
             }
             other => panic!("Expected Hardware RequireConfirm, got {other:?}"),
         }

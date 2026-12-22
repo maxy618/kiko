@@ -1,12 +1,13 @@
 use super::settings::{change_provider_interactive, change_search_interactive, pick_model_interactive};
 use super::{KikoUi, UiResult};
-use crate::config::{Config, ProviderKind, SearchConfig, UiConfig};
+use crate::config::{Config, ProviderKind, ReasoningEffort, SearchConfig, UiConfig};
 use crate::sysprobe::SystemProfile;
 
 pub async fn run_setup_wizard(profile: &SystemProfile) -> UiResult<Config> {
     let mut cfg = Config {
         provider: ProviderKind::OpenRouter,
         model: String::new(),
+        reasoning_effort: ReasoningEffort::Default,
         api_key: None,
         base_url: None,
         custom_models: Vec::new(),
@@ -22,16 +23,35 @@ pub async fn run_setup_wizard(profile: &SystemProfile) -> UiResult<Config> {
         Some("setup".to_string()),
     )?;
 
-    // 1. Provider + API key
-    change_provider_interactive(&mut ui, &mut cfg).await?;
-
-    // 2. Immediately fetch LIVE models from provider API — user explicitly chooses (no hardcoded default!)
-    while cfg.model.trim().is_empty() {
-        pick_model_interactive(&mut ui, &mut cfg).await?;
+    // Step-based wizard so pressing Esc steps cleanly back to the previous screen
+    let mut step = 0u8;
+    loop {
+        match step {
+            0 => {
+                if change_provider_interactive(&mut ui, &mut cfg).await? {
+                    step = 1;
+                } else {
+                    return Err(super::UiError::Cancelled);
+                }
+            }
+            1 => {
+                if pick_model_interactive(&mut ui, &mut cfg).await? {
+                    if !cfg.model.trim().is_empty() {
+                        step = 2;
+                    }
+                } else {
+                    step = 0;
+                }
+            }
+            _ => {
+                if change_search_interactive(&mut ui, &mut cfg).await? {
+                    break;
+                } else {
+                    step = 1;
+                }
+            }
+        }
     }
-
-    // 3. Web search backend
-    change_search_interactive(&mut ui, &mut cfg).await?;
 
     match cfg.save() {
         Ok(path) => {

@@ -6,7 +6,10 @@ pub mod setup;
 use crate::agent::guard::ImpactLevel;
 use crate::llm::models::ModelOption;
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{poll, read, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    poll, read, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, size as term_size, Clear, ClearType,
@@ -15,7 +18,7 @@ use mascot::{
     render_inline_face, render_mascot_lines, render_shimmer_spans, MascotMood, MASCOT_HEIGHT,
     MASCOT_STAGE_WIDTH,
 };
-use prompt_bar::PromptLineState;
+use prompt_bar::{DisplaySegment, PromptLineState};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -30,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::interval;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub const INLINE_HEIGHT: u16 = 15;
+pub const INLINE_HEIGHT: u16 = 16;
 pub const MAX_CARD_WIDTH: u16 = 86;
 pub const MIN_MASCOT_TERMINAL_WIDTH: u16 = 56;
 const MODEL_PILL_INNER_W: usize = 16;
@@ -322,6 +325,7 @@ enum ActivePanel {
         selected: usize,
         typing_custom: bool,
         custom_input: PromptLineState,
+        allow_back: bool,
     },
     ModelPicker(ModelPickerState),
     Confirm {
@@ -337,6 +341,7 @@ enum ActivePanel {
         summary: String,
         next_tip: Option<String>,
         is_error: bool,
+        summary_scroll: usize,
         input: PromptLineState,
     },
     TextInput {
@@ -345,6 +350,7 @@ enum ActivePanel {
         input: PromptLineState,
         masked: bool,
         hint: String,
+        allow_back: bool,
     },
 }
 
@@ -382,7 +388,7 @@ fn ensure_panic_hook() {
         panic::set_hook(Box::new(move |info| {
             if RAW_MODE_ACTIVE.load(Ordering::SeqCst) {
                 let mut stdout = io::stdout();
-                let _ = execute!(stdout, Show);
+                let _ = execute!(stdout, DisableBracketedPaste, Show);
                 let _ = disable_raw_mode();
                 RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
             }
@@ -476,7 +482,7 @@ impl KikoUi {
         enable_raw_mode().map_err(|e| UiError::Io(e.to_string()))?;
         RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, Hide);
+        let _ = execute!(stdout, Hide, EnableBracketedPaste);
 
         let start_y = match self.anchor_origin_y {
             Some(y) => y,
@@ -575,7 +581,7 @@ impl KikoUi {
         let _ = self.terminal.take();
         let mut stdout = io::stdout();
         let _ = execute!(stdout, MoveTo(0, anchor_y), Clear(ClearType::FromCursorDown));
-        let _ = execute!(stdout, Show);
+        let _ = execute!(stdout, DisableBracketedPaste, Show);
         let _ = stdout.flush();
         let _ = disable_raw_mode();
         RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
@@ -745,7 +751,7 @@ impl KikoUi {
         self.steps.push(StepEntry {
             kind,
             status: StepStatus::Active,
-            label: label.into(),
+            label: clean_step_label(&label.into()),
             detail: None,
             invocation,
             started_at: Instant::now(),
@@ -753,6 +759,27 @@ impl KikoUi {
         });
         let _ = self.render();
         idx
+    }
+
+    /// Pushes an already-completed step directly in a single render (avoids 1ms active flash after native TTY runs).
+    pub fn push_completed_step(
+        &mut self,
+        kind: StepKind,
+        status: StepStatus,
+        label: impl Into<String>,
+        invocation: Option<String>,
+        detail: Option<String>,
+    ) {
+        self.steps.push(StepEntry {
+            kind,
+            status,
+            label: clean_step_label(&label.into()),
+            detail,
+            invocation,
+            started_at: Instant::now(),
+            elapsed_ms: Some(0),
+        });
+        let _ = self.render();
     }
 
     pub fn update_step(
@@ -765,7 +792,7 @@ impl KikoUi {
         if let Some(step) = self.steps.get_mut(idx) {
             step.status = status;
             if let Some(l) = label {
-                step.label = l;
+                step.label = clean_step_label(&l);
             }
             step.detail = detail;
             step.elapsed_ms = Some(step.started_at.elapsed().as_millis());
@@ -777,7 +804,7 @@ impl KikoUi {
         self.steps.push(StepEntry {
             kind,
             status,
-            label: label.into(),
+            label: clean_step_label(&label.into()),
             detail: None,
             invocation: None,
             started_at: Instant::now(),
@@ -797,7 +824,7 @@ impl KikoUi {
         self.steps.push(StepEntry {
             kind,
             status,
-            label: label.into(),
+            label: clean_step_label(&label.into()),
             detail: None,
             invocation,
             started_at: Instant::now(),
@@ -821,12 +848,18 @@ impl KikoUi {
     {
         self.mood = mood;
         let _idx = self.push_active_step(kind, label, invocation);
+        let started = Instant::now();
+        let min_visible = if matches!(kind, StepKind::Check | StepKind::Run) {
+            Duration::from_millis(260)
+        } else {
+            Duration::from_millis(0)
+        };
         let mut ticker = interval(Duration::from_millis(TICK_MS));
         tokio::pin!(fut);
 
-        loop {
+        let result = loop {
             tokio::select! {
-                res = &mut fut => return Ok(res),
+                res = &mut fut => break res,
                 _ = ticker.tick() => {
                     while let Some(ev) = poll_event_immediate() {
                         if let Event::Key(key) = ev {
@@ -852,25 +885,57 @@ impl KikoUi {
                     let _ = self.render();
                 }
             }
+        };
+
+        // Prevent ultra-fast shell commands from flashing an active blue status for 1ms
+        while started.elapsed() < min_visible {
+            ticker.tick().await;
+            while let Some(ev) = poll_event_immediate() {
+                if let Event::Key(key) = ev {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    if is_ctrl(&key, 'c') {
+                        self.cancel_and_restore();
+                        return Err(UiError::Cancelled);
+                    }
+                    if is_toggle_trace(&key) {
+                        self.expanded_thinking = !self.expanded_thinking;
+                        if self.expanded_thinking {
+                            self.trace_age = 0;
+                        }
+                    }
+                }
+            }
+            self.tick = self.tick.wrapping_add(1);
+            if self.expanded_thinking {
+                self.trace_age = self.trace_age.saturating_add(1);
+            }
+            let _ = self.render();
         }
+
+        Ok(result)
     }
 
-    pub async fn ask_menu(
+    pub async fn ask_menu_backable(
         &mut self,
         title: String,
         options: Vec<PollOption>,
-    ) -> UiResult<PollAnswer> {
+        initial_selected: usize,
+    ) -> UiResult<Option<PollAnswer>> {
         let mut answers = self
-            .ask_poll_batch(vec![PollQuestion {
-                question: title,
-                options,
-                allow_custom: false,
-                is_question: false,
-            }])
+            .ask_poll_batch_inner(
+                vec![PollQuestion {
+                    question: title,
+                    options,
+                    allow_custom: false,
+                    is_question: false,
+                }],
+                initial_selected,
+                true,
+            )
             .await?;
-        Ok(answers
-            .pop()
-            .unwrap_or_else(|| PollAnswer::Custom(String::new())))
+        Ok(answers.as_mut().and_then(|a| a.pop()))
     }
 
     pub async fn ask_poll(
@@ -896,19 +961,33 @@ impl KikoUi {
         &mut self,
         questions: Vec<PollQuestion>,
     ) -> UiResult<Vec<PollAnswer>> {
+        Ok(self
+            .ask_poll_batch_inner(questions, 0, false)
+            .await?
+            .unwrap_or_default())
+    }
+
+    async fn ask_poll_batch_inner(
+        &mut self,
+        questions: Vec<PollQuestion>,
+        initial_selected: usize,
+        allow_back: bool,
+    ) -> UiResult<Option<Vec<PollAnswer>>> {
         if questions.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let q_count = questions.len();
+        let clamped_init = initial_selected.min(questions[0].options.len().saturating_sub(1));
         self.mood = MascotMood::Asking;
         self.selection_age = 0;
         self.panel = ActivePanel::Poll {
             questions,
             current: 0,
             answers: vec![None; q_count],
-            selected: 0,
+            selected: clamped_init,
             typing_custom: false,
             custom_input: PromptLineState::default(),
+            allow_back,
         };
         self.render()?;
 
@@ -923,8 +1002,22 @@ impl KikoUi {
                 continue;
             };
             let Event::Key(key) = ev else {
-                if matches!(ev, Event::Resize(_, _)) {
-                    let _ = self.render();
+                match ev {
+                    Event::Paste(text) => {
+                        if let ActivePanel::Poll {
+                            typing_custom: true,
+                            custom_input,
+                            ..
+                        } = &mut self.panel
+                        {
+                            custom_input.insert_paste(text);
+                            let _ = self.render();
+                        }
+                    }
+                    Event::Resize(_, _) => {
+                        let _ = self.render();
+                    }
+                    _ => {}
                 }
                 continue;
             };
@@ -944,7 +1037,7 @@ impl KikoUi {
                 continue;
             }
 
-            let mut finished_all: Option<Vec<PollAnswer>> = None;
+            let mut finished_all: Option<Option<Vec<PollAnswer>>> = None;
             let mut reset_age = false;
             if let ActivePanel::Poll {
                 questions,
@@ -953,6 +1046,7 @@ impl KikoUi {
                 selected,
                 typing_custom,
                 custom_input,
+                allow_back,
             } = &mut self.panel
             {
                 let q = &questions[*current];
@@ -994,6 +1088,9 @@ impl KikoUi {
                             custom_input.clear();
                             reset_age = true;
                         }
+                        KeyCode::Esc if *allow_back && *current == 0 => {
+                            finished_all = Some(None);
+                        }
                         KeyCode::Enter => {
                             if q.allow_custom && *selected == q.options.len() {
                                 *typing_custom = true;
@@ -1015,12 +1112,12 @@ impl KikoUi {
                         custom_input.clear();
                         reset_age = true;
                     } else {
-                        finished_all = Some(
+                        finished_all = Some(Some(
                             answers
                                 .drain(..)
                                 .map(|a| a.unwrap_or_else(|| PollAnswer::Custom(String::new())))
                                 .collect(),
-                        );
+                        ));
                     }
                 }
             }
@@ -1143,26 +1240,48 @@ impl KikoUi {
                 self.selection_age = 0;
             }
             if enter_add_custom {
-                let name = self
-                    .prompt_text(
+                let saved_picker = self.panel.clone();
+                let name = match self
+                    .prompt_text_backable(
                         "Add your model — display name".to_string(),
                         "name ›".to_string(),
                         String::new(),
                         false,
                         "Optional label (leave blank to use model ID)".to_string(),
                     )
-                    .await?;
-                let id = self
-                    .prompt_text(
+                    .await?
+                {
+                    Some(v) => v,
+                    None => {
+                        self.panel = saved_picker;
+                        self.mood = MascotMood::Asking;
+                        self.render()?;
+                        continue;
+                    }
+                };
+                let id = match self
+                    .prompt_text_backable(
                         "Add your model — API model ID".to_string(),
                         "id ›".to_string(),
-                        prefill_id,
+                        prefill_id.clone(),
                         false,
                         "Exact identifier sent to the provider API".to_string(),
                     )
-                    .await?;
+                    .await?
+                {
+                    Some(v) => v,
+                    None => {
+                        self.panel = saved_picker;
+                        self.mood = MascotMood::Asking;
+                        self.render()?;
+                        continue;
+                    }
+                };
                 if id.trim().is_empty() {
-                    return Ok(ModelPickerOutcome::Back);
+                    self.panel = saved_picker;
+                    self.mood = MascotMood::Asking;
+                    self.render()?;
+                    continue;
                 }
                 let final_name = if name.trim().is_empty() {
                     id.trim().to_string()
@@ -1203,7 +1322,7 @@ impl KikoUi {
         self.panel = ActivePanel::Confirm {
             command,
             impact,
-            description,
+            description: description.map(|d| clean_step_label(&d)),
             warning,
             selected: default_sel,
             editing: false,
@@ -1222,8 +1341,22 @@ impl KikoUi {
                 continue;
             };
             let Event::Key(key) = ev else {
-                if matches!(ev, Event::Resize(_, _)) {
-                    let _ = self.render();
+                match ev {
+                    Event::Paste(text) => {
+                        if let ActivePanel::Confirm {
+                            editing: true,
+                            edit_input,
+                            ..
+                        } = &mut self.panel
+                        {
+                            edit_input.insert_paste(text);
+                            let _ = self.render();
+                        }
+                    }
+                    Event::Resize(_, _) => {
+                        let _ = self.render();
+                    }
+                    _ => {}
                 }
                 continue;
             };
@@ -1320,6 +1453,7 @@ impl KikoUi {
             summary,
             next_tip,
             is_error,
+            summary_scroll: 0,
             input: PromptLineState::default(),
         };
         self.render()?;
@@ -1334,8 +1468,17 @@ impl KikoUi {
                 continue;
             };
             let Event::Key(key) = ev else {
-                if matches!(ev, Event::Resize(_, _)) {
-                    let _ = self.render();
+                match ev {
+                    Event::Paste(text) => {
+                        if let ActivePanel::FollowUp { input, .. } = &mut self.panel {
+                            input.insert_paste(text);
+                            let _ = self.render();
+                        }
+                    }
+                    Event::Resize(_, _) => {
+                        let _ = self.render();
+                    }
+                    _ => {}
                 }
                 continue;
             };
@@ -1356,8 +1499,25 @@ impl KikoUi {
             }
 
             let mut done: Option<Option<String>> = None;
-            if let ActivePanel::FollowUp { input, .. } = &mut self.panel {
+            if let ActivePanel::FollowUp {
+                summary_scroll,
+                input,
+                ..
+            } = &mut self.panel
+            {
                 match key.code {
+                    KeyCode::Up => {
+                        *summary_scroll = summary_scroll.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        *summary_scroll = summary_scroll.saturating_add(1);
+                    }
+                    KeyCode::PageUp => {
+                        *summary_scroll = summary_scroll.saturating_sub(4);
+                    }
+                    KeyCode::PageDown => {
+                        *summary_scroll = summary_scroll.saturating_add(4);
+                    }
                     KeyCode::Esc if input.is_empty() => {
                         done = Some(None);
                     }
@@ -1384,14 +1544,14 @@ impl KikoUi {
         }
     }
 
-    pub async fn prompt_text(
+    pub async fn prompt_text_backable(
         &mut self,
         title: String,
         prompt_label: String,
         initial: String,
         masked: bool,
         hint: String,
-    ) -> UiResult<String> {
+    ) -> UiResult<Option<String>> {
         self.mood = MascotMood::Asking;
         self.panel = ActivePanel::TextInput {
             title,
@@ -1403,6 +1563,7 @@ impl KikoUi {
             }),
             masked,
             hint,
+            allow_back: true,
         };
         self.render()?;
 
@@ -1413,8 +1574,18 @@ impl KikoUi {
                 continue;
             };
             let Event::Key(key) = ev else {
-                if matches!(ev, Event::Resize(_, _)) {
-                    let _ = self.render();
+                match ev {
+                    Event::Paste(text) => {
+                        if let ActivePanel::TextInput { input, .. } = &mut self.panel {
+                            // Keep API keys and URLs as raw chars so masked/editable fields work normally
+                            input.insert_raw_str(&text);
+                            let _ = self.render();
+                        }
+                    }
+                    Event::Resize(_, _) => {
+                        let _ = self.render();
+                    }
+                    _ => {}
                 }
                 continue;
             };
@@ -1426,11 +1597,14 @@ impl KikoUi {
                 return Err(UiError::Cancelled);
             }
 
-            let mut done: Option<String> = None;
+            let mut done: Option<Option<String>> = None;
             if let ActivePanel::TextInput { input, .. } = &mut self.panel {
                 match key.code {
+                    KeyCode::Esc => {
+                        done = Some(None);
+                    }
                     KeyCode::Enter => {
-                        done = Some(input.text().trim().to_string());
+                        done = Some(Some(input.text().trim().to_string()));
                     }
                     _ => {
                         input.handle_key(&key);
@@ -1452,7 +1626,7 @@ impl KikoUi {
         let _ = self.terminal.take();
         let mut stdout = io::stdout();
         let _ = execute!(stdout, MoveTo(0, anchor_y), Clear(ClearType::FromCursorDown));
-        let _ = execute!(stdout, Show);
+        let _ = execute!(stdout, DisableBracketedPaste, Show);
         let _ = stdout.flush();
         let _ = disable_raw_mode();
         RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
@@ -1723,6 +1897,7 @@ impl KikoUi {
                     selected,
                     typing_custom,
                     custom_input,
+                    allow_back,
                     ..
                 } => {
                     let cur_q = &questions[*current];
@@ -1879,7 +2054,7 @@ impl KikoUi {
                         render_keycap_footer(&[("⏎", ok_lbl), ("esc", "back"), ("^c", "exit")], left_w)
                     } else {
                         let mut caps = vec![("↑↓", "pick"), ("⏎", ok_lbl)];
-                        if *current > 0 {
+                        if *current > 0 || *allow_back {
                             caps.push(("esc", "back"));
                         } else if has_trace {
                             caps.push(("^o", if expanded { "hide" } else { "trace" }));
@@ -2182,38 +2357,114 @@ impl KikoUi {
                     summary,
                     next_tip,
                     is_error,
+                    summary_scroll,
                     input,
                 } => {
                     let max_summary_rows = body_h.saturating_sub(2).max(1);
-                    let (glyph, g_col) = if *is_error { ("×", RED) } else { ("✓", GREEN) };
-                    let plain_sum = strip_markdown_plain(summary);
-                    let wrapped = wrap_words(&plain_sum, left_w.saturating_sub(2).max(10));
-                    let show_tip = next_tip
-                        .as_deref()
-                        .filter(|t| !t.trim().is_empty())
-                        .filter(|_| wrapped.len() < max_summary_rows);
-                    let take_n = max_summary_rows.saturating_sub(usize::from(show_tip.is_some()));
-
-                    for (i, wline) in wrapped.iter().take(take_n).enumerate() {
-                        if i == 0 {
-                            lines.push(Line::from(vec![
-                                Span::styled(format!("{glyph} "), Style::default().fg(g_col)),
-                                Span::styled(wline.clone(), Style::default().fg(TEXT_BRIGHT)),
-                            ]));
+                    let mut is_scrollable = false;
+                    let ph = if *is_error {
+                        let (badge, headline, hint) = format_friendly_error(summary);
+                        let err_bg = Color::Rgb(42, 24, 30);
+                        let badge_bg = Color::Rgb(92, 34, 42);
+                        let badge_txt = format!(" {badge} ");
+                        let head_wrap = wrap_words(&headline, left_w.saturating_sub(4).max(10));
+                        let mut first_spans = vec![
+                            Span::styled("▌ ", Style::default().fg(RED).bg(err_bg)),
+                            Span::styled(
+                                badge_txt,
+                                Style::default()
+                                    .fg(Color::Rgb(254, 202, 202))
+                                    .bg(badge_bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ];
+                        if max_summary_rows >= 2 {
+                            lines.push(pad_card_line(first_spans, left_w, err_bg));
+                            let head_cap = max_summary_rows
+                                .saturating_sub(1 + usize::from(hint.is_some()))
+                                .max(1);
+                            for hline in head_wrap.iter().take(head_cap) {
+                                lines.push(pad_card_line(
+                                    vec![
+                                        Span::styled("▌ ", Style::default().fg(RED).bg(err_bg)),
+                                        Span::styled(
+                                            hline.clone(),
+                                            Style::default().fg(TEXT_BRIGHT).bg(err_bg),
+                                        ),
+                                    ],
+                                    left_w,
+                                    err_bg,
+                                ));
+                            }
                         } else {
-                            lines.push(Line::from(vec![
-                                Span::raw("  "),
-                                Span::styled(wline.clone(), Style::default().fg(TEXT_MAIN)),
-                            ]));
+                            let h0 = head_wrap.first().cloned().unwrap_or_default();
+                            first_spans.push(Span::styled(" ", Style::default().bg(err_bg)));
+                            first_spans.push(Span::styled(
+                                fit_single_line(&h0, left_w.saturating_sub(16).max(6)),
+                                Style::default().fg(TEXT_BRIGHT).bg(err_bg),
+                            ));
+                            lines.push(pad_card_line(first_spans, left_w, err_bg));
                         }
-                    }
-                    if let Some(tip) = show_tip {
-                        let clean_tip = tip.trim().replace('`', "");
-                        lines.push(Line::from(Span::styled(
-                            fit_single_line(&format!("  › {clean_tip}"), left_w),
-                            Style::default().fg(DISTRO_BG),
-                        )));
-                    }
+                        if let Some(h) = hint {
+                            if lines.len() < max_summary_rows {
+                                lines.push(pad_card_line(
+                                    vec![
+                                        Span::styled("▌ ", Style::default().fg(RED).bg(err_bg)),
+                                        Span::styled(
+                                            fit_single_line(&h, left_w.saturating_sub(2)),
+                                            Style::default().fg(TEXT_MUTED).bg(err_bg),
+                                        ),
+                                    ],
+                                    left_w,
+                                    err_bg,
+                                ));
+                            }
+                        }
+                        "try again or ask something else..."
+                    } else {
+                        let plain_sum = strip_markdown_plain(summary);
+                        let wrapped = wrap_words(&plain_sum, left_w.saturating_sub(2).max(10));
+                        let show_tip = next_tip
+                            .as_deref()
+                            .filter(|t| !t.trim().is_empty())
+                            .filter(|_| wrapped.len() < max_summary_rows);
+                        let overflow = wrapped.len() > max_summary_rows;
+                        let reserve = usize::from(show_tip.is_some()) + usize::from(overflow);
+                        let take_n = max_summary_rows.saturating_sub(reserve).max(1);
+                        let max_scroll = wrapped.len().saturating_sub(take_n);
+                        let start = (*summary_scroll).min(max_scroll);
+                        let end = (start + take_n).min(wrapped.len());
+                        is_scrollable = overflow;
+
+                        for (offset, wline) in wrapped[start..end].iter().enumerate() {
+                            if start == 0 && offset == 0 {
+                                lines.push(Line::from(vec![
+                                    Span::styled("✓ ", Style::default().fg(GREEN)),
+                                    Span::styled(wline.clone(), Style::default().fg(TEXT_BRIGHT)),
+                                ]));
+                            } else {
+                                lines.push(Line::from(vec![
+                                    Span::raw("  "),
+                                    Span::styled(wline.clone(), Style::default().fg(TEXT_MAIN)),
+                                ]));
+                            }
+                        }
+                        if overflow {
+                            let ind = format!(" ↑↓ {}-{}/{} ", start + 1, end, wrapped.len());
+                            lines.push(Line::from(Span::styled(
+                                ind,
+                                Style::default().fg(TEXT_DIM).bg(SURFACE_KEYCAP),
+                            )));
+                        }
+                        if let Some(tip) = show_tip {
+                            let clean_tip = tip.trim().replace('`', "");
+                            lines.push(Line::from(Span::styled(
+                                fit_single_line(&format!("  › {clean_tip}"), left_w),
+                                Style::default().fg(DISTRO_BG),
+                            )));
+                        }
+                        "anything else?"
+                    };
 
                     // Pin hairline divider + unified follow-up input cleanly to bottom of body
                     while lines.len() + 2 < body_h {
@@ -2226,8 +2477,8 @@ impl KikoUi {
                         lines.push(render_scrolling_input_row(
                             input,
                             "» ",
-                            ACCENT,
-                            "anything else?",
+                            if *is_error { RED } else { ACCENT },
+                            ph,
                             left_w,
                             tick,
                             SURFACE_CARD,
@@ -2239,6 +2490,9 @@ impl KikoUi {
                         caps.push(("⏎", "done"));
                     } else {
                         caps.push(("⏎", "send"));
+                    }
+                    if is_scrollable {
+                        caps.push(("↑↓", "scroll"));
                     }
                     if has_trace {
                         caps.push(("^o", if expanded { "hide" } else { "trace" }));
@@ -2252,6 +2506,7 @@ impl KikoUi {
                     input,
                     masked,
                     hint,
+                    allow_back,
                 } => {
                     if lines.len() < body_h {
                         lines.push(Line::from(Span::styled(
@@ -2288,7 +2543,11 @@ impl KikoUi {
                             Style::default().fg(TEXT_DIM),
                         )));
                     }
-                    render_keycap_footer(&[("⏎", "ok"), ("^c", "exit")], left_w)
+                    if *allow_back {
+                        render_keycap_footer(&[("⏎", "ok"), ("esc", "back"), ("^c", "exit")], left_w)
+                    } else {
+                        render_keycap_footer(&[("⏎", "ok"), ("^c", "exit")], left_w)
+                    }
                 }
                 }
             };
@@ -2310,7 +2569,7 @@ impl KikoUi {
 
             frame.render_widget(Paragraph::new(lines), body_chunk);
             if let Some(sep_chunk) = todo_sep_chunk {
-                frame.render_widget(Paragraph::new(render_hairline(left_w)), sep_chunk);
+                frame.render_widget(Paragraph::new(render_todo_header(&todos, left_w)), sep_chunk);
             }
             if let Some(t_chunk) = todo_chunk {
                 frame.render_widget(
@@ -2355,7 +2614,7 @@ impl Drop for KikoUi {
     fn drop(&mut self) {
         if !self.restored {
             let mut stdout = io::stdout();
-            let _ = execute!(stdout, Show);
+            let _ = execute!(stdout, DisableBracketedPaste, Show);
             let _ = stdout.flush();
             let _ = disable_raw_mode();
             RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
@@ -2430,28 +2689,95 @@ fn render_scrolling_input_row(
         spans.push(Span::styled(cursor, Style::default().fg(accent).bg(bg)));
         spans.push(Span::styled(ph, Style::default().fg(TEXT_DIM).bg(bg)));
     } else {
-        let (before, after, scrolled_left) = input.visible_window(avail);
+        let (before, after, scrolled_left) = input.visible_segments(avail);
         if scrolled_left {
             spans.push(Span::styled("‹", Style::default().fg(TEXT_DIM).bg(bg)));
         }
-        spans.push(Span::styled(
-            before,
-            Style::default()
-                .fg(TEXT_BRIGHT)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        ));
+        push_display_segments(&mut spans, &before, bg);
         spans.push(Span::styled(cursor, Style::default().fg(accent).bg(bg)));
-        spans.push(Span::styled(
-            after,
-            Style::default()
-                .fg(TEXT_BRIGHT)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        ));
+        push_display_segments(&mut spans, &after, bg);
     }
 
     pad_card_line(spans, width, bg)
+}
+
+fn push_display_segments(spans: &mut Vec<Span<'static>>, segs: &[DisplaySegment], bg: Color) {
+    for seg in segs {
+        match seg {
+            DisplaySegment::Text(t) => spans.push(Span::styled(
+                t.clone(),
+                Style::default()
+                    .fg(TEXT_BRIGHT)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            DisplaySegment::PasteBadge(b) => spans.push(Span::styled(
+                b.clone(),
+                Style::default()
+                    .fg(ACCENT_SOFT)
+                    .bg(SURFACE_ACTIVE)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        }
+    }
+}
+
+/// Strips trailing colons and surrounding whitespace so step labels stay uniform.
+pub fn clean_step_label(raw: &str) -> String {
+    raw.trim().trim_end_matches(':').trim_end().to_string()
+}
+
+/// Parses raw provider/network error strings into `(pill_label, headline, optional_hint)` for the styled error card.
+pub fn format_friendly_error(raw: &str) -> (String, String, Option<String>) {
+    let clean = strip_markdown_plain(raw).replace('\n', " ");
+    let lower = clean.to_lowercase();
+    if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") {
+        let reason = clean
+            .split_once(':')
+            .map(|(_, r)| r.trim())
+            .filter(|s| !s.is_empty() && s.len() <= 110)
+            .unwrap_or("Provider rate limit hit after automatic retries.");
+        return (
+            "rate limit".to_string(),
+            reason.to_string(),
+            Some("wait a moment, or switch model in kiko settings".to_string()),
+        );
+    }
+    if lower.contains("401") || lower.contains("403") || lower.contains("missing api key") || lower.contains("unauthorized") {
+        return (
+            "auth error".to_string(),
+            "API key rejected or missing.".to_string(),
+            Some("update your key in kiko settings".to_string()),
+        );
+    }
+    if lower.contains("failed connecting")
+        || lower.contains("timed out")
+        || lower.contains("connection refused")
+        || lower.contains("dns")
+    {
+        return (
+            "offline".to_string(),
+            "Could not reach provider after 4 attempts.".to_string(),
+            Some("check your internet or base URL in kiko settings".to_string()),
+        );
+    }
+    if lower.contains("404") || lower.contains("model not found") {
+        return (
+            "not found".to_string(),
+            "Selected model or endpoint was not found.".to_string(),
+            Some("pick another model with kiko model".to_string()),
+        );
+    }
+    let short = fit_single_line(&clean, 140);
+    (
+        "error".to_string(),
+        if short.is_empty() {
+            "Request failed.".to_string()
+        } else {
+            short
+        },
+        Some("try again or check kiko settings".to_string()),
+    )
 }
 
 pub fn compact_fallback_title(query: &str, max_cols: usize) -> String {
@@ -2956,14 +3282,54 @@ fn pad_card_line(mut spans: Vec<Span<'static>>, width: usize, bg: Color) -> Line
     Line::from(spans)
 }
 
-/// Numbered sliding-window bottom Todo strip with zero hard item cap.
-/// Done/skipped items shift left crossed-out (`2: Search̶`) while the active item stands bright on the right.
+/// Crisp ` TODO  2/5 ──────────` header row directly above the pill checklist.
+fn render_todo_header(todos: &[TodoItem], width: usize) -> Line<'static> {
+    if todos.is_empty() || width == 0 {
+        return render_hairline(width);
+    }
+    let done_count = todos
+        .iter()
+        .filter(|t| matches!(t.status, TodoStatus::Done | TodoStatus::Skipped))
+        .count();
+    let tag = " TODO ";
+    let count = format!(" {done_count}/{} ", todos.len());
+    let used = tag.width() + 1 + count.width() + 1;
+    let line_len = width.saturating_sub(used);
+
+    let mut spans = vec![
+        Span::styled(
+            tag,
+            Style::default()
+                .fg(ACCENT_SOFT)
+                .bg(SURFACE_KEYCAP)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            count,
+            Style::default().fg(TEXT_MUTED).bg(SURFACE_TRACE),
+        ),
+    ];
+    if line_len > 0 {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            "─".repeat(line_len),
+            Style::default().fg(DIVIDER_COLOR),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// Numbered sliding-window pill Todo strip with zero hard item cap.
+/// Each item sits on its own subtle badge; done/skipped items slide left crossed-out while active pops bright.
 fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Line<'static> {
     if todos.is_empty() || width == 0 {
         return Line::default();
     }
-    const SEP_W: usize = 2;
-    let pending_fg = Color::Rgb(71, 85, 105);
+    const SEP_W: usize = 1;
+    const ITEM_MAX_TEXT: usize = 22;
+    let pending_fg = Color::Rgb(110, 122, 148);
+    let skipped_fg = Color::Rgb(86, 98, 122);
 
     let active_idx = todos
         .iter()
@@ -2971,91 +3337,111 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
         .or_else(|| todos.iter().position(|t| t.status == TodoStatus::Pending))
         .unwrap_or(todos.len() - 1);
 
-    let make_item_spans = |idx: usize| -> Vec<Span<'static>> {
+    let make_pill_spans = |idx: usize| -> Vec<Span<'static>> {
         let item = &todos[idx];
         let num = idx + 1;
-        let short_txt = fit_single_line(&item.text, 18);
+        let short_txt = fit_single_line(&item.text, ITEM_MAX_TEXT);
         match item.status {
             TodoStatus::Done => vec![
-                Span::styled(format!("✓ {num}. "), Style::default().fg(TEXT_DIM)),
+                Span::styled(
+                    format!(" ✓ {num} "),
+                    Style::default().fg(TEXT_DIM).bg(SURFACE_TRACE),
+                ),
                 Span::styled(
                     short_txt,
                     Style::default()
                         .fg(TEXT_DIM)
+                        .bg(SURFACE_TRACE)
                         .add_modifier(Modifier::CROSSED_OUT),
                 ),
+                Span::styled(" ", Style::default().bg(SURFACE_TRACE)),
             ],
             TodoStatus::Skipped => vec![
-                Span::styled(format!("- {num}. "), Style::default().fg(pending_fg)),
+                Span::styled(
+                    format!(" - {num} "),
+                    Style::default().fg(skipped_fg).bg(SURFACE_TRACE),
+                ),
                 Span::styled(
                     short_txt,
                     Style::default()
-                        .fg(pending_fg)
+                        .fg(skipped_fg)
+                        .bg(SURFACE_TRACE)
                         .add_modifier(Modifier::CROSSED_OUT),
                 ),
+                Span::styled(" ", Style::default().bg(SURFACE_TRACE)),
             ],
             TodoStatus::InProgress => vec![
                 Span::styled(
-                    "● ".to_string(),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{num}. "),
+                    " ● ".to_string(),
                     Style::default()
-                        .fg(ACCENT_SOFT)
+                        .fg(ACCENT)
+                        .bg(SURFACE_ACTIVE)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    short_txt,
+                    format!("{num} "),
+                    Style::default()
+                        .fg(ACCENT_SOFT)
+                        .bg(SURFACE_ACTIVE)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{short_txt} "),
                     Style::default()
                         .fg(TEXT_BRIGHT)
+                        .bg(SURFACE_ACTIVE)
                         .add_modifier(Modifier::BOLD),
                 ),
             ],
             TodoStatus::Pending => vec![Span::styled(
-                format!("○ {num}. {short_txt}"),
-                Style::default().fg(pending_fg),
+                format!(" ○ {num} {short_txt} "),
+                Style::default().fg(pending_fg).bg(SURFACE_CARD),
             )],
         }
     };
 
     let widths: Vec<usize> = (0..todos.len())
         .map(|i| {
-            let item = &todos[i];
             let num_w = (i + 1).to_string().len();
-            let short_w = fit_single_line(&item.text, 18).width();
-            // "● 2. " / "✓ 2. " / "○ 2. " / "- 2. " => 2 + num_w + 2
-            2 + num_w + 2 + short_w
+            let short_w = fit_single_line(&todos[i].text, ITEM_MAX_TEXT).width();
+            // " ● " (3) + num + " " (1) + short + " " (1)
+            5 + num_w + short_w
         })
         .collect();
 
     let render_single_badge = || -> Line<'static> {
         let active = &todos[active_idx];
         let badge = format!(" {}/{} ", active_idx + 1, todos.len());
-        let (marker, marker_col, text_style) = match active.status {
+        let (marker, marker_col, text_style, bg) = match active.status {
             TodoStatus::Done => (
                 " ✓ ",
                 TEXT_DIM,
                 Style::default()
                     .fg(TEXT_DIM)
+                    .bg(SURFACE_TRACE)
                     .add_modifier(Modifier::CROSSED_OUT),
+                SURFACE_TRACE,
             ),
             TodoStatus::Skipped => (
                 " - ",
-                pending_fg,
+                skipped_fg,
                 Style::default()
-                    .fg(pending_fg)
+                    .fg(skipped_fg)
+                    .bg(SURFACE_TRACE)
                     .add_modifier(Modifier::CROSSED_OUT),
+                SURFACE_TRACE,
             ),
             TodoStatus::InProgress | TodoStatus::Pending => (
                 " ● ",
                 ACCENT,
                 Style::default()
                     .fg(TEXT_BRIGHT)
+                    .bg(SURFACE_ACTIVE)
                     .add_modifier(Modifier::BOLD),
+                SURFACE_ACTIVE,
             ),
         };
-        let used = badge.width() + marker.width();
+        let used = badge.width() + marker.width() + 1;
         let mut spans = vec![
             Span::styled(
                 badge,
@@ -3064,15 +3450,22 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
                     .bg(SURFACE_KEYCAP)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(marker, Style::default().fg(marker_col).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                marker,
+                Style::default()
+                    .fg(marker_col)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ];
         spans.extend(marquee_styled_spans(
             &[(active.text.as_str(), text_style)],
             width.saturating_sub(used),
             tick,
-            Color::Reset,
+            bg,
             TEXT_DIM,
         ));
+        spans.push(Span::styled(" ", Style::default().bg(bg)));
         Line::from(spans)
     };
 
@@ -3109,13 +3502,22 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
     let mut spans = Vec::new();
     for idx in win_start..=win_end {
         if idx > win_start {
-            spans.push(Span::raw("  "));
+            spans.push(Span::raw(" "));
         }
-        spans.extend(make_item_spans(idx));
+        spans.extend(make_pill_spans(idx));
     }
 
-    if win_end + 1 < todos.len() && used + 2 <= width {
-        spans.push(Span::styled(" …", Style::default().fg(TEXT_DIM)));
+    // Show a clean `+N` count pill if more items remain hidden to the right (never awkward double colons or ellipses)
+    let hidden_right = todos.len().saturating_sub(win_end + 1);
+    if hidden_right > 0 {
+        let more_pill = format!(" +{hidden_right} ");
+        if used + SEP_W + more_pill.width() <= width {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                more_pill,
+                Style::default().fg(TEXT_DIM).bg(SURFACE_KEYCAP),
+            ));
+        }
     }
 
     Line::from(spans)
@@ -3271,59 +3673,78 @@ mod tests {
                 .collect()
         };
 
-        // Narrow window (~28 cols) fits two items: slides [1,2] -> [2̶,3] -> [3̶,4] -> [4̶,5] -> [5̶,6]
-        let s0: String = render_bottom_todo_strip(&make_state(0), 28, 0)
+        // Narrow window (~30 cols) fits two pill items: slides [1,2] -> [2̶,3] -> ... -> [5̶,6]
+        let s0: String = render_bottom_todo_strip(&make_state(0), 30, 0)
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(s0.contains("● 1. Audit"));
-        assert!(s0.contains("○ 2. Search"));
+        assert!(s0.contains("● 1 Audit"));
+        assert!(s0.contains("○ 2 Search"));
+        assert!(!s0.contains("…"));
 
-        let s1 = render_bottom_todo_strip(&make_state(1), 28, 0);
+        let s1 = render_bottom_todo_strip(&make_state(1), 30, 0);
         let s1_txt: String = s1.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(s1_txt.contains("✓ 1. Audit"));
-        assert!(s1_txt.contains("● 2. Search"));
+        assert!(s1_txt.contains("✓ 1 Audit"));
+        assert!(s1_txt.contains("● 2 Search"));
         assert!(s1
             .spans
             .iter()
             .any(|sp| sp.content == "Audit" && sp.style.add_modifier.contains(Modifier::CROSSED_OUT)));
 
-        let s2 = render_bottom_todo_strip(&make_state(2), 28, 0);
+        let s2 = render_bottom_todo_strip(&make_state(2), 30, 0);
         let s2_txt: String = s2.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(s2_txt.contains("✓ 2. Search"));
-        assert!(s2_txt.contains("● 3. Method"));
-        assert!(!s2_txt.contains("1. Audit"));
+        assert!(s2_txt.contains("✓ 2 Search"));
+        assert!(s2_txt.contains("● 3 Method"));
+        assert!(!s2_txt.contains("1 Audit"));
         assert!(s2
             .spans
             .iter()
             .any(|sp| sp.content == "Search" && sp.style.add_modifier.contains(Modifier::CROSSED_OUT)));
 
-        let s5: String = render_bottom_todo_strip(&make_state(5), 28, 0)
+        let s5: String = render_bottom_todo_strip(&make_state(5), 30, 0)
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(s5.contains("✓ 5. Service"));
-        assert!(s5.contains("● 6. Verify"));
+        assert!(s5.contains("✓ 5 Service"));
+        assert!(s5.contains("● 6 Verify"));
 
-        // Wide screen shows all 6 items at once with zero cap
+        // Wide screen shows all 6 pill items at once with zero cap
         let wide: String = render_bottom_todo_strip(&make_state(2), 95, 0)
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
         for (i, lbl) in labels.iter().enumerate() {
-            assert!(wide.contains(&format!("{}. {lbl}", i + 1)));
+            assert!(wide.contains(&format!("{} {lbl}", i + 1)));
         }
 
-        // Ultra-narrow screen collapses to single numbered badge
+        // Ultra-narrow screen collapses to single numbered pill badge
         let tiny: String = render_bottom_todo_strip(&make_state(2), 18, 0)
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
         assert!(tiny.starts_with(" 3/6  ● Method"));
+
+        // Header shows TODO pill and progress count
+        let hdr: String = render_todo_header(&make_state(2), 40)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(hdr.contains(" TODO "));
+        assert!(hdr.contains("2/6"));
+    }
+
+    #[test]
+    fn clean_step_label_and_friendly_error_formatting() {
+        assert_eq!(clean_step_label("checking mods:  "), "checking mods");
+        assert_eq!(clean_step_label("list files::"), "list files");
+        assert_eq!(format_friendly_error("OpenRouter HTTP 429 Too Many Requests: slow down").0, "rate limit");
+        assert_eq!(format_friendly_error("Failed connecting to OpenRouter (https://x): timeout").0, "offline");
+        assert_eq!(format_friendly_error("Anthropic HTTP 401 Unauthorized: bad key").0, "auth error");
     }
 
     #[test]
@@ -3380,7 +3801,7 @@ mod tests {
     #[test]
     fn compute_resize_anchor_stays_monotonic_and_in_bounds() {
         let (a1, h1) = compute_resize_anchor(8, 24);
-        assert_eq!((a1, h1), (8, 15));
+        assert_eq!((a1, h1), (8, 16));
         assert!(a1 + h1 <= 24);
 
         // Zooming in (fewer rows) clamps anchor cleanly so card stays fully visible
@@ -3397,7 +3818,7 @@ mod tests {
 
         // Zooming back out preserves the smaller anchor (never smears downward over stale lines)
         let (a4, h4) = compute_resize_anchor(a3, 30);
-        assert_eq!(h4, 15);
+        assert_eq!(h4, 16);
         assert_eq!(a4, 2);
         assert!(a4 + h4 <= 30);
     }

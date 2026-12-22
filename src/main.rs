@@ -32,6 +32,10 @@ struct Cli {
     #[arg(short, long)]
     model: Option<String>,
 
+    /// Override reasoning effort for this run (default, off, low, medium, high, max)
+    #[arg(long)]
+    effort: Option<String>,
+
     /// Hide the animated mascot for this run
     #[arg(long)]
     no_mascot: bool,
@@ -132,6 +136,7 @@ async fn main() -> Result<()> {
                     println!("Path     : {}", path.display());
                     println!("Provider : {}", cfg.provider.preset().display_name);
                     println!("Model    : {}", cfg.model);
+                    println!("Effort   : {}", cfg.reasoning_effort.display_name());
                     println!("Base URL : {}", cfg.effective_base_url());
                     println!("API Key  : {}", cfg.masked_key());
                     println!("Custom   : {} saved", cfg.custom_models.len());
@@ -162,6 +167,16 @@ async fn main() -> Result<()> {
 
             if let Some(m) = cli.model {
                 cfg.model = m;
+            }
+            if let Some(e) = cli.effort {
+                match config::ReasoningEffort::from_cli_str(&e) {
+                    Some(effort) => cfg.reasoning_effort = effort,
+                    None => {
+                        return Err(anyhow::anyhow!(
+                            "Invalid --effort value `{e}`. Use: default, off, low, medium, high, max."
+                        ));
+                    }
+                }
             }
             if cfg.model.trim().is_empty() {
                 match tui::settings::run_model_switcher(&profile, &mut cfg).await {

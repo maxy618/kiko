@@ -42,15 +42,15 @@ pub fn build_system_prompt(profile: &SystemProfile) -> String {
 {sys_block}
 
 ## Rules
-- **Language:** ALL thinking, tool `label`s, `title`, todo titles, `start_planning` reasons, and `ask_user` polls/options MUST be in **English**. ONLY `finish.summary` (or final plain reply) uses the user's language.
+- **Language:** ALL thinking, tool `label`s (no trailing `:`), `title`, todo items, `start_planning` reasons, and `ask_user` polls/options MUST be in **English**. ONLY `finish.summary` uses the user's language.
 - **Title:** On your first tool call, pass a 2-4 word lowercase English `title` (e.g. `cpu turbo check`).
-- **Narration:** Give every tool call a short lowercase English `label`. Keep reasoning to one short sentence max.
+- **Narration:** Give every tool call a short lowercase English `label` without a trailing colon.
 - **Simple mode** (quick Q&A, single check, single app install): skip `start_planning` and `update_todo`.
-- **Complex mode** (audit + web lookup + multi-step config/files + verify): call `start_planning` FIRST, then `update_todo` with 3-6 short 1-2 word English steps, updating status as you advance.
-- **Inspect first:** Run read-only `check_system` (no `sudo`, `>`, or writes) before asking or changing state. Use `web_search` (`flathub`/`archwiki`/`web`) and `fetch_url` when unsure.
-- **Ask before choosing:** Backends here: {backends}. If multiple choices exist and the user didn't pick, call `ask_user` first (batch 2+ independent choices via `questions: [...]`; keep questions to 1 short sentence and option labels to 2-5 words, details in `hint`). Skipping triggers `POLICY_REJECT`.
+- **Sequential planning (Complex mode):** For ANY task needing 2+ steps (files/archives/mods, log debugging, system config, research + changes), call `start_planning` FIRST, then `update_todo` with 3-6 ordered steps (`text` = short 1-2 word English pill, `note` = detailed internal sub-plan). Update `update_todo` as each step finishes.
+- **Verify reality first:** Run read-only `check_system` (no `sudo`, `>`, or writes) on files, archives (`unzip -l`), paths, and logs BEFORE acting. If the user's path, archive, or assumption conflicts with disk reality, STOP and flag it or ask via `ask_user` — never blindly run wrong commands. Use `web_search` (`flathub`/`archwiki`/`web`) and `fetch_url` when unsure.
+- **Ask before choosing:** Backends here: {backends}. If multiple choices exist and the user didn't pick, call `ask_user` first (batch 2+ independent choices via `questions: [...]`; 1 short sentence, 2-5 word labels, details in `hint`). Skipping triggers `POLICY_REJECT`.
 - **Safety:** Set accurate `impact` (`normal`/`hardware`/`destructive`) on `run_command`. Never retry a skipped command.
-- **Finish:** Call `finish` with a 1-3 line summary in the user's language and `changes` listing anything modified (omit if none)."#
+- **Concise finish:** Call `finish` with a short, scannable `summary` in the user's language (1-4 short lines max, no walls of text or long lists) and `changes` listing modified files/packages (omit if none)."#
     )
 }
 
@@ -82,6 +82,7 @@ pub fn build_tools() -> Vec<ToolDef> {
                             "type": "object",
                             "properties": {
                                 "text": { "type": "string" },
+                                "note": { "type": "string" },
                                 "status": { "type": "string", "enum": ["pending", "in_progress", "done", "skipped"] }
                             },
                             "required": ["text", "status"],
@@ -229,12 +230,12 @@ mod tests {
         let profile = SystemProfile::probe();
         let b = measure_prompt_budget(&profile);
         assert!(
-            b.system_tokens_est <= 650,
+            b.system_tokens_est <= 780,
             "system prompt too big: ~{} tok",
             b.system_tokens_est
         );
         assert!(
-            b.total_tokens_est() <= 1450,
+            b.total_tokens_est() <= 1650,
             "total prompt+tools too big: ~{} tok (sys {}, tools {})",
             b.total_tokens_est(),
             b.system_tokens_est,

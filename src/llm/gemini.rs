@@ -1,5 +1,8 @@
-use super::{format_http_error, LlmResponse, Message, Role, ToolCall, ToolDef};
-use crate::config::Config;
+use super::{
+    format_http_error, is_reasoning_param_rejected, send_with_backoff, LlmResponse, Message, Role,
+    ToolCall, ToolDef,
+};
+use crate::config::{Config, ReasoningEffort};
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -16,16 +19,21 @@ pub async fn call(
     let model = config.model.strip_prefix("models/").unwrap_or(&config.model);
     let url = format!("{base}/models/{model}:generateContent?key={api_key}");
 
-    let payload = build_payload(system_prompt, messages, tools);
+    let mut payload = build_payload(system_prompt, messages, tools);
+    apply_reasoning_effort(&mut payload, config.reasoning_effort);
 
-    let resp = http
-        .post(&url)
-        .json(&payload)
-        .send()
-        .await
-        .context("Failed connecting to Google Gemini API")?;
-    let status = resp.status();
-    let body = resp.text().await.context("Failed reading Gemini response")?;
+    let (mut status, mut body) =
+        send_with_backoff("Google Gemini", &url, || http.post(&url).json(&payload)).await?;
+
+    if config.reasoning_effort != ReasoningEffort::Default
+        && is_reasoning_param_rejected(status, &body)
+    {
+        if let Some(gen) = payload.get_mut("generationConfig").and_then(|v| v.as_object_mut()) {
+            gen.remove("thinkingConfig");
+        }
+        (status, body) =
+            send_with_backoff("Google Gemini", &url, || http.post(&url).json(&payload)).await?;
+    }
 
     if !status.is_success() {
         return Err(format_http_error("Google Gemini", status, &body));
@@ -33,6 +41,18 @@ pub async fn call(
 
     let json: Value = serde_json::from_str(&body).context("Invalid JSON from Google Gemini")?;
     parse_response(&json)
+}
+
+fn apply_reasoning_effort(body: &mut Value, effort: ReasoningEffort) {
+    let budget = match effort {
+        ReasoningEffort::Default => return,
+        ReasoningEffort::Off => 0,
+        ReasoningEffort::Low => 1024,
+        ReasoningEffort::Medium => 8192,
+        ReasoningEffort::High => 24576,
+        ReasoningEffort::Max => 32768,
+    };
+    body["generationConfig"]["thinkingConfig"] = json!({ "thinkingBudget": budget });
 }
 
 pub fn build_payload(system_prompt: &str, messages: &[Message], tools: &[ToolDef]) -> Value {

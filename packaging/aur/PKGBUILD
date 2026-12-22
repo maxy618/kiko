@@ -1,6 +1,6 @@
 # Maintainer: maxy618 <maxy618@users.noreply.github.com>
 pkgname=kiko-bin
-pkgver=0.2.1
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Small, distro-aware Linux terminal assistant"
 arch=('x86_64' 'aarch64')

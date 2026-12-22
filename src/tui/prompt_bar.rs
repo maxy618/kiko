@@ -1,6 +1,9 @@
 use super::{UiError, UiResult, RAW_MODE_ACTIVE};
 use crossterm::cursor::{position as cursor_position, Hide, MoveTo, Show};
-use crossterm::event::{poll, read, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    poll, read, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, size as term_size, Clear, ClearType,
@@ -8,7 +11,7 @@ use crossterm::terminal::{
 use std::io::{self, Write};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone)]
 pub struct PromptBarResult {
@@ -23,34 +26,119 @@ pub enum PromptBarAction {
     OpenModel,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputToken {
+    Char(char),
+    Paste { content: String, char_count: usize },
+}
+
+impl InputToken {
+    pub fn display_width(&self) -> usize {
+        match self {
+            InputToken::Char(c) => c.width().unwrap_or(1),
+            InputToken::Paste { char_count, .. } => format!(" {char_count} chars ").width(),
+        }
+    }
+
+    fn is_ws(&self) -> bool {
+        matches!(self, InputToken::Char(c) if c.is_whitespace())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplaySegment {
+    Text(String),
+    PasteBadge(String),
+}
+
+impl DisplaySegment {
+    pub fn width(&self) -> usize {
+        match self {
+            DisplaySegment::Text(s) | DisplaySegment::PasteBadge(s) => s.width(),
+        }
+    }
+}
+
+fn push_segment(out: &mut Vec<DisplaySegment>, token: &InputToken) {
+    match token {
+        InputToken::Char(c) => {
+            if let Some(DisplaySegment::Text(s)) = out.last_mut() {
+                s.push(*c);
+            } else {
+                out.push(DisplaySegment::Text(c.to_string()));
+            }
+        }
+        InputToken::Paste { char_count, .. } => {
+            out.push(DisplaySegment::PasteBadge(format!(" {char_count} chars ")));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PromptLineState {
-    chars: Vec<char>,
+    tokens: Vec<InputToken>,
     cursor: usize,
 }
 
 impl PromptLineState {
     pub fn new(initial: Option<&str>) -> Self {
-        let chars: Vec<char> = initial.unwrap_or("").chars().collect();
-        let cursor = chars.len();
-        Self { chars, cursor }
+        let tokens: Vec<InputToken> = initial
+            .unwrap_or("")
+            .chars()
+            .map(InputToken::Char)
+            .collect();
+        let cursor = tokens.len();
+        Self { tokens, cursor }
     }
 
     pub fn insert(&mut self, c: char) {
-        self.chars.insert(self.cursor, c);
+        self.tokens.insert(self.cursor, InputToken::Char(c));
         self.cursor += 1;
+    }
+
+    pub fn insert_raw_str(&mut self, s: &str) {
+        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        for c in normalized.chars() {
+            if c == '\n' {
+                continue;
+            }
+            self.insert(c);
+        }
+    }
+
+    /// Inserts pasted text as a compact atomic badge when long (>= 80 chars) or multiline.
+    pub fn insert_paste(&mut self, raw: String) {
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let n = normalized.chars().count();
+        if n == 0 {
+            return;
+        }
+        if n >= 80 || normalized.contains('\n') {
+            self.tokens.insert(
+                self.cursor,
+                InputToken::Paste {
+                    content: normalized,
+                    char_count: n,
+                },
+            );
+            self.cursor += 1;
+        } else {
+            for c in normalized.chars() {
+                self.insert(c);
+            }
+        }
     }
 
     pub fn backspace(&mut self) {
         if self.cursor > 0 {
             self.cursor -= 1;
-            self.chars.remove(self.cursor);
+            self.tokens.remove(self.cursor);
         }
     }
 
     pub fn delete(&mut self) {
-        if self.cursor < self.chars.len() {
-            self.chars.remove(self.cursor);
+        if self.cursor < self.tokens.len() {
+            self.tokens.remove(self.cursor);
         }
     }
 
@@ -61,7 +149,7 @@ impl PromptLineState {
     }
 
     pub fn move_right(&mut self) {
-        if self.cursor < self.chars.len() {
+        if self.cursor < self.tokens.len() {
             self.cursor += 1;
         }
     }
@@ -71,36 +159,43 @@ impl PromptLineState {
     }
 
     pub fn move_end(&mut self) {
-        self.cursor = self.chars.len();
+        self.cursor = self.tokens.len();
     }
 
     pub fn delete_word_back(&mut self) {
-        while self.cursor > 0 && self.chars[self.cursor - 1].is_whitespace() {
+        while self.cursor > 0 && self.tokens[self.cursor - 1].is_ws() {
             self.cursor -= 1;
-            self.chars.remove(self.cursor);
+            self.tokens.remove(self.cursor);
         }
-        while self.cursor > 0 && !self.chars[self.cursor - 1].is_whitespace() {
+        while self.cursor > 0 && !self.tokens[self.cursor - 1].is_ws() {
             self.cursor -= 1;
-            self.chars.remove(self.cursor);
+            self.tokens.remove(self.cursor);
         }
     }
 
     pub fn clear(&mut self) {
-        self.chars.clear();
+        self.tokens.clear();
         self.cursor = 0;
     }
 
     pub fn set_text(&mut self, text: &str) {
-        self.chars = text.chars().collect();
-        self.cursor = self.chars.len();
+        self.tokens = text.chars().map(InputToken::Char).collect();
+        self.cursor = self.tokens.len();
     }
 
     pub fn text(&self) -> String {
-        self.chars.iter().collect()
+        let mut out = String::new();
+        for tok in &self.tokens {
+            match tok {
+                InputToken::Char(c) => out.push(*c),
+                InputToken::Paste { content, .. } => out.push_str(content),
+            }
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
-        self.chars.is_empty()
+        self.tokens.is_empty()
     }
 
     /// Handles editing and navigation keys. Returns `true` if the key mutated state.
@@ -157,12 +252,14 @@ impl PromptLineState {
         }
     }
 
-    /// Computes a single-line horizontal window around the cursor strictly fitting `max_cols`
-    /// (`width(scrolled_indicator) + width(before) + 1 (cursor) + width(after) <= max_cols`).
-    /// Returns `(before_cursor, after_cursor, scrolled_left)`.
-    pub fn visible_window(&self, max_cols: usize) -> (String, String, bool) {
+    /// Computes a single-line horizontal window of display segments around the cursor fitting `max_cols`.
+    /// Returns `(before_segments, after_segments, scrolled_left)`.
+    pub fn visible_segments(
+        &self,
+        max_cols: usize,
+    ) -> (Vec<DisplaySegment>, Vec<DisplaySegment>, bool) {
         if max_cols == 0 {
-            return (String::new(), String::new(), false);
+            return (Vec::new(), Vec::new(), false);
         }
         let mut start = 0usize;
         let base_budget = max_cols.saturating_sub(1);
@@ -170,9 +267,9 @@ impl PromptLineState {
             let scrolled_left = start > 0;
             let indicator_w = usize::from(scrolled_left);
             let avail = base_budget.saturating_sub(indicator_w);
-            let before_width: usize = self.chars[start..self.cursor]
+            let before_width: usize = self.tokens[start..self.cursor]
                 .iter()
-                .map(|c| c.width().unwrap_or(1))
+                .map(InputToken::display_width)
                 .sum();
             if before_width <= avail || start >= self.cursor {
                 break;
@@ -184,19 +281,38 @@ impl PromptLineState {
         let indicator_w = usize::from(scrolled_left);
         let avail = base_budget.saturating_sub(indicator_w);
 
-        let before: String = self.chars[start..self.cursor].iter().collect();
-        let used: usize = before.chars().map(|c| c.width().unwrap_or(1)).sum();
-        let mut after = String::new();
+        let mut before = Vec::new();
+        let mut used = 0usize;
+        for tok in &self.tokens[start..self.cursor] {
+            used += tok.display_width();
+            push_segment(&mut before, tok);
+        }
+
+        let mut after = Vec::new();
         let mut rem = avail.saturating_sub(used);
-        for &ch in &self.chars[self.cursor..] {
-            let w = ch.width().unwrap_or(1);
+        for tok in &self.tokens[self.cursor..] {
+            let w = tok.display_width();
             if w > rem {
                 break;
             }
-            after.push(ch);
+            push_segment(&mut after, tok);
             rem -= w;
         }
         (before, after, scrolled_left)
+    }
+
+    /// Plain-text wrapper around `visible_segments` for callers that don't style paste badges separately.
+    #[cfg(test)]
+    pub fn visible_window(&self, max_cols: usize) -> (String, String, bool) {
+        let (b, a, scrolled) = self.visible_segments(max_cols);
+        let flatten = |segs: Vec<DisplaySegment>| -> String {
+            segs.into_iter()
+                .map(|s| match s {
+                    DisplaySegment::Text(t) | DisplaySegment::PasteBadge(t) => t,
+                })
+                .collect()
+        };
+        (flatten(b), flatten(a), scrolled)
     }
 }
 
@@ -209,7 +325,8 @@ impl RawGuard {
         enable_raw_mode().map_err(|e| UiError::Io(e.to_string()))?;
         RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
         let mut stdout = io::stdout();
-        execute!(stdout, Hide).map_err(|e| {
+        execute!(stdout, Hide, EnableBracketedPaste).map_err(|e| {
+            let _ = execute!(stdout, DisableBracketedPaste, Show);
             let _ = disable_raw_mode();
             RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
             UiError::Io(e.to_string())
@@ -220,7 +337,7 @@ impl RawGuard {
     fn restore(&mut self) {
         if self.active {
             let mut stdout = io::stdout();
-            let _ = execute!(stdout, Show);
+            let _ = execute!(stdout, DisableBracketedPaste, Show);
             let _ = stdout.flush();
             let _ = disable_raw_mode();
             RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
@@ -493,15 +610,28 @@ pub async fn read_inline_action(
             Ok(true) => {
                 let Ok(ev) = read() else { continue };
                 let Event::Key(key) = ev else {
-                    if let Event::Resize(w, h) = ev {
-                        let reserve = if can_show_walker(show_mascot, w, h) { 6 } else { 1 };
-                        origin_y = origin_y.min(h.saturating_sub(reserve));
-                        clear_from(origin_y);
-                        let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
-                        if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
-                            walker.clamp_to_width(w as usize);
-                            render_walker_scene(origin_y, &walker, ccol, w, tick, seed as usize);
+                    match ev {
+                        Event::Paste(text) => {
+                            state.insert_paste(text);
+                            tick = tick.wrapping_add(1);
+                            let (w, h) = term_size().unwrap_or((80, 24));
+                            let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
+                            if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
+                                walker.step(w as usize, tick);
+                                render_walker_scene(origin_y, &walker, ccol, w, tick, seed as usize);
+                            }
                         }
+                        Event::Resize(w, h) => {
+                            let reserve = if can_show_walker(show_mascot, w, h) { 6 } else { 1 };
+                            origin_y = origin_y.min(h.saturating_sub(reserve));
+                            clear_from(origin_y);
+                            let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
+                            if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
+                                walker.clamp_to_width(w as usize);
+                                render_walker_scene(origin_y, &walker, ccol, w, tick, seed as usize);
+                            }
+                        }
+                        _ => {}
                     }
                     continue;
                 };
@@ -780,19 +910,18 @@ fn render_bar(
         cursor_col = prefix_plain_len;
         let _ = write!(stdout, "{cursor_glyph}\x1b[38;2;100;116;139m{ph_shown}\x1b[0m");
     } else {
-        let (before, after, scrolled_left) = state.visible_window(avail_input.max(2));
+        let (before, after, scrolled_left) = state.visible_segments(avail_input.max(2));
         let ind_w = usize::from(scrolled_left);
-        let bw: usize = before.chars().map(|c| c.width().unwrap_or(1)).sum();
-        let aw: usize = after.chars().map(|c| c.width().unwrap_or(1)).sum();
+        let bw: usize = before.iter().map(DisplaySegment::width).sum();
+        let aw: usize = after.iter().map(DisplaySegment::width).sum();
         input_used_cols = ind_w + bw + 1 + aw;
         cursor_col = prefix_plain_len + ind_w + bw;
         if scrolled_left {
             let _ = write!(stdout, "\x1b[38;2;100;116;139m‹\x1b[0m");
         }
-        let _ = write!(
-            stdout,
-            "\x1b[1;38;2;248;250;252m{before}\x1b[0m{cursor_glyph}\x1b[1;38;2;248;250;252m{after}\x1b[0m"
-        );
+        write_display_segments(&mut stdout, &before);
+        let _ = write!(stdout, "{cursor_glyph}");
+        write_display_segments(&mut stdout, &after);
     }
 
     if show_right {
@@ -815,6 +944,19 @@ fn render_bar(
 
     let _ = stdout.flush();
     cursor_col
+}
+
+fn write_display_segments(stdout: &mut io::Stdout, segs: &[DisplaySegment]) {
+    for seg in segs {
+        match seg {
+            DisplaySegment::Text(t) => {
+                let _ = write!(stdout, "\x1b[1;38;2;248;250;252m{t}\x1b[0m");
+            }
+            DisplaySegment::PasteBadge(b) => {
+                let _ = write!(stdout, "\x1b[1;38;2;196;181;253;48;2;45;43;72m{b}\x1b[0m");
+            }
+        }
+    }
 }
 
 fn is_ctrl(key: &KeyEvent, ch: char) -> bool {
@@ -951,5 +1093,33 @@ mod tests {
         assert_eq!(walker_expression(&watching, 40, 0).0, "►_►");
         assert_eq!(walker_expression(&watching, 2, 0).0, "◄_◄");
         assert_eq!(walker_expression(&watching, 14, 0).0, "◓_◓");
+    }
+
+    #[test]
+    fn paste_badge_collapses_long_and_multiline_text_and_preserves_full_content() {
+        let mut s = PromptLineState::new(Some("check "));
+        s.insert_paste("short paste".to_string());
+        assert_eq!(s.text(), "check short paste");
+        assert_eq!(s.tokens.len(), "check short paste".chars().count());
+
+        let mut s2 = PromptLineState::new(Some("fix: "));
+        let long = "x".repeat(140);
+        s2.insert_paste(long.clone());
+        assert_eq!(s2.text(), format!("fix: {long}"));
+        let (before, after, _) = s2.visible_segments(40);
+        assert!(after.is_empty());
+        assert!(before.iter().any(|seg| matches!(seg, DisplaySegment::PasteBadge(b) if b == " 140 chars ")));
+        let total_w: usize = before.iter().map(DisplaySegment::width).sum::<usize>() + 1;
+        assert!(total_w <= 40);
+
+        // Single backspace removes the entire paste pill
+        s2.backspace();
+        assert_eq!(s2.text(), "fix: ");
+
+        // Multiline short paste also collapses into a badge
+        s2.insert_paste("line1\nline2".to_string());
+        let (b2, _, _) = s2.visible_segments(40);
+        assert!(b2.iter().any(|seg| matches!(seg, DisplaySegment::PasteBadge(b) if b == " 11 chars ")));
+        assert_eq!(s2.text(), "fix: line1\nline2");
     }
 }

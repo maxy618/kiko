@@ -2,7 +2,7 @@ use super::mascot::MascotMood;
 use super::{
     ModelPickerOutcome, KikoUi, PollAnswer, PollOption, StepKind, StepStatus, UiResult,
 };
-use crate::config::{Config, ProviderKind, SearchProviderKind, PROVIDER_PRESETS};
+use crate::config::{Config, ProviderKind, ReasoningEffort, SearchProviderKind, PROVIDER_PRESETS};
 use crate::llm::models::fetch_provider_models;
 use crate::sysprobe::SystemProfile;
 
@@ -110,6 +110,40 @@ pub async fn run_model_switcher(profile: &SystemProfile, cfg: &mut Config) -> Ui
     Ok(changed)
 }
 
+/// Lets the user choose the reasoning effort level passed to the active LLM provider.
+pub async fn pick_effort_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let opts: Vec<PollOption> = ReasoningEffort::ALL
+        .iter()
+        .map(|e| PollOption {
+            label: e.display_name().to_string(),
+            hint: Some(if *e == cfg.reasoning_effort {
+                format!("active · {}", e.hint())
+            } else {
+                e.hint().to_string()
+            }),
+        })
+        .collect();
+    let initial = ReasoningEffort::ALL
+        .iter()
+        .position(|e| *e == cfg.reasoning_effort)
+        .unwrap_or(0);
+
+    match ui
+        .ask_menu_backable("Reasoning effort".to_string(), opts, initial)
+        .await?
+    {
+        Some(PollAnswer::Selected(idx, _)) => {
+            if let Some(&picked) = ReasoningEffort::ALL.get(idx) {
+                cfg.reasoning_effort = picked;
+                ui.set_mood(MascotMood::Success);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// OpenCode-style interactive settings menu (`kiko settings`, or `Ctrl+P` / `/settings` from prompt bar).
 pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiResult<bool> {
     let mut ui = KikoUi::new_anchored(
@@ -121,6 +155,7 @@ pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiR
     )?;
 
     let mut any_changed = false;
+    let mut menu_cursor = 0usize;
 
     loop {
         let provider_hint = format!(
@@ -145,6 +180,14 @@ pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiR
                 hint: Some(cfg.model.clone()),
             },
             PollOption {
+                label: "Reasoning effort".to_string(),
+                hint: Some(format!(
+                    "{} · {}",
+                    cfg.reasoning_effort.display_name(),
+                    cfg.reasoning_effort.hint()
+                )),
+            },
+            PollOption {
                 label: "Provider & API key".to_string(),
                 hint: Some(provider_hint),
             },
@@ -166,39 +209,55 @@ pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiR
             },
         ];
 
-        match ui.ask_menu("Settings".to_string(), opts).await? {
-            PollAnswer::Selected(0, _) => {
+        match ui
+            .ask_menu_backable("Settings".to_string(), opts, menu_cursor)
+            .await?
+        {
+            Some(PollAnswer::Selected(0, _)) => {
+                menu_cursor = 0;
                 if pick_model_interactive(&mut ui, cfg).await? {
                     let _ = cfg.save();
                     any_changed = true;
                 }
             }
-            PollAnswer::Selected(1, _) => {
+            Some(PollAnswer::Selected(1, _)) => {
+                menu_cursor = 1;
+                if pick_effort_interactive(&mut ui, cfg).await? {
+                    let _ = cfg.save();
+                    any_changed = true;
+                }
+            }
+            Some(PollAnswer::Selected(2, _)) => {
+                menu_cursor = 2;
                 if change_provider_interactive(&mut ui, cfg).await? {
                     let _ = pick_model_interactive(&mut ui, cfg).await?;
                     let _ = cfg.save();
                     any_changed = true;
                 }
             }
-            PollAnswer::Selected(2, _) => {
-                change_search_interactive(&mut ui, cfg).await?;
-                let _ = cfg.save();
-                any_changed = true;
+            Some(PollAnswer::Selected(3, _)) => {
+                menu_cursor = 3;
+                if change_search_interactive(&mut ui, cfg).await? {
+                    let _ = cfg.save();
+                    any_changed = true;
+                }
             }
-            PollAnswer::Selected(3, _) => {
+            Some(PollAnswer::Selected(4, _)) => {
+                menu_cursor = 4;
                 cfg.ui.show_mascot = !cfg.ui.show_mascot;
                 let _ = cfg.save();
                 ui.set_mascot_enabled(cfg.ui.show_mascot);
                 any_changed = true;
             }
-            _ => {
+            None | Some(PollAnswer::Selected(5, _)) | Some(_) => {
                 match cfg.save() {
                     Ok(path) => {
                         ui.finish_with_summary(
                             &format!(
-                                "Saved ({} · {}) -> {}",
+                                "Saved ({} · {} · effort: {}) -> {}",
                                 cfg.provider.preset().display_name,
                                 cfg.model,
+                                cfg.reasoning_effort.display_name(),
                                 path.display()
                             ),
                             Some("kiko"),
@@ -233,46 +292,56 @@ pub async fn change_provider_interactive(ui: &mut KikoUi, cfg: &mut Config) -> U
         hint: Some("DeepSeek, Mistral, xAI, Cerebras, Together, Custom".to_string()),
     });
 
-    let chosen_preset = match ui
-        .ask_menu("Pick AI provider:".to_string(), first_opts)
-        .await?
-    {
-        PollAnswer::Selected(idx, _) if idx < top_indices.len() => {
-            &PROVIDER_PRESETS[top_indices[idx]]
-        }
-        _ => {
-            let more_indices = [5usize, 6, 7, 8, 9, 11, 12];
-            let more_opts: Vec<PollOption> = more_indices
-                .iter()
-                .map(|&i| {
-                    let p = &PROVIDER_PRESETS[i];
-                    PollOption {
-                        label: p.display_name.to_string(),
-                        hint: Some(p.short_desc.to_string()),
+    let mut main_cursor = 0usize;
+    let chosen_preset = loop {
+        match ui
+            .ask_menu_backable("Pick AI provider".to_string(), first_opts.clone(), main_cursor)
+            .await?
+        {
+            None => return Ok(false),
+            Some(PollAnswer::Selected(idx, _)) if idx < top_indices.len() => {
+                break &PROVIDER_PRESETS[top_indices[idx]];
+            }
+            Some(_) => {
+                main_cursor = top_indices.len();
+                let more_indices = [5usize, 6, 7, 8, 9, 11, 12];
+                let more_opts: Vec<PollOption> = more_indices
+                    .iter()
+                    .map(|&i| {
+                        let p = &PROVIDER_PRESETS[i];
+                        PollOption {
+                            label: p.display_name.to_string(),
+                            hint: Some(p.short_desc.to_string()),
+                        }
+                    })
+                    .collect();
+                match ui
+                    .ask_menu_backable("More AI providers".to_string(), more_opts, 0)
+                    .await?
+                {
+                    None => continue,
+                    Some(PollAnswer::Selected(idx, _)) => {
+                        break &PROVIDER_PRESETS[more_indices[idx]];
                     }
-                })
-                .collect();
-            match ui
-                .ask_menu("More AI providers:".to_string(), more_opts)
-                .await?
-            {
-                PollAnswer::Selected(idx, _) => &PROVIDER_PRESETS[more_indices[idx]],
-                PollAnswer::Custom(_) => &PROVIDER_PRESETS[0],
+                    Some(PollAnswer::Custom(_)) => continue,
+                }
             }
         }
     };
 
-    cfg.provider = chosen_preset.kind;
-    cfg.base_url = if chosen_preset.kind == ProviderKind::Custom {
-        let entered = ui
-            .prompt_text(
+    let next_base_url = if chosen_preset.kind == ProviderKind::Custom {
+        let Some(entered) = ui
+            .prompt_text_backable(
                 "OpenAI-compatible base URL".to_string(),
                 "url ›".to_string(),
                 chosen_preset.default_base_url.to_string(),
                 false,
                 "Example: http://localhost:8000/v1".to_string(),
             )
-            .await?;
+            .await?
+        else {
+            return Ok(false);
+        };
         Some(if entered.is_empty() {
             chosen_preset.default_base_url.to_string()
         } else {
@@ -282,25 +351,31 @@ pub async fn change_provider_interactive(ui: &mut KikoUi, cfg: &mut Config) -> U
         None
     };
 
-    if chosen_preset.needs_key {
-        let key = ui
-            .prompt_text(
+    let next_key = if chosen_preset.needs_key {
+        let Some(key) = ui
+            .prompt_text_backable(
                 format!("{} API key", chosen_preset.display_name),
                 "key ›".to_string(),
                 String::new(),
                 true,
                 format!("Get key: {} (chmod 600)", chosen_preset.key_hint),
             )
-            .await?;
-        cfg.api_key = if key.is_empty() { None } else { Some(key) };
+            .await?
+        else {
+            return Ok(false);
+        };
+        if key.is_empty() { None } else { Some(key) }
     } else {
-        cfg.api_key = None;
-    }
+        None
+    };
 
+    cfg.provider = chosen_preset.kind;
+    cfg.base_url = next_base_url;
+    cfg.api_key = next_key;
     Ok(true)
 }
 
-pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<()> {
+pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
     let search_opts = vec![
         PollOption {
             label: "Built-in (no key)".to_string(),
@@ -320,34 +395,46 @@ pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiR
         },
     ];
 
-    cfg.search.provider = match ui
-        .ask_menu("Web search backend:".to_string(), search_opts)
-        .await?
-    {
-        PollAnswer::Selected(1, _) => SearchProviderKind::Tavily,
-        PollAnswer::Selected(2, _) => SearchProviderKind::Brave,
-        PollAnswer::Selected(3, _) => SearchProviderKind::Searxng,
-        _ => SearchProviderKind::Builtin,
+    let initial = match cfg.search.provider {
+        SearchProviderKind::Builtin => 0,
+        SearchProviderKind::Tavily => 1,
+        SearchProviderKind::Brave => 2,
+        SearchProviderKind::Searxng => 3,
     };
 
-    match cfg.search.provider {
+    let next_provider = match ui
+        .ask_menu_backable("Web search backend".to_string(), search_opts, initial)
+        .await?
+    {
+        None => return Ok(false),
+        Some(PollAnswer::Selected(1, _)) => SearchProviderKind::Tavily,
+        Some(PollAnswer::Selected(2, _)) => SearchProviderKind::Brave,
+        Some(PollAnswer::Selected(3, _)) => SearchProviderKind::Searxng,
+        Some(_) => SearchProviderKind::Builtin,
+    };
+
+    match next_provider {
         SearchProviderKind::Tavily | SearchProviderKind::Brave => {
-            let key = ui
-                .prompt_text(
-                    format!("{} key", cfg.search.provider.display_name()),
+            let Some(key) = ui
+                .prompt_text_backable(
+                    format!("{} key", next_provider.display_name()),
                     "key ›".to_string(),
                     String::new(),
                     true,
                     "Leave blank to keep built-in fallback".to_string(),
                 )
-                .await?;
+                .await?
+            else {
+                return Ok(false);
+            };
+            cfg.search.provider = next_provider;
             if !key.is_empty() {
                 cfg.search.api_key = Some(key);
             }
         }
         SearchProviderKind::Searxng => {
-            let url = ui
-                .prompt_text(
+            let Some(url) = ui
+                .prompt_text_backable(
                     "SearXNG instance URL".to_string(),
                     "url ›".to_string(),
                     cfg.search
@@ -357,14 +444,20 @@ pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiR
                     false,
                     "Must support ?format=json".to_string(),
                 )
-                .await?;
+                .await?
+            else {
+                return Ok(false);
+            };
+            cfg.search.provider = next_provider;
             if !url.is_empty() {
                 cfg.search.searxng_url = Some(url);
             }
         }
-        SearchProviderKind::Builtin => {}
+        SearchProviderKind::Builtin => {
+            cfg.search.provider = next_provider;
+        }
     }
 
     cfg.search.use_provider_native_search = false;
-    Ok(())
+    Ok(true)
 }

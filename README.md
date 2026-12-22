@@ -5,7 +5,7 @@
 Small Linux terminal assistant written in Rust. It reads your distro and hardware from `/etc` and `/proc`, asks before installing or changing anything, and leaves a short plain log in scrollback when it exits.
 
 - 3.8 MB stripped binary (`libc` + `libgcc_s` only, no runtime)
-- ~1,272 tokens total prompt + tool schemas (`~515` system + `~757` tools, measured by `kiko info`)
+- ~1,366 tokens total prompt + tool schemas (`~603` system + `~763` tools, measured by `kiko info`)
 - No background daemon, no telemetry
 
 ## Preview
@@ -20,11 +20,11 @@ Medium task (checks local state and Flathub, shows a `Confirm` prompt that shift
 
 ![kiko medium live demo](assets/medium.gif)
 
-Complex task (enters planning mode, steps through a numbered sliding checklist, asks a high-contrast `?` poll, creates and checks files inside an isolated `/tmp/kiko-sandbox`):
+Complex task (enters planning mode, steps through a numbered pill `TODO` strip, asks a high-contrast `?` poll, runs non-interactive commands captured inside the card without flooding scrollback inside an isolated `/tmp/kiko-sandbox`):
 
 ![kiko complex live demo](assets/complex.gif)
 
-Settings and live searchable model picker (`kiko settings` / `kiko model`):
+Settings with reasoning effort selector, `Esc`-back navigation, and live searchable model picker (`kiko settings` / `kiko model`):
 
 ![kiko settings](assets/settings.gif)
 
@@ -49,30 +49,36 @@ Run `kiko` and press Enter. The line turns into a single-line scrolling input ba
 
 ```sh
 kiko                         # opens the inline prompt bar
-kiko settings                # switch model, provider, search backend, mascot
+kiko settings                # switch model, effort, provider, search backend, mascot
 kiko model                   # jump straight to searchable model picker
 kiko update                  # check GitHub releases and update now
 kiko info                    # print detected host details, prompt budget, and log dir
 kiko config                  # show current config (API key masked)
 kiko --no-mascot             # hide the buddy animation
 kiko -m provider/model       # override model for one run
+kiko --effort medium         # override reasoning effort (default, off, low, medium, high, max)
 kiko demo --prompt           # offline simple-mode demo
 kiko demo --prompt --complex # offline planning-mode demo
 ```
 
-Inside the prompt bar: `Ctrl+P` or `/settings` opens settings, `/model` opens the model picker.
+Inside the prompt bar: `Ctrl+P` or `/settings` opens settings, `/model` opens the model picker. Long or multiline pastes collapse into a compact character-count badge while keeping the full text.
 
 Inside a session:
 - `Ctrl+O` (or `Ctrl+E`) toggles the full step trace.
 - On `Confirm`, press `←`/`→` to pick `Run` (green), `Edit` (yellow, lets you tell `kiko` what to change or press `Tab` to edit the raw command), or `Skip` (red).
-- When a task finishes, the same frame offers `» anything else?` for follow-up questions; press `Enter` on an empty line or `Ctrl+C` to exit to a compact 3-line plain log.
+- In `kiko settings`, press `Esc` inside any submenu to return to the previous screen.
+- When a task finishes, the same frame offers `» anything else?` for follow-up questions (`↑`/`↓` scrolls long replies); press `Enter` on an empty line or `Ctrl+C` to exit to a compact 3-line plain log.
 - Session logs rotate automatically in `~/.local/state/kiko/logs` (capped at 50 files, 14 days, 5 MB).
 
 ## What it does
 
 - Detects distro, kernel, CPU, RAM, GPU (via `/sys/class/drm`), desktop session, `sudo`, and installed package managers.
-- Uses direct mode for quick checks and single-app installs, and planning mode (numbered sliding checklist) for multi-step audits, web research, config changes, and verification.
+- Uses direct mode for quick checks and single-app installs, and planning mode (numbered pill `TODO` strip with internal step notes) for multi-step audits, archives, debugging, and config changes.
+- Inspects files, archives, and paths before acting, and flags mismatches instead of blindly executing wrong commands.
 - Asks an arrow-key `?` poll (supports batching multiple questions as `1/N`) whenever more than one approach exists, and requires confirmation before running state-changing commands.
+- Captures non-interactive command output inside the card so verbose tools (like `unzip`) do not flood or shift your terminal; drops to a raw TTY only for `sudo` and interactive commands.
+- Retries transient HTTP errors (`429`, `5xx`) and connection failures automatically with exponential backoff, and shows styled error cards when a provider stays unreachable.
+- Lets you configure reasoning effort per provider (`default`, `off`, `low`, `medium`, `high`, `max`) right below `Model`, and falls back cleanly if a model rejects the parameter.
 - Trims large shell and web outputs by keyword relevance and compacts older tool replies so free-tier APIs do not blow through their context window.
 - Adapts cleanly on terminal resize and zoom without duplicating frames or touching scrollback lines above it.
 - Keeps internal UI, polls, and exit logs in English. Final answers match the language you asked in.

@@ -1,5 +1,8 @@
-use super::{format_http_error, LlmResponse, Message, Role, ToolCall, ToolDef};
-use crate::config::{Config, ProviderKind};
+use super::{
+    format_http_error, is_reasoning_param_rejected, send_with_backoff, LlmResponse, Message, Role,
+    ToolCall, ToolDef,
+};
+use crate::config::{Config, ProviderKind, ReasoningEffort};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -23,50 +26,80 @@ pub async fn call(
         model.push_str(":online");
     }
 
-    let payload = build_payload(&model, system_prompt, messages, tools);
+    let mut payload = build_payload(&model, system_prompt, messages, tools);
+    apply_reasoning_effort(&mut payload, config.provider, config.reasoning_effort);
+    let provider_name = config.provider.preset().display_name;
 
-    let mut attempt = 0u8;
-    let (status, body) = loop {
-        let mut req = http.post(&url).json(&payload);
-        if let Some(key) = api_key {
-            if !key.trim().is_empty() {
-                req = req.bearer_auth(key.trim());
-            }
+    let send_once = |body: &Value| {
+        let http = http.clone();
+        let url = url.clone();
+        let body = body.clone();
+        let api_key = api_key.map(str::to_string);
+        let is_openrouter = config.provider == ProviderKind::OpenRouter;
+        async move {
+            send_with_backoff(provider_name, &url, || {
+                let mut req = http.post(&url).json(&body);
+                if let Some(ref key) = api_key {
+                    if !key.trim().is_empty() {
+                        req = req.bearer_auth(key.trim());
+                    }
+                }
+                if is_openrouter {
+                    req = req
+                        .header("HTTP-Referer", "https://github.com/maxy618/kiko")
+                        .header("X-Title", "kiko");
+                }
+                req
+            })
+            .await
         }
-        if config.provider == ProviderKind::OpenRouter {
-            req = req
-                .header("HTTP-Referer", "https://github.com/maxy618/kiko")
-                .header("X-Title", "kiko");
-        }
-
-        let resp = req.send().await.with_context(|| {
-            format!(
-                "Failed connecting to {} ({url})",
-                config.provider.preset().display_name
-            )
-        })?;
-        let status = resp.status();
-        let body = resp.text().await.context("Failed reading LLM response")?;
-
-        if matches!(status.as_u16(), 429 | 502 | 503) && attempt == 0 {
-            attempt += 1;
-            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-            continue;
-        }
-        break (status, body);
     };
 
+    let (mut status, mut body) = send_once(&payload).await?;
+
+    if config.reasoning_effort != ReasoningEffort::Default
+        && is_reasoning_param_rejected(status, &body)
+    {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("reasoning");
+            obj.remove("reasoning_effort");
+        }
+        (status, body) = send_once(&payload).await?;
+    }
+
     if !status.is_success() {
-        return Err(format_http_error(
-            config.provider.preset().display_name,
-            status,
-            &body,
-        ));
+        return Err(format_http_error(provider_name, status, &body));
     }
 
     let json: Value = serde_json::from_str(&body)
-        .with_context(|| format!("Invalid JSON from {}", config.provider.preset().display_name))?;
+        .with_context(|| format!("Invalid JSON from {provider_name}"))?;
     parse_response(&json)
+}
+
+pub fn apply_reasoning_effort(body: &mut Value, provider: ProviderKind, effort: ReasoningEffort) {
+    if effort == ReasoningEffort::Default {
+        return;
+    }
+    if provider == ProviderKind::OpenRouter {
+        let val = match effort {
+            ReasoningEffort::Default => return,
+            ReasoningEffort::Off => "none",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::Max => "xhigh",
+        };
+        body["reasoning"] = json!({ "effort": val });
+    } else {
+        let val = match effort {
+            ReasoningEffort::Default => return,
+            ReasoningEffort::Off => "none",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High | ReasoningEffort::Max => "high",
+        };
+        body["reasoning_effort"] = json!(val);
+    }
 }
 
 pub fn build_payload(
@@ -331,5 +364,24 @@ mod tests {
 
         let broken = Value::String("{not json".into());
         assert_eq!(parse_tool_arguments(broken), json!({}));
+    }
+
+    #[test]
+    fn maps_reasoning_effort_for_openrouter_and_openai() {
+        let mut or_body = json!({"model": "test"});
+        apply_reasoning_effort(&mut or_body, ProviderKind::OpenRouter, ReasoningEffort::Max);
+        assert_eq!(or_body["reasoning"]["effort"], "xhigh");
+
+        let mut or_def = json!({"model": "test"});
+        apply_reasoning_effort(&mut or_def, ProviderKind::OpenRouter, ReasoningEffort::Default);
+        assert!(or_def.get("reasoning").is_none());
+
+        let mut oai_body = json!({"model": "o4-mini"});
+        apply_reasoning_effort(&mut oai_body, ProviderKind::OpenAi, ReasoningEffort::Max);
+        assert_eq!(oai_body["reasoning_effort"], "high");
+
+        let mut oai_off = json!({"model": "gpt-4.1"});
+        apply_reasoning_effort(&mut oai_off, ProviderKind::OpenAi, ReasoningEffort::Off);
+        assert_eq!(oai_off["reasoning_effort"], "none");
     }
 }

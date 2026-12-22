@@ -286,10 +286,69 @@ pub struct CustomModel {
     pub provider: Option<ProviderKind>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    #[default]
+    Default,
+    Off,
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub const ALL: &'static [ReasoningEffort] = &[
+        ReasoningEffort::Default,
+        ReasoningEffort::Off,
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Max,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ReasoningEffort::Default => "default",
+            ReasoningEffort::Off => "off",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::Max => "max",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            ReasoningEffort::Default => "provider decides",
+            ReasoningEffort::Off => "disable thinking",
+            ReasoningEffort::Low => "fast · light reasoning",
+            ReasoningEffort::Medium => "balanced depth",
+            ReasoningEffort::High => "deep reasoning",
+            ReasoningEffort::Max => "maximum reasoning budget",
+        }
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "default" | "auto" => Some(ReasoningEffort::Default),
+            "off" | "none" | "disabled" => Some(ReasoningEffort::Off),
+            "low" | "minimal" => Some(ReasoningEffort::Low),
+            "medium" | "med" => Some(ReasoningEffort::Medium),
+            "high" => Some(ReasoningEffort::High),
+            "max" | "xhigh" => Some(ReasoningEffort::Max),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub provider: ProviderKind,
     pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: ReasoningEffort,
     #[serde(default)]
     pub api_key: Option<String>,
     #[serde(default)]
@@ -411,6 +470,7 @@ mod tests {
         let cfg = Config {
             provider: ProviderKind::Groq,
             model: "llama-3.3-70b-versatile".into(),
+            reasoning_effort: ReasoningEffort::Medium,
             api_key: Some("gsk_test1234567890".into()),
             base_url: None,
             custom_models: vec![],
@@ -426,9 +486,20 @@ mod tests {
         let decoded: Config = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.provider, ProviderKind::Groq);
         assert_eq!(decoded.model, "llama-3.3-70b-versatile");
+        assert_eq!(decoded.reasoning_effort, ReasoningEffort::Medium);
         assert!(decoded.ui.show_mascot);
         assert!(decoded.search.use_provider_native_search);
         assert_eq!(decoded.masked_key(), "gsk_••••7890");
+    }
+
+    #[test]
+    fn reasoning_effort_defaults_when_absent_from_old_toml() {
+        let legacy = "provider = \"open_router\"\nmodel = \"test/model\"\n";
+        let decoded: Config = toml::from_str(legacy).unwrap();
+        assert_eq!(decoded.reasoning_effort, ReasoningEffort::Default);
+        assert_eq!(ReasoningEffort::from_cli_str("xhigh"), Some(ReasoningEffort::Max));
+        assert_eq!(ReasoningEffort::from_cli_str("none"), Some(ReasoningEffort::Off));
+        assert_eq!(ReasoningEffort::from_cli_str("invalid"), None);
     }
 
     #[test]
@@ -436,6 +507,7 @@ mod tests {
         let mut cfg = Config {
             provider: ProviderKind::OpenRouter,
             model: "google/gemini-3.8-flash".into(),
+            reasoning_effort: ReasoningEffort::Default,
             api_key: None,
             base_url: None,
             custom_models: vec![],

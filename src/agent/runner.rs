@@ -17,7 +17,8 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
-const MAX_AGENT_STEPS: usize = 24;
+const LOOP_GUARD_IDENTICAL_FAILS: usize = 5;
+const RUNAWAY_SAFETY_CEILING: usize = 200;
 
 struct FinalSummary {
     summary: String,
@@ -153,8 +154,10 @@ async fn run_loop(
     title_set_by_llm: &mut bool,
 ) -> std::result::Result<FinalSummary, UiError> {
     let mut next_llm_mood = MascotMood::Thinking;
+    let mut last_fail_sig: Option<String> = None;
+    let mut consecutive_same_fail = 0usize;
 
-    for _step in 0..MAX_AGENT_STEPS {
+    for _step in 0..RUNAWAY_SAFETY_CEILING {
         trim::compact_old_tool_messages(messages, 2, 450);
         let wait_label = if next_llm_mood == MascotMood::Planning {
             "planning..."
@@ -192,7 +195,7 @@ async fn run_loop(
                 return Ok(FinalSummary {
                     summary: format!("{err}"),
                     changes: Vec::new(),
-                    next_tip: Some("kiko setup".to_string()),
+                    next_tip: None,
                     is_error: true,
                 });
             }
@@ -281,7 +284,7 @@ async fn run_loop(
                         .get("title")
                         .and_then(|v| v.as_str())
                         .map(String::from);
-                    let items = parse_todo_items(args.get("items"));
+                    let (items, notes) = parse_todo_items_with_notes(args.get("items"));
                     if !items.is_empty() {
                         ui.set_todos(title.clone(), items.clone());
                         let note = format!(
@@ -290,6 +293,14 @@ async fn run_loop(
                             items.len()
                         );
                         session_log.log_event("todo", &note);
+                        for (i, n) in notes.iter().enumerate() {
+                            if let Some(detail) = n {
+                                session_log.log_event(
+                                    "todo_note",
+                                    &format!("{}. {}: {detail}", i + 1, items[i].text),
+                                );
+                            }
+                        }
                         ui.push_trace(StepKind::Todo, StepStatus::Done, note, None);
                         messages.push(Message::tool_result(
                             call.id,
@@ -489,9 +500,17 @@ async fn run_loop(
                     let cmd = str_arg(args, "command");
                     let label = str_arg_or(args, "label", "running command");
                     let impact = str_arg_or(args, "impact", "normal");
+                    let requires_sudo = bool_arg_or(args, "requires_sudo", false);
 
                     match guard.validate_mutation(&cmd, &impact) {
                         GuardDecision::RejectToLlm(reject_msg) => {
+                            let sig = format!("reject:{cmd}");
+                            if last_fail_sig.as_deref() == Some(sig.as_str()) {
+                                consecutive_same_fail += 1;
+                            } else {
+                                last_fail_sig = Some(sig);
+                                consecutive_same_fail = 1;
+                            }
                             session_log.log_event("guard", &format!("requested choice before: {cmd}"));
                             // Keep compact UI calm & quiet — bounce silently back to LLM; visible in `ctrl+o` trace!
                             ui.push_trace(
@@ -501,6 +520,14 @@ async fn run_loop(
                                 Some(cmd),
                             );
                             messages.push(Message::tool_result(call.id, call.name, reject_msg));
+                            if consecutive_same_fail >= LOOP_GUARD_IDENTICAL_FAILS {
+                                return Ok(FinalSummary {
+                                    summary: "Stopped repeating the same blocked command.".to_string(),
+                                    changes: Vec::new(),
+                                    next_tip: None,
+                                    is_error: true,
+                                });
+                            }
                         }
                         GuardDecision::RequireConfirm {
                             effective_impact,
@@ -516,35 +543,98 @@ async fn run_loop(
                                 .await?
                             {
                                 ConfirmAction::Run(approved_cmd) => {
-                                    let code = ui.run_native_command(&approved_cmd)?;
-                                    session_log.record_command(&approved_cmd, code);
-                                    let status = if code == 0 {
-                                        StepStatus::Done
-                                    } else {
-                                        StepStatus::Error
-                                    };
-                                    let idx = ui.push_active_step(
-                                        StepKind::Run,
-                                        label.clone(),
-                                        Some(approved_cmd.clone()),
-                                    );
-                                    ui.update_step(
-                                        idx,
-                                        status,
-                                        Some(label),
-                                        Some(if code == 0 {
-                                            "ok".into()
+                                    if needs_interactive_tty(&approved_cmd, requires_sudo) {
+                                        let code = ui.run_native_command(&approved_cmd)?;
+                                        session_log.record_command(&approved_cmd, code);
+                                        let status = if code == 0 {
+                                            last_fail_sig = None;
+                                            consecutive_same_fail = 0;
+                                            StepStatus::Done
                                         } else {
-                                            format!("exit {code}")
-                                        }),
-                                    );
-                                    messages.push(Message::tool_result(
-                                        call.id,
-                                        call.name,
-                                        format!(
-                                            "User approved and executed `{approved_cmd}`. Exit code: {code}."
-                                        ),
-                                    ));
+                                            let sig = format!("cmd:{approved_cmd}:{code}");
+                                            if last_fail_sig.as_deref() == Some(sig.as_str()) {
+                                                consecutive_same_fail += 1;
+                                            } else {
+                                                last_fail_sig = Some(sig);
+                                                consecutive_same_fail = 1;
+                                            }
+                                            StepStatus::Error
+                                        };
+                                        ui.push_completed_step(
+                                            StepKind::Run,
+                                            status,
+                                            label,
+                                            Some(approved_cmd.clone()),
+                                            Some(if code == 0 {
+                                                "ok".into()
+                                            } else {
+                                                format!("exit {code}")
+                                            }),
+                                        );
+                                        messages.push(Message::tool_result(
+                                            call.id,
+                                            call.name,
+                                            format!(
+                                                "User approved and executed `{approved_cmd}`. Exit code: {code}."
+                                            ),
+                                        ));
+                                    } else {
+                                        let (code, out) = ui
+                                            .run_with_spinner(
+                                                MascotMood::Working,
+                                                StepKind::Run,
+                                                label.clone(),
+                                                Some(approved_cmd.clone()),
+                                                run_captured_command(&approved_cmd),
+                                            )
+                                            .await?;
+                                        session_log.record_command(&approved_cmd, code);
+                                        let idx = ui.steps.len().saturating_sub(1);
+                                        let status = if code == 0 {
+                                            last_fail_sig = None;
+                                            consecutive_same_fail = 0;
+                                            StepStatus::Done
+                                        } else {
+                                            let sig = format!("cmd:{approved_cmd}:{code}");
+                                            if last_fail_sig.as_deref() == Some(sig.as_str()) {
+                                                consecutive_same_fail += 1;
+                                            } else {
+                                                last_fail_sig = Some(sig);
+                                                consecutive_same_fail = 1;
+                                            }
+                                            StepStatus::Error
+                                        };
+                                        ui.update_step(
+                                            idx,
+                                            status,
+                                            Some(label.clone()),
+                                            Some(if code == 0 {
+                                                "ok".into()
+                                            } else {
+                                                format!("exit {code}")
+                                            }),
+                                        );
+                                        let trimmed = trim::trim_shell_output(
+                                            &out,
+                                            &format!("{user_prompt} {label} {approved_cmd}"),
+                                            2200,
+                                        );
+                                        messages.push(Message::tool_result(
+                                            call.id,
+                                            call.name,
+                                            format!(
+                                                "User approved and executed `{approved_cmd}`. Exit code: {code}.\n{trimmed}"
+                                            ),
+                                        ));
+                                    }
+                                    if consecutive_same_fail >= LOOP_GUARD_IDENTICAL_FAILS {
+                                        return Ok(FinalSummary {
+                                            summary: "Stopped after the same command failed repeatedly.".to_string(),
+                                            changes: Vec::new(),
+                                            next_tip: None,
+                                            is_error: true,
+                                        });
+                                    }
                                 }
                                 ConfirmAction::Edit(feedback) => {
                                     session_log.log_event(
@@ -618,10 +708,10 @@ async fn run_loop(
     }
 
     Ok(FinalSummary {
-        summary: "Stopped after max steps.".to_string(),
+        summary: "Stopped after reaching the safety step limit.".to_string(),
         changes: Vec::new(),
         next_tip: None,
-        is_error: false,
+        is_error: true,
     })
 }
 
@@ -798,7 +888,7 @@ pub async fn run_demo(
                     demo_cmd,
                     ImpactLevel::Hardware,
                     Some("enable turbo boost policy".to_string()),
-                    Some("touches CPU power scaling — default is Skip".to_string()),
+                    None,
                 )
                 .await?;
 
@@ -988,6 +1078,66 @@ pub async fn run_demo(
             ui.cancel_and_restore();
             Err(anyhow!(e))
         }
+    }
+}
+
+/// Returns true only when a command genuinely needs a live interactive TTY (e.g. sudo password, ssh, editors).
+/// Non-interactive commands (unzip, tar, rm, cp, mkdir, flatpak -y, etc.) run captured inside the TUI card so
+/// verbose stdout never floods or corrupts the terminal layout.
+pub fn needs_interactive_tty(cmd: &str, requires_sudo: bool) -> bool {
+    if requires_sudo {
+        return true;
+    }
+    let lower = cmd.to_lowercase();
+    let padded = format!(" {lower} ");
+    for pat in [
+        " sudo ", " doas ", " pkexec ", " su ", " passwd", " ssh ", " vim ", " nvim ",
+        " nano ", " vi ", " less ", " man ", " top ", " htop ", " btop ", " fzf ",
+        "| sudo ", "|sudo ", ";sudo ", "&&sudo ",
+    ] {
+        if padded.contains(pat) {
+            return true;
+        }
+    }
+    // Interactive package managers without non-interactive flags
+    let has_yes = padded.contains(" -y ")
+        || padded.contains(" --yes")
+        || padded.contains(" --noconfirm")
+        || padded.contains(" -y\n")
+        || lower.ends_with(" -y")
+        || lower.ends_with(" --noconfirm");
+    if !has_yes {
+        for pm in [" pacman -s", " dnf install", " dnf upgrade", " apt install", " apt-get install", " zypper in"] {
+            if padded.contains(pm) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn run_captured_command(cmd: &str) -> (i32, String) {
+    let fut = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+
+    match tokio::time::timeout(Duration::from_secs(300), fut).await {
+        Ok(Ok(out)) => {
+            let code = out.status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = format!(
+                "exit_code: {code}\nstdout:\n{}\nstderr:\n{}",
+                truncate(&stdout, 65536),
+                truncate(&stderr, 16384)
+            );
+            (code, combined)
+        }
+        Ok(Err(e)) => (-1, format!("error spawning command: {e}")),
+        Err(_) => (124, "error: command timed out after 300s".to_string()),
     }
 }
 
@@ -1187,36 +1337,47 @@ fn parse_poll_options(val: Option<&Value>) -> Vec<PollOption> {
         .collect()
 }
 
-fn parse_todo_items(val: Option<&Value>) -> Vec<TodoItem> {
+fn parse_todo_items_with_notes(val: Option<&Value>) -> (Vec<TodoItem>, Vec<Option<String>>) {
     let Some(arr) = val.and_then(|v| v.as_array()) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    arr.iter()
-        .filter_map(|item| {
-            let text = item
-                .get("text")
-                .or_else(|| item.get("title"))
-                .and_then(|v| v.as_str())?
-                .trim()
-                .to_string();
-            if text.is_empty() {
-                return None;
-            }
-            let status = match item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("pending")
-                .to_lowercase()
-                .as_str()
-            {
-                "done" | "completed" => TodoStatus::Done,
-                "in_progress" | "active" => TodoStatus::InProgress,
-                "skipped" | "cancelled" => TodoStatus::Skipped,
-                _ => TodoStatus::Pending,
-            };
-            Some(TodoItem { text, status })
-        })
-        .collect()
+    let mut items = Vec::new();
+    let mut notes = Vec::new();
+    for item in arr {
+        let Some(text) = item
+            .get("text")
+            .or_else(|| item.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let status = match item
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending")
+            .to_lowercase()
+            .as_str()
+        {
+            "done" | "completed" => TodoStatus::Done,
+            "in_progress" | "active" => TodoStatus::InProgress,
+            "skipped" | "cancelled" => TodoStatus::Skipped,
+            _ => TodoStatus::Pending,
+        };
+        let note = item
+            .get("note")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        items.push(TodoItem {
+            text: text.to_string(),
+            status,
+        });
+        notes.push(note);
+    }
+    (items, notes)
 }
 
 fn first_sentence(raw: &str, max_chars: usize) -> String {
@@ -1314,5 +1475,19 @@ mod tests {
         let (clean, title) = extract_inline_title("[title: battery limit setup] Let's audit sysfs.");
         assert_eq!(title.as_deref(), Some("battery limit setup"));
         assert_eq!(clean, "Let's audit sysfs.");
+    }
+
+    #[test]
+    fn classifies_interactive_vs_captured_commands() {
+        assert!(!needs_interactive_tty("unzip -o mods.zip -d /tmp/out", false));
+        assert!(!needs_interactive_tty("rm -rf /tmp/kiko-sandbox/old", false));
+        assert!(!needs_interactive_tty("flatpak install -y flathub org.telegram.desktop", false));
+        assert!(!needs_interactive_tty("sudo_var=1 echo ok", false));
+        assert!(needs_interactive_tty("sudo dnf install -y htop", false));
+        assert!(needs_interactive_tty("echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo", false));
+        assert!(needs_interactive_tty("pacman -S telegram-desktop", false));
+        assert!(!needs_interactive_tty("pacman -S --noconfirm telegram-desktop", false));
+        assert!(needs_interactive_tty("ssh user@host", false));
+        assert!(needs_interactive_tty("unzip -o foo.zip", true));
     }
 }

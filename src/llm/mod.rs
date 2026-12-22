@@ -155,6 +155,81 @@ impl LlmClient {
     }
 }
 
+pub(crate) fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+pub(crate) fn is_reasoning_param_rejected(status: reqwest::StatusCode, body: &str) -> bool {
+    if !matches!(status.as_u16(), 400 | 422) {
+        return false;
+    }
+    let lower = body.to_lowercase();
+    lower.contains("reasoning")
+        || lower.contains("thinking")
+        || lower.contains("thinkingbudget")
+        || lower.contains("effort")
+}
+
+pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let val = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs: u64 = val.parse().ok()?;
+    Some(secs.clamp(1, 10) * 1000)
+}
+
+/// Sends an HTTP request with exponential backoff (1s -> 2s -> 4s, up to 3 retries)
+/// across both transport/connection errors and transient HTTP statuses (408/429/5xx/529).
+pub(crate) async fn send_with_backoff<F>(
+    provider_name: &str,
+    url: &str,
+    mut make_req: F,
+) -> Result<(reqwest::StatusCode, String)>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    const MAX_RETRIES: u32 = 3;
+    let mut attempt = 0u32;
+
+    loop {
+        match make_req().send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let retry_after = parse_retry_after_ms(resp.headers());
+                match resp.text().await {
+                    Ok(body) => {
+                        if is_retryable_status(status) && attempt < MAX_RETRIES {
+                            let backoff_ms = retry_after.unwrap_or(1000u64 << attempt);
+                            attempt += 1;
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            continue;
+                        }
+                        return Ok((status, body));
+                    }
+                    Err(err) => {
+                        if attempt < MAX_RETRIES {
+                            let backoff_ms = 1000u64 << attempt;
+                            attempt += 1;
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            continue;
+                        }
+                        return Err(anyhow!("Failed reading {provider_name} response: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                if attempt < MAX_RETRIES {
+                    let backoff_ms = 1000u64 << attempt;
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    continue;
+                }
+                return Err(anyhow!(
+                    "Failed connecting to {provider_name} ({url}): {err}"
+                ));
+            }
+        }
+    }
+}
+
 pub fn format_http_error(provider: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
     let detail = serde_json::from_str::<Value>(body)
         .ok()
@@ -185,4 +260,34 @@ pub fn format_http_error(provider: &str, status: reqwest::StatusCode, body: &str
     };
 
     anyhow!("{provider} HTTP {status}{hint}: {detail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn classifies_retryable_statuses_and_reasoning_rejection() {
+        assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_status(StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_retryable_status(StatusCode::GATEWAY_TIMEOUT));
+        assert!(is_retryable_status(StatusCode::from_u16(529).unwrap()));
+        assert!(!is_retryable_status(StatusCode::BAD_REQUEST));
+        assert!(!is_retryable_status(StatusCode::UNAUTHORIZED));
+
+        assert!(is_reasoning_param_rejected(
+            StatusCode::BAD_REQUEST,
+            "{\"error\":{\"message\":\"Unknown parameter: reasoning_effort\"}}"
+        ));
+        assert!(is_reasoning_param_rejected(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "thinkingBudget not supported"
+        ));
+        assert!(!is_reasoning_param_rejected(
+            StatusCode::BAD_REQUEST,
+            "invalid api key"
+        ));
+    }
 }

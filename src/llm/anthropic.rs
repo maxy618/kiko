@@ -1,5 +1,8 @@
-use super::{format_http_error, LlmResponse, Message, Role, ToolCall, ToolDef};
-use crate::config::Config;
+use super::{
+    format_http_error, is_reasoning_param_rejected, send_with_backoff, LlmResponse, Message, Role,
+    ToolCall, ToolDef,
+};
+use crate::config::{Config, ReasoningEffort};
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -15,18 +18,32 @@ pub async fn call(
     let base = config.effective_base_url();
     let url = format!("{base}/messages");
 
-    let payload = build_payload(&config.model, system_prompt, messages, tools);
+    let mut payload = build_payload(&config.model, system_prompt, messages, tools);
+    apply_reasoning_effort(&mut payload, config.reasoning_effort);
 
-    let resp = http
-        .post(&url)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .json(&payload)
-        .send()
-        .await
-        .context("Failed connecting to Anthropic API")?;
-    let status = resp.status();
-    let body = resp.text().await.context("Failed reading Anthropic response")?;
+    let (mut status, mut body) = send_with_backoff("Anthropic", &url, || {
+        http.post(&url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&payload)
+    })
+    .await?;
+
+    if config.reasoning_effort != ReasoningEffort::Default
+        && is_reasoning_param_rejected(status, &body)
+    {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("thinking");
+            obj.insert("max_tokens".to_string(), json!(4096));
+        }
+        (status, body) = send_with_backoff("Anthropic", &url, || {
+            http.post(&url)
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&payload)
+        })
+        .await?;
+    }
 
     if !status.is_success() {
         return Err(format_http_error("Anthropic", status, &body));
@@ -34,6 +51,26 @@ pub async fn call(
 
     let json: Value = serde_json::from_str(&body).context("Invalid JSON from Anthropic")?;
     parse_response(&json)
+}
+
+fn apply_reasoning_effort(body: &mut Value, effort: ReasoningEffort) {
+    match effort {
+        ReasoningEffort::Default => {}
+        ReasoningEffort::Off => {
+            body["thinking"] = json!({ "type": "disabled" });
+        }
+        other => {
+            let budget = match other {
+                ReasoningEffort::Low => 2048,
+                ReasoningEffort::Medium => 6144,
+                ReasoningEffort::High => 16384,
+                ReasoningEffort::Max => 24576,
+                _ => unreachable!(),
+            };
+            body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+            body["max_tokens"] = json!(budget + 4096);
+        }
+    }
 }
 
 pub fn build_payload(

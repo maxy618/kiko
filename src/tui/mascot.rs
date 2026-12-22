@@ -203,9 +203,10 @@ impl MascotMood {
 
     fn face_str(self, tick: usize) -> &'static str {
         match self {
-            MascotMood::Idle => match tick % 34 {
-                28 | 32 => "·‿·",
-                29 | 30 | 31 => "-‿-",
+            MascotMood::Idle => match tick % 44 {
+                12..=15 => "•‿-",
+                34 | 38 => "·‿·",
+                35 | 36 | 37 => "-‿-",
                 _ => "•‿•",
             },
             MascotMood::Thinking => match (tick / 4) % 6 {
@@ -241,11 +242,12 @@ impl MascotMood {
                 8 => "·_·",
                 _ => "■_■",
             },
-            MascotMood::Asking => match tick % 26 {
+            MascotMood::Asking => match tick % 38 {
                 0..=8 => "^‿^",
-                20 => "·‿·",
-                21 | 22 => "-‿-",
-                23 => "·‿·",
+                16..=19 => "•‿-",
+                28 => "·‿·",
+                29 | 30 => "-‿-",
+                31 => "·‿·",
                 _ => "•‿•",
             },
             MascotMood::Confirm => match (tick / 6) % 3 {
@@ -253,8 +255,8 @@ impl MascotMood {
                 1 => "◎_◎",
                 _ => "◉_◉",
             },
-            MascotMood::Success => match (tick / 5) % 2 {
-                0 => "◠‿◠",
+            MascotMood::Success => match tick % 30 {
+                24 | 25 => "◠‿◠",
                 _ => "^‿^",
             },
             MascotMood::Error => "×_×",
@@ -288,7 +290,7 @@ pub fn active_phrase(mood: MascotMood, tick: usize, seed: usize) -> (&'static st
         ),
         MascotMood::Asking => (ASKING_QUIPS[(seed + slot) % ASKING_QUIPS.len()], false),
         MascotMood::Confirm => (CONFIRM_QUIPS[(seed + slot) % CONFIRM_QUIPS.len()], false),
-        MascotMood::Success => (SUCCESS_QUIPS[(seed + slot) % SUCCESS_QUIPS.len()], false),
+        MascotMood::Success => (SUCCESS_QUIPS[seed % SUCCESS_QUIPS.len()], false),
         MascotMood::Error => ("hit a snag", false),
     }
 }
@@ -380,14 +382,46 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
             0 => "▀▘ ▝▀",
             _ => "▘   ▝",
         },
-        MascotMood::Success => match (tick / 4) % 2 {
-            0 => "▘   ▝",
+        MascotMood::Success => match tick % 24 {
+            6 | 7 => "▘   ▝",
             _ => "▀▘ ▝▀",
         },
         _ => "▀▘ ▝▀",
     };
 
-    let r0 = Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]);
+    // Subtle ambient glint beside the top cap during active states (strictly within 16 cols)
+    let glint = Style::default().fg(mood.accent());
+    let r0 = match mood {
+        MascotMood::Thinking | MascotMood::Planning | MascotMood::Searching | MascotMood::Working => {
+            match (tick / 5) % 6 {
+                1 => Line::from(vec![
+                    Span::raw("   "),
+                    Span::styled("✧", glint),
+                    Span::raw(" "),
+                    Span::styled("▄▄▄▄▄", body),
+                ]),
+                4 => Line::from(vec![
+                    Span::raw("     "),
+                    Span::styled("▄▄▄▄▄", body),
+                    Span::raw(" "),
+                    Span::styled("·", glint),
+                ]),
+                _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
+            }
+        }
+        MascotMood::Success => match tick % 24 {
+            6 | 7 => Line::from(vec![
+                Span::raw("   "),
+                Span::styled("·", glint),
+                Span::raw(" "),
+                Span::styled("▄▄▄▄▄", body),
+                Span::raw(" "),
+                Span::styled("·", glint),
+            ]),
+            _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
+        },
+        _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
+    };
     let r1 = Line::from(vec![
         Span::raw("    "),
         Span::styled("▐", body),
@@ -442,6 +476,15 @@ mod tests {
             assert!(w.chars().count() <= 13, "planning verb too wide: {w}");
         }
         assert_eq!(active_phrase(MascotMood::Planning, 0, 5), ("planning", true));
+    }
+
+    #[test]
+    fn success_phrase_stays_frozen_across_ticks() {
+        let first = active_phrase(MascotMood::Success, 0, 12);
+        for tick in [1, 15, 32, 64, 120, 400] {
+            assert_eq!(active_phrase(MascotMood::Success, tick, 12), first);
+        }
+        assert!(!first.1);
     }
 
     #[test]
