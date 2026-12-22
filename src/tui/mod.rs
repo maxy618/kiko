@@ -347,6 +347,7 @@ enum ActivePanel {
         summary: String,
         next_tip: Option<String>,
         is_error: bool,
+        summary_scroll: usize,
         input: PromptLineState,
     },
     TextInput {
@@ -396,6 +397,8 @@ pub struct KikoUi {
     tick: usize,
     selection_age: usize,
     trace_age: usize,
+    scroll_glow: usize,
+    followup_max_scroll: usize,
     anim_seed: usize,
     pub steps: Vec<StepEntry>,
     pub todo_title: Option<String>,
@@ -459,6 +462,8 @@ impl KikoUi {
             tick: 0,
             selection_age: 0,
             trace_age: 0,
+            scroll_glow: 0,
+            followup_max_scroll: 0,
             anim_seed: initial_seed(),
             steps: Vec::new(),
             todo_title: None,
@@ -1528,6 +1533,7 @@ impl KikoUi {
             summary,
             next_tip,
             is_error,
+            summary_scroll: 0,
             input: PromptLineState::default(),
         };
         self.render()?;
@@ -1535,6 +1541,7 @@ impl KikoUi {
         loop {
             let Some(ev) = poll_event_wait(TICK_MS) else {
                 self.tick = self.tick.wrapping_add(1);
+                self.scroll_glow = self.scroll_glow.saturating_sub(1);
                 if self.expanded_thinking {
                     self.trace_age = self.trace_age.saturating_add(1);
                 }
@@ -1574,12 +1581,47 @@ impl KikoUi {
 
             let mut done: Option<Option<String>> = None;
             let mut trigger_voice = false;
+            let mut did_scroll = false;
+            let max_scroll = self.followup_max_scroll;
             let v_hotkey = self.voice_cfg.hotkey.clone();
-            if let ActivePanel::FollowUp { input, .. } = &mut self.panel {
+            if let ActivePanel::FollowUp {
+                summary_scroll,
+                input,
+                ..
+            } = &mut self.panel
+            {
                 if matches_hotkey(&v_hotkey, &key) {
                     trigger_voice = true;
                 } else {
                     match key.code {
+                        KeyCode::Up => {
+                            let prev = *summary_scroll;
+                            *summary_scroll = summary_scroll.saturating_sub(1).min(max_scroll);
+                            if *summary_scroll != prev || max_scroll > 0 {
+                                did_scroll = true;
+                            }
+                        }
+                        KeyCode::Down => {
+                            let prev = *summary_scroll;
+                            *summary_scroll = summary_scroll.saturating_add(1).min(max_scroll);
+                            if *summary_scroll != prev || max_scroll > 0 {
+                                did_scroll = true;
+                            }
+                        }
+                        KeyCode::PageUp => {
+                            let prev = *summary_scroll;
+                            *summary_scroll = summary_scroll.saturating_sub(4).min(max_scroll);
+                            if *summary_scroll != prev || max_scroll > 0 {
+                                did_scroll = true;
+                            }
+                        }
+                        KeyCode::PageDown => {
+                            let prev = *summary_scroll;
+                            *summary_scroll = summary_scroll.saturating_add(4).min(max_scroll);
+                            if *summary_scroll != prev || max_scroll > 0 {
+                                did_scroll = true;
+                            }
+                        }
                         KeyCode::Esc if input.is_empty() => {
                             done = Some(None);
                         }
@@ -1596,6 +1638,9 @@ impl KikoUi {
                         }
                     }
                 }
+            }
+            if did_scroll {
+                self.scroll_glow = 14;
             }
 
             if trigger_voice {
@@ -2020,6 +2065,7 @@ impl KikoUi {
             return Ok(());
         };
         let mut captured_area = None;
+        let mut captured_max_scroll: usize = 0;
         let distro = self.distro_tag.clone();
         let model = self.model_tag.clone();
         let session_title = self.session_title.clone();
@@ -2029,6 +2075,7 @@ impl KikoUi {
         let tick = self.tick;
         let sel_age = self.selection_age;
         let trace_age = self.trace_age;
+        let scroll_glow = self.scroll_glow;
         let seed = self.anim_seed;
         let steps = self.steps.clone();
         let todos = self.todos.clone();
@@ -2152,19 +2199,21 @@ impl KikoUi {
             }
             frame.render_widget(Paragraph::new(Line::from(h_spans)), outer_rows[0]);
 
-            // Below header spacer: main left column + centered 16-col right buddy stage (zero internal line!)
-            let (left_area, mascot_area) = if has_side_buddy {
+            // Below header spacer: main left column + 1-col gutter (scrollbar when overflowing) + 16-col right buddy stage
+            let (left_area, gutter_area, mascot_area) = if has_side_buddy {
                 let cols = Layout::default()
                     .direction(Direction::Horizontal)
                     .constraints([
                         Constraint::Min(36),
+                        Constraint::Length(1),
                         Constraint::Length(MASCOT_STAGE_WIDTH),
                     ])
                     .split(outer_rows[2]);
-                (cols[0], Some(cols[1]))
+                (cols[0], Some(cols[1]), Some(cols[2]))
             } else {
-                (outer_rows[2], None)
+                (outer_rows[2], None, None)
             };
+            let mut followup_scrollbar: Option<(usize, usize, usize, bool)> = None;
 
             let left_w = left_area.width as usize;
             let (body_chunk, todo_sep_chunk, todo_chunk, footer_chunk) = if todos.is_empty() {
@@ -2725,9 +2774,11 @@ impl KikoUi {
                     summary,
                     next_tip,
                     is_error,
+                    summary_scroll,
                     input,
                 } => {
                     let max_summary_rows = body_h.saturating_sub(2).max(1);
+                    let mut is_scrollable = false;
                     let ph = if *is_error {
                         let (badge, headline, hint) = format_friendly_error(summary);
                         let err_bg = Color::Rgb(42, 24, 30);
@@ -2789,7 +2840,7 @@ impl KikoUi {
                         "try again or ask something else..."
                     } else {
                         let plain_sum = strip_markdown_plain(summary);
-                        let wrap_w = left_w.saturating_sub(2).max(10);
+                        let wrap_w = left_w.saturating_sub(3).max(10);
                         let wrapped = wrap_words(&plain_sum, wrap_w);
                         let show_tip = next_tip
                             .as_deref()
@@ -2797,14 +2848,15 @@ impl KikoUi {
                             .filter(|_| wrapped.len() < max_summary_rows);
                         let reserve = usize::from(show_tip.is_some());
                         let take_n = max_summary_rows.saturating_sub(reserve).max(1);
-                        let display_lines = if wrapped.len() > take_n {
-                            wrap_words(&truncate_summary_to_fit(summary, wrap_w, take_n), wrap_w)
-                        } else {
-                            wrapped
-                        };
+                        let overflow = wrapped.len() > take_n;
+                        let max_scroll = wrapped.len().saturating_sub(take_n);
+                        captured_max_scroll = max_scroll;
+                        let start = (*summary_scroll).min(max_scroll);
+                        let end = (start + take_n).min(wrapped.len());
+                        is_scrollable = overflow;
 
-                        for (offset, wline) in display_lines.iter().take(take_n).enumerate() {
-                            if offset == 0 {
+                        for (offset, wline) in wrapped[start..end].iter().enumerate() {
+                            if start == 0 && offset == 0 {
                                 lines.push(Line::from(vec![
                                     Span::styled("✓ ", Style::default().fg(GREEN)),
                                     Span::styled(wline.clone(), Style::default().fg(TEXT_BRIGHT)),
@@ -2815,6 +2867,9 @@ impl KikoUi {
                                     Span::styled(wline.clone(), Style::default().fg(TEXT_MAIN)),
                                 ]));
                             }
+                        }
+                        if overflow {
+                            followup_scrollbar = Some((take_n, wrapped.len(), start, false));
                         }
                         if let Some(tip) = show_tip {
                             let clean_tip = tip.trim().replace('`', "");
@@ -2850,6 +2905,9 @@ impl KikoUi {
                         caps.push(("⏎", "done"));
                     } else {
                         caps.push(("⏎", "send"));
+                    }
+                    if is_scrollable {
+                        caps.push(("↑↓", "scroll"));
                     }
                     caps.push((voice_badge.as_str(), "voice"));
                     if has_trace {
@@ -3036,6 +3094,50 @@ impl KikoUi {
             }
             frame.render_widget(Paragraph::new(footer_line), footer_chunk);
 
+            // Proportional 1-col scrollbar in the gutter between text and mascot (or right edge on narrow screens).
+            if let Some((track_h, total_lines, scroll_pos, err_mode)) = followup_scrollbar {
+                if let Some((thumb_top, thumb_len)) =
+                    compute_scrollbar(track_h, total_lines, track_h, scroll_pos)
+                {
+                    let sb_rect = match gutter_area {
+                        Some(g) => Rect {
+                            x: g.x,
+                            y: body_chunk.y,
+                            width: 1,
+                            height: track_h.min(body_chunk.height as usize) as u16,
+                        },
+                        None => Rect {
+                            x: body_chunk.x + body_chunk.width.saturating_sub(1),
+                            y: body_chunk.y,
+                            width: 1,
+                            height: track_h.min(body_chunk.height as usize) as u16,
+                        },
+                    };
+                    let active_col = if err_mode { RED } else { ACCENT };
+                    let idle_col = if err_mode {
+                        Color::Rgb(168, 72, 72)
+                    } else {
+                        Color::Rgb(118, 102, 166)
+                    };
+                    let thumb_style = if scroll_glow > 0 {
+                        Style::default().fg(active_col).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(idle_col)
+                    };
+                    let track_style = Style::default().fg(DIVIDER_COLOR);
+                    let sb_lines: Vec<Line<'static>> = (0..sb_rect.height as usize)
+                        .map(|r| {
+                            if r >= thumb_top && r < thumb_top + thumb_len {
+                                Line::from(Span::styled("┃", thumb_style))
+                            } else {
+                                Line::from(Span::styled("│", track_style))
+                            }
+                        })
+                        .collect();
+                    frame.render_widget(Paragraph::new(sb_lines), sb_rect);
+                }
+            }
+
             // Centered mini-buddy + shimmering synonym hugging right edge inside the rounded frame
             if let Some(m_area) = mascot_area {
                 let top_pad = m_area.height.saturating_sub(MASCOT_HEIGHT) / 2;
@@ -3063,36 +3165,8 @@ impl KikoUi {
         if let Some(a) = captured_area {
             self.last_area = Some(a);
         }
+        self.followup_max_scroll = captured_max_scroll;
         Ok(())
-    }
-
-    /// Returns `(wrap_w, max_lines)` matching the visible FollowUp summary area.
-    pub fn followup_text_capacity(&self) -> (usize, usize) {
-        let (cols, rows) = term_size().unwrap_or(self.last_term_size);
-        let card_w = cols.min(MAX_CARD_WIDTH);
-        let card_h = INLINE_HEIGHT.min(rows.saturating_sub(2).max(8));
-        let inner_raw_w = card_w.saturating_sub(2);
-        let inner_raw_h = card_h.saturating_sub(2);
-        let pad_x = u16::from(inner_raw_w >= 20);
-        let inner_w = inner_raw_w.saturating_sub(pad_x * 2);
-        let inner_h = inner_raw_h;
-        let has_side_buddy = self.show_mascot
-            && card_w >= MIN_MASCOT_TERMINAL_WIDTH
-            && inner_h >= MASCOT_HEIGHT + 2;
-        let left_w = if has_side_buddy {
-            inner_w
-                .saturating_sub(MASCOT_STAGE_WIDTH)
-                .max(36)
-                .min(inner_w) as usize
-        } else {
-            inner_w as usize
-        };
-        let main_h = inner_h.saturating_sub(2) as usize;
-        let footer_and_todo_h = if self.todos.is_empty() { 2 } else { 4 };
-        let body_h = main_h.saturating_sub(footer_and_todo_h).max(3);
-        let max_lines = body_h.saturating_sub(2).max(1);
-        let wrap_w = left_w.saturating_sub(2).max(10);
-        (wrap_w, max_lines)
     }
 }
 
@@ -3109,41 +3183,23 @@ impl Drop for KikoUi {
     }
 }
 
-/// Measures whether a stripped summary overflows `(wrap_w, max_lines)`.
-/// Returns `Some((overflow_lines, overflow_chars))` when it does not fit, else `None`.
-pub fn measure_summary_overflow(text: &str, wrap_w: usize, max_lines: usize) -> Option<(usize, usize)> {
-    let w = wrap_w.max(1);
-    let cap = max_lines.max(1);
-    let wrapped = wrap_words(&strip_markdown_plain(text), w);
-    if wrapped.len() <= cap {
+/// Computes proportional `(thumb_top, thumb_len)` for a vertical scrollbar track.
+/// Returns `None` when `total_lines <= visible_lines` (no scrollbar needed).
+pub fn compute_scrollbar(
+    track_h: usize,
+    total_lines: usize,
+    visible_lines: usize,
+    scroll: usize,
+) -> Option<(usize, usize)> {
+    if track_h == 0 || total_lines <= visible_lines {
         return None;
     }
-    let over_lines = wrapped.len() - cap;
-    let over_chars: usize = wrapped[cap..].iter().map(|l| l.chars().count()).sum();
-    Some((over_lines, over_chars))
-}
-
-/// Truncates a summary with a trailing `'…'` so it strictly fits within `(wrap_w, max_lines)`.
-pub fn truncate_summary_to_fit(text: &str, wrap_w: usize, max_lines: usize) -> String {
-    if measure_summary_overflow(text, wrap_w, max_lines).is_none() {
-        return text.to_string();
-    }
-    let w = wrap_w.max(1);
-    let cap = max_lines.max(1);
-    let wrapped = wrap_words(&strip_markdown_plain(text), w);
-    let mut kept = wrapped[..cap].to_vec();
-    if let Some(last) = kept.last_mut() {
-        let mut trimmed = last.trim_end().to_string();
-        while !trimmed.is_empty() && trimmed.width() + 1 > w {
-            trimmed.pop();
-            trimmed = trimmed.trim_end().to_string();
-        }
-        if !trimmed.ends_with('…') {
-            trimmed.push('…');
-        }
-        *last = trimmed;
-    }
-    kept.join("\n")
+    let max_scroll = total_lines - visible_lines;
+    let clamped = scroll.min(max_scroll);
+    let thumb_len = ((visible_lines * track_h) / total_lines).max(1).min(track_h);
+    let travel = track_h - thumb_len;
+    let thumb_top = (clamped * travel + max_scroll / 2) / max_scroll;
+    Some((thumb_top.min(travel), thumb_len))
 }
 
 fn render_hairline(width: usize) -> Line<'static> {
@@ -4430,24 +4486,15 @@ mod tests {
     }
 
     #[test]
-    fn summary_overflow_measurement_and_truncation_fit_strictly() {
-        let short = "All packages updated.";
-        assert_eq!(measure_summary_overflow(short, 30, 3), None);
-        assert_eq!(truncate_summary_to_fit(short, 30, 3), short);
+    fn scrollbar_scales_proportionally_and_clamps() {
+        assert_eq!(compute_scrollbar(8, 8, 8, 0), None);
+        assert_eq!(compute_scrollbar(8, 5, 8, 0), None);
+        assert_eq!(compute_scrollbar(0, 20, 5, 0), None);
 
-        let mixed = "line one alpha\nline two beta\nline three gamma\nчетвёртая строка\nпятая";
-        let expected_over = ("четвёртая строка".chars().count()) + ("пятая".chars().count());
-        assert_eq!(measure_summary_overflow(mixed, 20, 3), Some((2, expected_over)));
-
-        let clipped = truncate_summary_to_fit(mixed, 20, 3);
-        assert!(clipped.ends_with('…'));
-        assert_eq!(measure_summary_overflow(&clipped, 20, 3), None);
-
-        // Tight single-line wrap where last line fills width completely
-        let tight = "aaaaaaaaaa bbbbbbbbbb cccccccccc";
-        assert!(measure_summary_overflow(tight, 10, 2).is_some());
-        let clipped_tight = truncate_summary_to_fit(tight, 10, 2);
-        assert!(clipped_tight.ends_with('…'));
-        assert_eq!(measure_summary_overflow(&clipped_tight, 10, 2), None);
+        // 8 visible out of 16 total on an 8-row track -> half-height thumb (4 rows)
+        assert_eq!(compute_scrollbar(8, 16, 8, 0), Some((0, 4)));
+        assert_eq!(compute_scrollbar(8, 16, 8, 4), Some((2, 4)));
+        assert_eq!(compute_scrollbar(8, 16, 8, 8), Some((4, 4)));
+        assert_eq!(compute_scrollbar(8, 16, 8, 99), Some((4, 4)));
     }
 }
