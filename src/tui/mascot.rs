@@ -1,0 +1,479 @@
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthChar;
+
+pub const MASCOT_STAGE_WIDTH: u16 = 16;
+pub const MASCOT_HEIGHT: u16 = 4;
+
+const FACE_BG: Color = Color::Rgb(28, 31, 46);
+const BODY_COLOR: Color = Color::Rgb(167, 139, 250);
+const FEET_COLOR: Color = Color::Rgb(129, 140, 248);
+
+pub const THINKING_VERBS: &[&str] = &[
+    "pondering",
+    "noodling",
+    "scheming",
+    "brewing",
+    "percolating",
+    "mulling",
+    "tinkering",
+    "concocting",
+    "ruminating",
+    "calculating",
+    "synthesizing",
+    "untangling",
+    "marinating",
+    "daydreaming",
+    "decoding",
+    "deliberating",
+    "plotting",
+    "conjuring",
+    "assembling",
+    "simmering",
+    "orbiting",
+    "reasoning",
+    "crunching",
+    "mapping",
+    "sketching",
+    "indexing",
+    "distilling",
+    "weaving",
+    "unraveling",
+    "manifesting",
+    "vibing",
+    "channeling",
+    "harmonizing",
+    "improvising",
+    "composing",
+    "cooking",
+    "crafting",
+    "forging",
+    "aligning",
+    "calibrating",
+    "divining",
+    "deciphering",
+    "envisioning",
+    "sculpting",
+    "polishing",
+];
+
+pub const PLANNING_VERBS: &[&str] = &[
+    "planning",
+    "mapping",
+    "scoping",
+    "sketching",
+    "outlining",
+    "charting",
+    "drafting",
+    "plotting",
+    "framing",
+    "structuring",
+    "blueprinting",
+    "sequencing",
+    "laying out",
+    "sizing up",
+    "organizing",
+    "routing",
+    "architecting",
+    "strategizing",
+    "decomposing",
+    "scheduling",
+    "ordering",
+    "calibrating",
+    "staging",
+    "diagramming",
+];
+
+pub const SEARCHING_VERBS: &[&str] = &[
+    "spelunking",
+    "foraging",
+    "scouting",
+    "digging",
+    "prowling",
+    "trawling",
+    "hunting",
+    "roaming",
+    "crawling",
+    "peeking",
+    "scanning",
+    "sleuthing",
+];
+
+pub const WORKING_VERBS: &[&str] = &[
+    "probing",
+    "inspecting",
+    "checking",
+    "poking",
+    "peering",
+    "measuring",
+    "verifying",
+    "auditing",
+    "polling",
+    "tuning",
+    "tapping",
+    "diagnosing",
+];
+
+pub const ASKING_QUIPS: &[&str] = &[
+    "your call",
+    "pick one",
+    "over to u",
+    "choose",
+    "up to you",
+    "lead on",
+];
+
+pub const CONFIRM_QUIPS: &[&str] = &[
+    "run it?",
+    "ship it?",
+    "go ahead?",
+    "ok to run?",
+    "greenlight?",
+];
+
+pub const SUCCESS_QUIPS: &[&str] = &["nailed it", "all set", "smooth", "crisp", "done"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MascotMood {
+    Idle,
+    Thinking,
+    Planning,
+    Searching,
+    Working,
+    Asking,
+    Confirm,
+    Success,
+    Error,
+}
+
+impl MascotMood {
+    pub fn accent(self) -> Color {
+        match self {
+            MascotMood::Idle => Color::Rgb(148, 163, 184),
+            MascotMood::Thinking => Color::Rgb(192, 132, 252),
+            MascotMood::Planning => Color::Rgb(165, 180, 252),
+            MascotMood::Searching => Color::Rgb(56, 189, 248),
+            MascotMood::Working => Color::Rgb(56, 189, 248),
+            MascotMood::Asking => Color::Rgb(192, 132, 252),
+            MascotMood::Confirm => Color::Rgb(245, 158, 11),
+            MascotMood::Success => Color::Rgb(74, 222, 128),
+            MascotMood::Error => Color::Rgb(248, 113, 113),
+        }
+    }
+
+    fn palette(self) -> (Color, Color, Color) {
+        match self {
+            MascotMood::Thinking | MascotMood::Asking => (
+                Color::Rgb(118, 102, 166),
+                Color::Rgb(192, 132, 252),
+                Color::Rgb(255, 255, 255),
+            ),
+            MascotMood::Planning => (
+                Color::Rgb(99, 102, 241),
+                Color::Rgb(165, 180, 252),
+                Color::Rgb(255, 255, 255),
+            ),
+            MascotMood::Searching | MascotMood::Working => (
+                Color::Rgb(56, 120, 168),
+                Color::Rgb(56, 189, 248),
+                Color::Rgb(240, 249, 255),
+            ),
+            MascotMood::Confirm => (
+                Color::Rgb(161, 106, 26),
+                Color::Rgb(245, 158, 11),
+                Color::Rgb(255, 251, 235),
+            ),
+            MascotMood::Success => (
+                Color::Rgb(52, 138, 86),
+                Color::Rgb(74, 222, 128),
+                Color::Rgb(240, 253, 244),
+            ),
+            MascotMood::Error => (
+                Color::Rgb(168, 72, 72),
+                Color::Rgb(248, 113, 113),
+                Color::Rgb(254, 242, 242),
+            ),
+            MascotMood::Idle => (
+                Color::Rgb(100, 116, 139),
+                Color::Rgb(148, 163, 184),
+                Color::Rgb(226, 232, 240),
+            ),
+        }
+    }
+
+    fn face_str(self, tick: usize) -> &'static str {
+        match self {
+            MascotMood::Idle => match tick % 34 {
+                28 | 32 => "·‿·",
+                29 | 30 | 31 => "-‿-",
+                _ => "•‿•",
+            },
+            MascotMood::Thinking => match (tick / 4) % 6 {
+                0 => "◔_◔",
+                1 => "◕_◕",
+                2 => "◔_◔",
+                3 => "•_•",
+                4 => "·_·",
+                _ => "•_•",
+            },
+            MascotMood::Planning => match (tick / 4) % 6 {
+                0 => "◒_◒",
+                1 => "◐_◐",
+                2 => "◓_◓",
+                3 => "◑_◑",
+                4 => "•_•",
+                _ => "·_·",
+            },
+            MascotMood::Searching => match (tick / 3) % 6 {
+                0 => "◄_◄",
+                1 => "◄_•",
+                2 => "•_•",
+                3 => "•_►",
+                4 => "►_►",
+                _ => "•_•",
+            },
+            MascotMood::Working => match tick % 10 {
+                0 => "█▀▀",
+                1 => "▀█▀",
+                2 => "▀▀█",
+                3 => "▀█▀",
+                4 => "█▀▀",
+                8 => "·_·",
+                _ => "■_■",
+            },
+            MascotMood::Asking => match tick % 26 {
+                0..=8 => "^‿^",
+                20 => "·‿·",
+                21 | 22 => "-‿-",
+                23 => "·‿·",
+                _ => "•‿•",
+            },
+            MascotMood::Confirm => match (tick / 6) % 3 {
+                0 => "◉_◉",
+                1 => "◎_◎",
+                _ => "◉_◉",
+            },
+            MascotMood::Success => match (tick / 5) % 2 {
+                0 => "◠‿◠",
+                _ => "^‿^",
+            },
+            MascotMood::Error => "×_×",
+        }
+    }
+}
+
+/// Picks the current dynamic word (rotating ~every 2.4s at 13 FPS) and whether to animate trailing dots.
+pub fn active_phrase(mood: MascotMood, tick: usize, seed: usize) -> (&'static str, bool) {
+    let slot = tick / 32;
+    match mood {
+        MascotMood::Idle => ("ready", false),
+        MascotMood::Thinking => (
+            THINKING_VERBS[(seed + slot) % THINKING_VERBS.len()],
+            true,
+        ),
+        MascotMood::Planning => {
+            if slot == 0 {
+                ("planning", true)
+            } else {
+                (PLANNING_VERBS[(seed + slot) % PLANNING_VERBS.len()], true)
+            }
+        }
+        MascotMood::Searching => (
+            SEARCHING_VERBS[(seed + slot) % SEARCHING_VERBS.len()],
+            true,
+        ),
+        MascotMood::Working => (
+            WORKING_VERBS[(seed + slot) % WORKING_VERBS.len()],
+            true,
+        ),
+        MascotMood::Asking => (ASKING_QUIPS[(seed + slot) % ASKING_QUIPS.len()], false),
+        MascotMood::Confirm => (CONFIRM_QUIPS[(seed + slot) % CONFIRM_QUIPS.len()], false),
+        MascotMood::Success => (SUCCESS_QUIPS[(seed + slot) % SUCCESS_QUIPS.len()], false),
+        MascotMood::Error => ("hit a snag", false),
+    }
+}
+
+/// Renders the active phrase with a smooth letter-by-letter shimmer wave sweeping across it.
+pub fn render_shimmer_spans(
+    mood: MascotMood,
+    tick: usize,
+    seed: usize,
+    max_cols: usize,
+) -> Vec<Span<'static>> {
+    if max_cols == 0 {
+        return Vec::new();
+    }
+    let (word, animate_dots) = active_phrase(mood, tick, seed);
+    let suffix = if animate_dots {
+        match (tick / 4) % 4 {
+            0 => "",
+            1 => ".",
+            2 => "..",
+            _ => "...",
+        }
+    } else {
+        ""
+    };
+
+    let full = format!("{word}{suffix}");
+    let chars: Vec<char> = full.chars().collect();
+    let mut clipped = Vec::with_capacity(chars.len());
+    let mut used = 0usize;
+    for ch in chars {
+        let w = ch.width().unwrap_or(1);
+        if used + w > max_cols {
+            break;
+        }
+        clipped.push(ch);
+        used += w;
+    }
+
+    if clipped.is_empty() {
+        return Vec::new();
+    }
+
+    let (base_col, mid_col, peak_col) = mood.palette();
+    let wave_len = clipped.len() + 6;
+    let center = (tick % wave_len) as isize;
+
+    clipped
+        .into_iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let dist = (i as isize - center).abs();
+            let style = match dist {
+                0 => Style::default().fg(peak_col).add_modifier(Modifier::BOLD),
+                1 => Style::default().fg(mid_col).add_modifier(Modifier::BOLD),
+                2 => Style::default().fg(mid_col),
+                _ => Style::default().fg(base_col),
+            };
+            Span::styled(ch.to_string(), style)
+        })
+        .collect()
+}
+
+/// Centered cyber-buddy (16 cols x 4 rows) with smooth blinking, foot tap, and shimmering synonym.
+pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Line<'static>> {
+    let body = Style::default().fg(BODY_COLOR);
+    let face = Style::default()
+        .fg(mood.accent())
+        .bg(FACE_BG)
+        .add_modifier(Modifier::BOLD);
+    let feet = Style::default().fg(FEET_COLOR);
+
+    let expr = mood.face_str(tick);
+
+    // Subtle 2-step vertical/foot dance for lively feel at ~13 FPS.
+    // Body width is 9 cols (`▐  •‿•  ▌`), so 3 spaces left + 4 spaces top/feet centers nicely in 16 cols.
+    let feet_glyph = match mood {
+        MascotMood::Planning => match (tick / 5) % 2 {
+            0 => "▀▘ ▝▀",
+            _ => "▘▀ ▝▀",
+        },
+        MascotMood::Working | MascotMood::Searching => match (tick / 3) % 4 {
+            0 => "▀▘ ▝▀",
+            1 => "▘▀ ▝▀",
+            2 => "▀▘ ▀▝",
+            _ => "▘▀ ▀▝",
+        },
+        MascotMood::Asking => match (tick / 6) % 2 {
+            0 => "▀▘ ▝▀",
+            _ => "▘   ▝",
+        },
+        MascotMood::Success => match (tick / 4) % 2 {
+            0 => "▘   ▝",
+            _ => "▀▘ ▝▀",
+        },
+        _ => "▀▘ ▝▀",
+    };
+
+    let r0 = Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]);
+    let r1 = Line::from(vec![
+        Span::raw("    "),
+        Span::styled("▐", body),
+        Span::styled(format!(" {expr} "), face),
+        Span::styled("▌", body),
+    ]);
+    let r2 = Line::from(vec![Span::raw("     "), Span::styled(feet_glyph, feet)]);
+
+    // Center the shimmering caption inside MASCOT_STAGE_WIDTH (16 cols)
+    let spans = render_shimmer_spans(mood, tick, seed, MASCOT_STAGE_WIDTH as usize);
+    let text_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let pad = (MASCOT_STAGE_WIDTH as usize).saturating_sub(text_w) / 2;
+    let mut r3_spans = Vec::with_capacity(spans.len() + 1);
+    if pad > 0 {
+        r3_spans.push(Span::raw(" ".repeat(pad)));
+    }
+    r3_spans.extend(spans);
+    let r3 = Line::from(r3_spans);
+
+    vec![r0, r1, r2, r3]
+}
+
+/// 1-line compact buddy pill for narrow phone terminals (< 56 cols).
+pub fn render_inline_face(mood: MascotMood, tick: usize) -> Span<'static> {
+    let expr = mood.face_str(tick);
+    Span::styled(
+        format!(" {expr} "),
+        Style::default()
+            .fg(mood.accent())
+            .bg(FACE_BG)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn has_at_least_40_thinking_synonyms() {
+        assert!(THINKING_VERBS.len() >= 40);
+        for w in THINKING_VERBS {
+            assert!(w.chars().count() <= 13, "verb too wide: {w}");
+        }
+    }
+
+    #[test]
+    fn has_planning_synonyms() {
+        assert!(PLANNING_VERBS.len() >= 20);
+        for w in PLANNING_VERBS {
+            assert!(w.chars().count() <= 13, "planning verb too wide: {w}");
+        }
+        assert_eq!(active_phrase(MascotMood::Planning, 0, 5), ("planning", true));
+    }
+
+    #[test]
+    fn all_mood_frames_fit_centered_stage() {
+        let moods = [
+            MascotMood::Idle,
+            MascotMood::Thinking,
+            MascotMood::Planning,
+            MascotMood::Searching,
+            MascotMood::Working,
+            MascotMood::Asking,
+            MascotMood::Confirm,
+            MascotMood::Success,
+            MascotMood::Error,
+        ];
+        for mood in moods {
+            for tick in 0..48 {
+                let lines = render_mascot_lines(mood, tick, 7);
+                assert_eq!(lines.len(), MASCOT_HEIGHT as usize);
+                for line in lines {
+                    let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
+                    assert!(
+                        w <= MASCOT_STAGE_WIDTH as usize,
+                        "mood {mood:?} tick {tick} overflowed width: {w}"
+                    );
+                }
+                let inline = render_inline_face(mood, tick);
+                assert!(inline.content.width() <= 7);
+                let shimmer = render_shimmer_spans(mood, tick, 3, 12);
+                let sw: usize = shimmer.iter().map(|s| s.content.width()).sum();
+                assert!(sw <= 12);
+            }
+        }
+    }
+}

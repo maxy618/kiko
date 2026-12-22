@@ -1,0 +1,18 @@
+# Maintainer: Maxim <maxy618@users.noreply.github.com>
+pkgname=kiko-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Small, distro-aware Linux terminal assistant"
+arch=('x86_64' 'aarch64')
+url="https://github.com/maxy618/kiko"
+license=('custom:All-Rights-Reserved')
+provides=('kiko')
+conflicts=('kiko')
+source_x86_64=("${url}/releases/download/v${pkgver}/kiko-x86_64-unknown-linux-musl.tar.gz")
+source_aarch64=("${url}/releases/download/v${pkgver}/kiko-aarch64-unknown-linux-musl.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  install -Dm755 "${srcdir}/kiko" "${pkgdir}/usr/bin/kiko"
+}

@@ -1,0 +1,220 @@
+use super::{format_http_error, LlmResponse, Message, Role, ToolCall, ToolDef};
+use crate::config::Config;
+use anyhow::{Context, Result};
+use reqwest::Client;
+use serde_json::{json, Value};
+
+pub async fn call(
+    http: &Client,
+    config: &Config,
+    api_key: &str,
+    system_prompt: &str,
+    messages: &[Message],
+    tools: &[ToolDef],
+) -> Result<LlmResponse> {
+    let base = config.effective_base_url();
+    let model = config.model.strip_prefix("models/").unwrap_or(&config.model);
+    let url = format!("{base}/models/{model}:generateContent?key={api_key}");
+
+    let payload = build_payload(system_prompt, messages, tools);
+
+    let resp = http
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .context("Failed connecting to Google Gemini API")?;
+    let status = resp.status();
+    let body = resp.text().await.context("Failed reading Gemini response")?;
+
+    if !status.is_success() {
+        return Err(format_http_error("Google Gemini", status, &body));
+    }
+
+    let json: Value = serde_json::from_str(&body).context("Invalid JSON from Google Gemini")?;
+    parse_response(&json)
+}
+
+pub fn build_payload(system_prompt: &str, messages: &[Message], tools: &[ToolDef]) -> Value {
+    let mut contents = Vec::new();
+    let mut i = 0;
+
+    while i < messages.len() {
+        let msg = &messages[i];
+        match msg.role {
+            Role::User => {
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{ "text": msg.content }]
+                }));
+                i += 1;
+            }
+            Role::Assistant => {
+                let mut parts = Vec::new();
+                if !msg.content.is_empty() {
+                    parts.push(json!({ "text": msg.content }));
+                }
+                for tc in &msg.tool_calls {
+                    parts.push(json!({
+                        "functionCall": {
+                            "name": tc.name,
+                            "args": tc.arguments,
+                        }
+                    }));
+                }
+                if !parts.is_empty() {
+                    contents.push(json!({
+                        "role": "model",
+                        "parts": parts,
+                    }));
+                }
+                i += 1;
+            }
+            Role::Tool => {
+                // Gemini expects consecutive function responses bundled under a single user turn.
+                let mut parts = Vec::new();
+                while i < messages.len() && messages[i].role == Role::Tool {
+                    let tmsg = &messages[i];
+                    parts.push(json!({
+                        "functionResponse": {
+                            "name": tmsg.tool_name.clone().unwrap_or_else(|| "tool".to_string()),
+                            "response": { "result": tmsg.content }
+                        }
+                    }));
+                    i += 1;
+                }
+                contents.push(json!({
+                    "role": "user",
+                    "parts": parts,
+                }));
+            }
+        }
+    }
+
+    let declarations: Vec<Value> = tools
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "parameters": sanitize_schema_for_gemini(&t.parameters),
+            })
+        })
+        .collect();
+
+    let mut body = json!({
+        "system_instruction": {
+            "parts": [{ "text": system_prompt }]
+        },
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.2
+        }
+    });
+
+    if !declarations.is_empty() {
+        body["tools"] = json!([{ "functionDeclarations": declarations }]);
+    }
+
+    body
+}
+
+/// Strips `additionalProperties` which Gemini v1beta rejects in function schemas.
+fn sanitize_schema_for_gemini(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut clean = serde_json::Map::new();
+            for (k, v) in map {
+                if k == "additionalProperties" {
+                    continue;
+                }
+                clean.insert(k.clone(), sanitize_schema_for_gemini(v));
+            }
+            Value::Object(clean)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_schema_for_gemini).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn parse_response(json: &Value) -> Result<LlmResponse> {
+    let parts = json
+        .get("candidates")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array());
+
+    let mut text_parts = Vec::new();
+    let mut reasoning_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    if let Some(parts) = parts {
+        for (idx, part) in parts.iter().enumerate() {
+            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                if !t.is_empty() {
+                    if part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        reasoning_parts.push(t);
+                    } else {
+                        text_parts.push(t);
+                    }
+                }
+            }
+            if let Some(fc) = part.get("functionCall") {
+                let name = fc
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                if !name.is_empty() {
+                    tool_calls.push(ToolCall {
+                        id: format!("gemini_call_{idx}_{name}"),
+                        name,
+                        arguments: args,
+                    });
+                }
+            }
+        }
+    }
+
+    let reasoning = if reasoning_parts.is_empty() {
+        None
+    } else {
+        Some(reasoning_parts.join("\n"))
+    };
+
+    Ok(LlmResponse {
+        text: text_parts.join("\n"),
+        reasoning,
+        tool_calls,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gemini_function_call() {
+        let raw = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "functionCall": {
+                            "name": "ask_user",
+                            "args": {
+                                "question": "How should we install Telegram?",
+                                "options": [{"label": "Flatpak", "hint": "sandboxed"}]
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+        let resp = parse_response(&raw).unwrap();
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "ask_user");
+    }
+}

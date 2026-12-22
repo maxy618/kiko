@@ -1,0 +1,424 @@
+use crate::config::Config;
+use anyhow::{anyhow, Context, Result};
+use reqwest::Client;
+use serde_json::Value;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const REPO: &str = "maxy618/kiko";
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const CHECK_INTERVAL_SECS: u64 = 6 * 3600;
+
+pub struct StagedUpdate {
+    pub from_version: String,
+    pub to_version: String,
+    temp_path: PathBuf,
+    target_path: PathBuf,
+}
+
+impl Drop for StagedUpdate {
+    fn drop(&mut self) {
+        if !self.temp_path.as_os_str().is_empty() && self.temp_path.exists() {
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+enum PrepareOutcome {
+    Ready(StagedUpdate),
+    UpToDate,
+    NoRelease,
+}
+
+/// Spawns a quiet background update check + download if enabled and not throttled.
+pub fn spawn_background_update() -> Option<tokio::task::JoinHandle<Option<StagedUpdate>>> {
+    if is_disabled() {
+        return None;
+    }
+    let target = std::env::current_exe().ok()?;
+    if is_dev_build_path(&target) {
+        return None;
+    }
+    let exe_dir = target.parent()?;
+    if !dir_is_writable(exe_dir) {
+        return None;
+    }
+    if !should_check_now() {
+        return None;
+    }
+    touch_check_timestamp();
+
+    Some(tokio::spawn(async move {
+        match prepare_update(&target).await {
+            Ok(PrepareOutcome::Ready(staged)) => Some(staged),
+            _ => None,
+        }
+    }))
+}
+
+/// Called only after the user finishes interacting and the terminal UI has settled.
+pub async fn finalize_background_update(
+    handle: Option<tokio::task::JoinHandle<Option<StagedUpdate>>>,
+) {
+    let Some(mut handle) = handle else {
+        return;
+    };
+    let res = tokio::time::timeout(Duration::from_millis(1200), &mut handle).await;
+    match res {
+        Ok(Ok(Some(staged))) => {
+            if let Ok(msg) = apply_staged(staged) {
+                eprintln!("\x1b[2m{msg}\x1b[0m");
+            }
+        }
+        Err(_) => {
+            handle.abort();
+        }
+        _ => {}
+    }
+}
+
+/// Manual `kiko update` command (bypasses the 6-hour background throttle).
+pub async fn run_manual_update() -> Result<()> {
+    let target = std::env::current_exe().context("Could not determine kiko binary path")?;
+    if is_dev_build_path(&target) {
+        println!("Running from a cargo target directory ({}). Skipping self-update.", target.display());
+        return Ok(());
+    }
+    let exe_dir = target
+        .parent()
+        .ok_or_else(|| anyhow!("Invalid binary directory: {}", target.display()))?;
+    if !dir_is_writable(exe_dir) {
+        return Err(anyhow!(
+            "Directory {} is not writable; update kiko with your package manager or install.sh.",
+            exe_dir.display()
+        ));
+    }
+
+    println!("Checking github.com/{REPO} for updates (current: v{CURRENT_VERSION})...");
+    touch_check_timestamp();
+    match prepare_update(&target).await? {
+        PrepareOutcome::Ready(staged) => {
+            let msg = apply_staged(staged)?;
+            println!("{msg}");
+        }
+        PrepareOutcome::UpToDate => {
+            println!("kiko v{CURRENT_VERSION} is already up to date.");
+        }
+        PrepareOutcome::NoRelease => {
+            println!("No release published for {} yet.", asset_name_for_arch(std::env::consts::ARCH).unwrap_or("this arch"));
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_staged(mut staged: StagedUpdate) -> io::Result<String> {
+    fs::rename(&staged.temp_path, &staged.target_path)?;
+    let msg = format!("updated kiko v{} -> v{}", staged.from_version, staged.to_version);
+    staged.temp_path = PathBuf::new();
+    Ok(msg)
+}
+
+async fn prepare_update(target_path: &Path) -> Result<PrepareOutcome> {
+    let Some(asset_name) = asset_name_for_arch(std::env::consts::ARCH) else {
+        return Ok(PrepareOutcome::NoRelease);
+    };
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent(format!("kiko/{CURRENT_VERSION}"))
+        .build()
+        .context("Failed creating HTTP client")?;
+
+    let api_url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let resp = client
+        .get(&api_url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .context("Release check failed")?;
+
+    if resp.status().as_u16() == 404 {
+        return Ok(PrepareOutcome::NoRelease);
+    }
+    if !resp.status().is_success() {
+        return Err(anyhow!("GitHub API returned HTTP {}", resp.status()));
+    }
+
+    let release: Value = resp.json().await.context("Invalid GitHub release JSON")?;
+    let tag = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if tag.is_empty() || !is_newer(tag, CURRENT_VERSION) {
+        return Ok(PrepareOutcome::UpToDate);
+    }
+
+    let assets = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("Release has no assets"))?;
+
+    let tarball_url = assets
+        .iter()
+        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset_name))
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|u| u.as_str())
+        .map(String::from);
+
+    let Some(tarball_url) = tarball_url else {
+        return Ok(PrepareOutcome::NoRelease);
+    };
+
+    let sha_name = format!("{asset_name}.sha256");
+    let sha_url = assets
+        .iter()
+        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(sha_name.as_str()))
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|u| u.as_str())
+        .map(String::from);
+
+    let exe_dir = target_path
+        .parent()
+        .ok_or_else(|| anyhow!("Binary has no parent directory"))?;
+    let pid = std::process::id();
+    let work_dir = exe_dir.join(format!(".kiko.tmp.{pid}"));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).context("Failed creating temp update dir")?;
+
+    let result = download_and_verify(&client, &work_dir, asset_name, &tarball_url, sha_url.as_deref()).await;
+    let extracted_bin = match result {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&work_dir);
+            return Err(e);
+        }
+    };
+
+    let staged_path = exe_dir.join(format!(".kiko.update.{pid}"));
+    let _ = fs::remove_file(&staged_path);
+    if let Err(e) = fs::rename(&extracted_bin, &staged_path) {
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err(e.into());
+    }
+    let _ = fs::remove_dir_all(&work_dir);
+
+    Ok(PrepareOutcome::Ready(StagedUpdate {
+        from_version: CURRENT_VERSION.to_string(),
+        to_version: tag.trim_start_matches('v').to_string(),
+        temp_path: staged_path,
+        target_path: target_path.to_path_buf(),
+    }))
+}
+
+async fn download_and_verify(
+    client: &Client,
+    work_dir: &Path,
+    asset_name: &str,
+    tarball_url: &str,
+    sha_url: Option<&str>,
+) -> Result<PathBuf> {
+    let tar_path = work_dir.join(asset_name);
+    let bytes = client
+        .get(tarball_url)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .context("Failed downloading release archive")?
+        .error_for_status()
+        .context("Release archive download returned error status")?
+        .bytes()
+        .await
+        .context("Failed reading release archive body")?;
+    fs::write(&tar_path, &bytes).context("Failed writing release archive")?;
+
+    if let Some(s_url) = sha_url {
+        if let Ok(resp) = client.get(s_url).timeout(Duration::from_secs(8)).send().await {
+            if resp.status().is_success() {
+                if let Ok(sha_text) = resp.text().await {
+                    let expected = sha_text
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if expected.len() == 64 {
+                        let actual = compute_sha256(&tar_path)?;
+                        if actual != expected {
+                            return Err(anyhow!("Checksum mismatch for {asset_name}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(work_dir)
+        .status()
+        .context("Failed running tar to extract update")?;
+    if !status.success() {
+        return Err(anyhow!("tar exited with {status}"));
+    }
+
+    let bin_path = work_dir.join("kiko");
+    if !bin_path.is_file() {
+        return Err(anyhow!("Extracted archive did not contain `kiko` binary"));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&bin_path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bin_path, perms)?;
+    }
+
+    let smoke = Command::new(&bin_path)
+        .arg("--version")
+        .output()
+        .context("Smoke test failed to start downloaded binary")?;
+    let stdout = String::from_utf8_lossy(&smoke.stdout);
+    if !smoke.status.success() || !stdout.to_lowercase().contains("kiko") {
+        return Err(anyhow!("Downloaded binary failed --version smoke test"));
+    }
+
+    Ok(bin_path)
+}
+
+fn compute_sha256(path: &Path) -> Result<String> {
+    let out = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .context("sha256sum command failed")?;
+    if !out.status.success() {
+        return Err(anyhow!("sha256sum returned non-zero status"));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase())
+}
+
+fn asset_name_for_arch(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" => Some("kiko-x86_64-unknown-linux-musl.tar.gz"),
+        "aarch64" => Some("kiko-aarch64-unknown-linux-musl.tar.gz"),
+        _ => None,
+    }
+}
+
+fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+    let core = s
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer(remote: &str, local: &str) -> bool {
+    match (parse_semver(remote), parse_semver(local)) {
+        (Some(r), Some(l)) => r > l,
+        _ => false,
+    }
+}
+
+fn is_disabled() -> bool {
+    matches!(
+        std::env::var("KIKO_NO_AUTO_UPDATE")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+fn is_dev_build_path(exe: &Path) -> bool {
+    let s = exe.to_string_lossy();
+    s.contains("/target/debug/") || s.contains("/target/release/")
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".kiko.wprobe.{}", std::process::id()));
+    if fs::write(&probe, b"").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn state_file_path() -> Option<PathBuf> {
+    Config::config_path()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(".last_update_check")))
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn should_check_now() -> bool {
+    let Some(path) = state_file_path() else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(last) = raw.trim().parse::<u64>() else {
+        return true;
+    };
+    now_secs().saturating_sub(last) >= CHECK_INTERVAL_SECS
+}
+
+fn touch_check_timestamp() {
+    if let Some(path) = state_file_path() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, now_secs().to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_works() {
+        assert!(is_newer("v0.1.1", "0.1.0"));
+        assert!(is_newer("v0.2.0", "0.1.9"));
+        assert!(is_newer("1.0.0", "0.99.99"));
+        assert!(!is_newer("v0.1.0", "0.1.0"));
+        assert!(!is_newer("v0.0.9", "0.1.0"));
+        assert!(!is_newer("invalid", "0.1.0"));
+    }
+
+    #[test]
+    fn asset_name_matches_arch() {
+        assert_eq!(
+            asset_name_for_arch("x86_64"),
+            Some("kiko-x86_64-unknown-linux-musl.tar.gz")
+        );
+        assert_eq!(
+            asset_name_for_arch("aarch64"),
+            Some("kiko-aarch64-unknown-linux-musl.tar.gz")
+        );
+        assert_eq!(asset_name_for_arch("riscv64"), None);
+    }
+}
