@@ -90,6 +90,11 @@ impl PromptLineState {
         self.cursor = 0;
     }
 
+    pub fn set_text(&mut self, text: &str) {
+        self.chars = text.chars().collect();
+        self.cursor = self.chars.len();
+    }
+
     pub fn text(&self) -> String {
         self.chars.iter().collect()
     }
@@ -98,27 +103,91 @@ impl PromptLineState {
         self.chars.is_empty()
     }
 
-    fn visible_window(&self, max_cols: usize) -> (String, String) {
+    /// Handles editing and navigation keys. Returns `true` if the key mutated state.
+    pub fn handle_key(&mut self, key: &KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Backspace => {
+                self.backspace();
+                true
+            }
+            KeyCode::Delete => {
+                self.delete();
+                true
+            }
+            KeyCode::Left => {
+                self.move_left();
+                true
+            }
+            KeyCode::Right => {
+                self.move_right();
+                true
+            }
+            KeyCode::Home => {
+                self.move_home();
+                true
+            }
+            KeyCode::End => {
+                self.move_end();
+                true
+            }
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.move_home();
+                true
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.move_end();
+                true
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.delete_word_back();
+                true
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.clear();
+                true
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.insert(c);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Computes a single-line horizontal window around the cursor strictly fitting `max_cols`
+    /// (`width(scrolled_indicator) + width(before) + 1 (cursor) + width(after) <= max_cols`).
+    /// Returns `(before_cursor, after_cursor, scrolled_left)`.
+    pub fn visible_window(&self, max_cols: usize) -> (String, String, bool) {
         if max_cols == 0 {
-            return (String::new(), String::new());
+            return (String::new(), String::new(), false);
         }
         let mut start = 0usize;
-        let budget = max_cols.saturating_sub(1).max(1);
+        let base_budget = max_cols.saturating_sub(1);
         loop {
+            let scrolled_left = start > 0;
+            let indicator_w = usize::from(scrolled_left);
+            let avail = base_budget.saturating_sub(indicator_w);
             let before_width: usize = self.chars[start..self.cursor]
                 .iter()
                 .map(|c| c.width().unwrap_or(1))
                 .sum();
-            if before_width <= budget || start >= self.cursor {
+            if before_width <= avail || start >= self.cursor {
                 break;
             }
             start += 1;
         }
 
+        let scrolled_left = start > 0;
+        let indicator_w = usize::from(scrolled_left);
+        let avail = base_budget.saturating_sub(indicator_w);
+
         let before: String = self.chars[start..self.cursor].iter().collect();
         let used: usize = before.chars().map(|c| c.width().unwrap_or(1)).sum();
         let mut after = String::new();
-        let mut rem = budget.saturating_sub(used);
+        let mut rem = avail.saturating_sub(used);
         for &ch in &self.chars[self.cursor..] {
             let w = ch.width().unwrap_or(1);
             if w > rem {
@@ -127,7 +196,7 @@ impl PromptLineState {
             after.push(ch);
             rem -= w;
         }
-        (before, after)
+        (before, after, scrolled_left)
     }
 }
 
@@ -171,39 +240,108 @@ pub async fn read_inline_query(
     distro_tag: &str,
     model_tag: &str,
     prefill: Option<&str>,
+    show_mascot: bool,
 ) -> UiResult<PromptBarResult> {
-    match read_inline_action(distro_tag, model_tag, prefill).await? {
+    match read_inline_action(distro_tag, model_tag, prefill, show_mascot).await? {
         PromptBarAction::Query(res) => Ok(res),
         PromptBarAction::OpenSettings | PromptBarAction::OpenModel => Err(UiError::Cancelled),
     }
 }
 
-/// Same in-place prompt bar, also supporting `Ctrl+P` / `/settings` and `/model` shortcuts.
+pub fn can_show_walker(show_mascot: bool, cols: u16, rows: u16) -> bool {
+    show_mascot && cols >= 36 && rows >= 8
+}
+
+/// Steps the buddy gently (at most 1 col every 2 ticks) toward `target_x`, clamped to terminal bounds.
+pub fn walker_step_toward(current_x: isize, target_x: isize, total_cols: usize, tick: usize) -> isize {
+    let max_x = (total_cols as isize - 10).max(1);
+    let clamped_target = target_x.clamp(1, max_x);
+    let cur = current_x.clamp(1, max_x);
+    if tick % 2 == 0 {
+        let delta = clamped_target - cur;
+        (cur + delta.clamp(-1, 1)).clamp(1, max_x)
+    } else {
+        cur
+    }
+}
+
+fn walker_expression(current_x: isize, target_x: isize, tick: usize, idle_ticks: usize) -> (&'static str, &'static str) {
+    if target_x > current_x {
+        let eyes = if (tick / 4) % 2 == 0 { "►_►" } else { "◕_◕" };
+        let feet = if (tick / 3) % 2 == 0 { "▘▀ ▝▀" } else { "▀▘ ▀▝" };
+        (eyes, feet)
+    } else if target_x < current_x {
+        let eyes = if (tick / 4) % 2 == 0 { "◄_◄" } else { "◔_◔" };
+        let feet = if (tick / 3) % 2 == 0 { "▀▘ ▝▀" } else { "▘▀ ▀▝" };
+        (eyes, feet)
+    } else if idle_ticks < 24 {
+        // Looking up curiously at where the user is typing
+        let eyes = match tick % 30 {
+            27 | 28 => "·_·",
+            _ => "◓_◓",
+        };
+        (eyes, "▀▘ ▝▀")
+    } else {
+        let eyes = match tick % 34 {
+            28 | 32 => "·‿·",
+            29..=31 => "-‿-",
+            _ => "•‿•",
+        };
+        (eyes, "▀▘ ▝▀")
+    }
+}
+
+/// Same in-place prompt bar, also supporting `Ctrl+P` / `/settings`, `/model`, and a gentle
+/// walking buddy below the bar that watches the user's cursor when space allows.
 pub async fn read_inline_action(
     distro_tag: &str,
     model_tag: &str,
     prefill: Option<&str>,
+    show_mascot: bool,
 ) -> UiResult<PromptBarAction> {
     let mut guard = RawGuard::enable()?;
 
-    // Query cursor position BEFORE constructing EventStream so CPR replies aren't stolen.
+    // Query cursor position BEFORE any loop so CPR replies are clean.
     let (_, cur_y) = cursor_position().unwrap_or((0, 0));
-    let origin_y = cur_y.saturating_sub(1);
+    let mut origin_y = cur_y.saturating_sub(1);
+    let (init_w, init_h) = term_size().unwrap_or((80, 24));
+    if can_show_walker(show_mascot, init_w, init_h) && origin_y + 3 >= init_h {
+        let need = (origin_y + 4).saturating_sub(init_h) as usize;
+        let mut stdout = io::stdout();
+        let _ = write!(stdout, "{}", "\n".repeat(need));
+        let _ = stdout.flush();
+        origin_y = init_h.saturating_sub(4);
+    }
 
     let mut state = PromptLineState::new(prefill);
     let mut tick: usize = 0;
+    let mut idle_ticks: usize = 0;
+    let mut buddy_x: isize = if init_w >= 34 { 9 } else { 2 };
 
-    render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
+    let cur_col = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
+    if can_show_walker(show_mascot, init_w, init_h) {
+        let target_x = (cur_col as isize - 4).clamp(1, (init_w as isize - 10).max(1));
+        buddy_x = target_x;
+        render_walker(origin_y, buddy_x, target_x, init_w, tick, idle_ticks);
+    }
 
     // Use synchronous poll/read (no EventStream background thread!) so crossterm never
     // steals the subsequent CPR reply when KikoUi::attach() opens Viewport::Inline right after.
     loop {
-        match poll(Duration::from_millis(140)) {
+        match poll(Duration::from_millis(75)) {
             Ok(true) => {
                 let Ok(ev) = read() else { continue };
                 let Event::Key(key) = ev else {
-                    if matches!(ev, Event::Resize(_, _)) {
-                        render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
+                    if let Event::Resize(w, h) = ev {
+                        let reserve = if can_show_walker(show_mascot, w, h) { 4 } else { 1 };
+                        origin_y = origin_y.min(h.saturating_sub(reserve));
+                        clear_from(origin_y);
+                        let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
+                        if can_show_walker(show_mascot, w, h) && origin_y + 3 < h {
+                            let tx = (ccol as isize - 4).clamp(1, (w as isize - 10).max(1));
+                            buddy_x = buddy_x.clamp(1, (w as isize - 10).max(1));
+                            render_walker(origin_y, buddy_x, tx, w, tick, idle_ticks);
+                        }
                     }
                     continue;
                 };
@@ -212,16 +350,12 @@ pub async fn read_inline_action(
                 }
 
                 if is_ctrl(&key, 'c') || (key.code == KeyCode::Esc && state.is_empty()) {
-                    let mut stdout = io::stdout();
-                    let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::FromCursorDown));
-                    let _ = stdout.flush();
+                    clear_from(origin_y);
                     guard.restore();
                     return Err(UiError::Cancelled);
                 }
                 if is_ctrl(&key, 'p') {
-                    let mut stdout = io::stdout();
-                    let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::CurrentLine));
-                    let _ = stdout.flush();
+                    clear_from(origin_y);
                     guard.restore();
                     return Ok(PromptBarAction::OpenSettings);
                 }
@@ -230,9 +364,7 @@ pub async fn read_inline_action(
                     KeyCode::Enter => {
                         let query = state.text().trim().to_string();
                         if !query.is_empty() {
-                            let mut stdout = io::stdout();
-                            let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::CurrentLine));
-                            let _ = stdout.flush();
+                            clear_from(origin_y);
                             guard.restore();
                             if query.eq_ignore_ascii_case("/settings") || query.eq_ignore_ascii_case("/config") {
                                 return Ok(PromptBarAction::OpenSettings);
@@ -243,28 +375,32 @@ pub async fn read_inline_action(
                             return Ok(PromptBarAction::Query(PromptBarResult { query, origin_y }));
                         }
                     }
-                    KeyCode::Backspace => state.backspace(),
-                    KeyCode::Delete => state.delete(),
-                    KeyCode::Left => state.move_left(),
-                    KeyCode::Right => state.move_right(),
-                    KeyCode::Home => state.move_home(),
-                    KeyCode::End => state.move_end(),
-                    KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => state.move_home(),
-                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => state.move_end(),
-                    KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => state.delete_word_back(),
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => state.clear(),
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) => {
-                        state.insert(c);
+                    _ => {
+                        if state.handle_key(&key) {
+                            idle_ticks = 0;
+                        }
                     }
-                    _ => {}
                 }
 
-                tick = 0;
-                render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
+                tick = tick.wrapping_add(1);
+                let (w, h) = term_size().unwrap_or((80, 24));
+                let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
+                if can_show_walker(show_mascot, w, h) && origin_y + 3 < h {
+                    let tx = (ccol as isize - 4).clamp(1, (w as isize - 10).max(1));
+                    buddy_x = walker_step_toward(buddy_x, tx, w as usize, tick);
+                    render_walker(origin_y, buddy_x, tx, w, tick, idle_ticks);
+                }
             }
             Ok(false) => {
                 tick = tick.wrapping_add(1);
-                render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
+                idle_ticks = idle_ticks.saturating_add(1);
+                let (w, h) = term_size().unwrap_or((80, 24));
+                let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
+                if can_show_walker(show_mascot, w, h) && origin_y + 3 < h {
+                    let tx = (ccol as isize - 4).clamp(1, (w as isize - 10).max(1));
+                    buddy_x = walker_step_toward(buddy_x, tx, w as usize, tick);
+                    render_walker(origin_y, buddy_x, tx, w, tick, idle_ticks);
+                }
             }
             Err(e) => {
                 guard.restore();
@@ -274,25 +410,54 @@ pub async fn read_inline_action(
     }
 }
 
+fn clear_from(origin_y: u16) {
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::FromCursorDown));
+    let _ = stdout.flush();
+}
+
+fn render_walker(
+    origin_y: u16,
+    buddy_x: isize,
+    target_x: isize,
+    term_w: u16,
+    tick: usize,
+    idle_ticks: usize,
+) {
+    let max_pad = term_w.saturating_sub(10) as usize;
+    let pad = (buddy_x.max(0) as usize).min(max_pad);
+    let indent = " ".repeat(pad);
+    let (eyes, feet) = walker_expression(buddy_x, target_x, tick, idle_ticks);
+
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, MoveTo(0, origin_y + 1), Clear(ClearType::CurrentLine));
+    let _ = write!(stdout, "{indent}  \x1b[38;2;167;139;250m▄▄▄▄▄\x1b[0m");
+
+    let _ = execute!(stdout, MoveTo(0, origin_y + 2), Clear(ClearType::CurrentLine));
+    let _ = write!(
+        stdout,
+        "{indent} \x1b[38;2;167;139;250m▐\x1b[1;38;2;192;132;252;48;2;28;31;46m {eyes} \x1b[0m\x1b[38;2;167;139;250m▌\x1b[0m"
+    );
+
+    let _ = execute!(stdout, MoveTo(0, origin_y + 3), Clear(ClearType::CurrentLine));
+    let _ = write!(stdout, "{indent}  \x1b[38;2;129;140;248m{feet}\x1b[0m");
+    let _ = stdout.flush();
+}
+
 fn render_bar(
     origin_y: u16,
-    distro_tag: &str,
+    _distro_tag: &str,
     model_tag: &str,
     state: &PromptLineState,
     tick: usize,
     finalized: bool,
-) {
+) -> usize {
     let (term_w, _) = term_size().unwrap_or((80, 24));
     let total_cols = term_w as usize;
 
-    let use_pill = total_cols >= 52;
-    let prefix_plain_len = if use_pill {
-        // " kiko " (6) + " " (1) + " {distro} " (distro+2) + " › " (3)
-        6 + 1 + distro_tag.chars().count() + 2 + 3
-    } else {
-        // " kiko " (6) + " › " (3)
-        9
-    };
+    let show_chip = total_cols >= 34;
+    // " kiko " (6) + " » " (3) = 9, or just "» " (2) on ultra-narrow screens
+    let prefix_plain_len = if show_chip { 9 } else { 2 };
 
     // Right keycaps when editing, model pill when finalized
     let right_plain_len = if finalized {
@@ -301,26 +466,24 @@ fn render_bar(
         // " ^p " (4) + " " (1) + " ⏎ " (3) + " " (1) + " ^c " (4)
         13
     };
-    let show_right = total_cols >= prefix_plain_len + right_plain_len + 16;
+    let show_right = total_cols >= prefix_plain_len + right_plain_len + 18;
     let right_reserved = if show_right { right_plain_len + 1 } else { 0 };
     let avail_input = total_cols.saturating_sub(prefix_plain_len + right_reserved + 1);
 
     let mut stdout = io::stdout();
     let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::CurrentLine));
 
-    // Signature pill chips matching ` kiko ` ` fedora 45 `
-    let _ = write!(stdout, "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m");
-    if use_pill {
+    // Minimal, unmistakable in-place input bar replacing the typed `kiko` command.
+    if show_chip {
         let _ = write!(
             stdout,
-            " \x1b[1;38;2;15;23;42;48;2;56;189;248m {} \x1b[0m \x1b[1;38;2;192;132;252m›\x1b[0m ",
-            distro_tag
+            "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m \x1b[1;38;2;192;132;252m»\x1b[0m "
         );
     } else {
-        let _ = write!(stdout, " \x1b[1;38;2;192;132;252m›\x1b[0m ");
+        let _ = write!(stdout, "\x1b[1;38;2;192;132;252m»\x1b[0m ");
     }
 
-    let cursor_on = !finalized && (tick / 3) % 2 == 0;
+    let cursor_on = !finalized && (tick / 5) % 2 == 0;
     let cursor_glyph = if cursor_on {
         "\x1b[38;2;192;132;252m▎\x1b[0m"
     } else {
@@ -328,10 +491,12 @@ fn render_bar(
     };
 
     let input_used_cols: usize;
+    let cursor_col: usize;
     if finalized {
         let trimmed = state.text().trim().to_string();
         let shown: String = trimmed.chars().take(avail_input.max(1)).collect();
         input_used_cols = shown.chars().map(|c| c.width().unwrap_or(1)).sum();
+        cursor_col = prefix_plain_len + input_used_cols;
         let _ = write!(stdout, "\x1b[1;38;2;248;250;252m{shown}\x1b[0m");
     } else if state.is_empty() {
         let placeholder = "ask anything...";
@@ -341,12 +506,18 @@ fn render_bar(
             .collect();
         let ph_w: usize = ph_shown.chars().map(|c| c.width().unwrap_or(1)).sum();
         input_used_cols = 1 + ph_w;
+        cursor_col = prefix_plain_len;
         let _ = write!(stdout, "{cursor_glyph}\x1b[38;2;100;116;139m{ph_shown}\x1b[0m");
     } else {
-        let (before, after) = state.visible_window(avail_input.max(2));
+        let (before, after, scrolled_left) = state.visible_window(avail_input.max(2));
+        let ind_w = usize::from(scrolled_left);
         let bw: usize = before.chars().map(|c| c.width().unwrap_or(1)).sum();
         let aw: usize = after.chars().map(|c| c.width().unwrap_or(1)).sum();
-        input_used_cols = bw + 1 + aw;
+        input_used_cols = ind_w + bw + 1 + aw;
+        cursor_col = prefix_plain_len + ind_w + bw;
+        if scrolled_left {
+            let _ = write!(stdout, "\x1b[38;2;100;116;139m‹\x1b[0m");
+        }
         let _ = write!(
             stdout,
             "\x1b[1;38;2;248;250;252m{before}\x1b[0m{cursor_glyph}\x1b[1;38;2;248;250;252m{after}\x1b[0m"
@@ -372,6 +543,7 @@ fn render_bar(
     }
 
     let _ = stdout.flush();
+    cursor_col
 }
 
 fn is_ctrl(key: &KeyEvent, ch: char) -> bool {
@@ -421,5 +593,53 @@ mod tests {
         s.move_left();
         s.delete();
         assert_eq!(s.text(), "kiko linux");
+    }
+
+    #[test]
+    fn visible_window_scrolls_horizontally_and_preserves_full_text() {
+        let long_ascii = "check if cpu turbo boost is enabled and what scaling governor is active across all cores right now please";
+        let s = PromptLineState::new(Some(long_ascii));
+        let (before, after, scrolled) = s.visible_window(24);
+        assert!(scrolled);
+        assert!(after.is_empty());
+        let width_used: usize = usize::from(scrolled)
+            + before.chars().map(|c| c.width().unwrap_or(1)).sum::<usize>()
+            + 1;
+        assert!(width_used <= 24);
+        assert!(before.ends_with("please"));
+        assert_eq!(s.text(), long_ascii);
+
+        let long_ru = "проверь включен ли турбо буст на процессоре и какой сейчас активен регулятор частоты";
+        let sr = PromptLineState::new(Some(long_ru));
+        let (rb, ra, rscrolled) = sr.visible_window(20);
+        assert!(rscrolled);
+        assert!(ra.is_empty());
+        let rw: usize = usize::from(rscrolled)
+            + rb.chars().map(|c| c.width().unwrap_or(1)).sum::<usize>()
+            + 1;
+        assert!(rw <= 20);
+        assert!(rb.ends_with("частоты"));
+        assert_eq!(sr.text(), long_ru);
+    }
+
+    #[test]
+    fn walker_steps_gently_and_stays_in_bounds() {
+        assert!(!can_show_walker(false, 80, 24));
+        assert!(!can_show_walker(true, 30, 24));
+        assert!(!can_show_walker(true, 80, 6));
+        assert!(can_show_walker(true, 80, 24));
+
+        // Moves at most 1 col every 2 ticks
+        assert_eq!(walker_step_toward(10, 20, 80, 1), 10);
+        assert_eq!(walker_step_toward(10, 20, 80, 2), 11);
+        assert_eq!(walker_step_toward(10, 2, 80, 4), 9);
+        assert_eq!(walker_step_toward(75, 200, 80, 2), 70);
+
+        let (right_eyes, _) = walker_expression(5, 15, 0, 0);
+        assert_eq!(right_eyes, "►_►");
+        let (left_eyes, _) = walker_expression(15, 5, 0, 0);
+        assert_eq!(left_eyes, "◄_◄");
+        let (up_eyes, _) = walker_expression(15, 15, 0, 5);
+        assert_eq!(up_eyes, "◓_◓");
     }
 }

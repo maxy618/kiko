@@ -1,6 +1,7 @@
 mod agent;
 mod config;
 mod llm;
+mod log;
 mod search;
 mod sysprobe;
 mod tui;
@@ -24,7 +25,7 @@ struct Cli {
     command: Option<Commands>,
 
     /// One-shot query (skips the interactive in-place prompt bar)
-    #[arg(short, long)]
+    #[arg(short, long, hide = true)]
     query: Option<String>,
 
     /// Override the configured model for this run
@@ -113,6 +114,14 @@ async fn main() -> Result<()> {
                 profile.short_distro()
             );
             println!("{}", profile.pretty_summary());
+            let b = agent::prompt::measure_prompt_budget(&profile);
+            println!(
+                "Prompt     : ~{} tok system + ~{} tok tools (~{} tok total)",
+                b.system_tokens_est,
+                b.tools_tokens_est,
+                b.total_tokens_est()
+            );
+            println!("Logs       : {}", log::display_path_tilde(&log::logs_dir()));
             Ok(())
         }
         Some(Commands::Config) => {
@@ -154,6 +163,14 @@ async fn main() -> Result<()> {
             if let Some(m) = cli.model {
                 cfg.model = m;
             }
+            if cfg.model.trim().is_empty() {
+                match tui::settings::run_model_switcher(&profile, &mut cfg).await {
+                    Ok(_) if !cfg.model.trim().is_empty() => {}
+                    Ok(_) => return Ok(()),
+                    Err(UiError::Cancelled) => std::process::exit(130),
+                    Err(UiError::Io(e)) => return Err(anyhow::anyhow!(e)),
+                }
+            }
             if cli.no_mascot {
                 cfg.ui.show_mascot = false;
             }
@@ -169,6 +186,7 @@ async fn main() -> Result<()> {
                     &profile.short_distro(),
                     &cfg.model,
                     None,
+                    cfg.ui.show_mascot,
                 )
                 .await
                 {

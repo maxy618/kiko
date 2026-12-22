@@ -6,7 +6,7 @@ use crate::sysprobe::SystemProfile;
 pub async fn run_setup_wizard(profile: &SystemProfile) -> UiResult<Config> {
     let mut cfg = Config {
         provider: ProviderKind::OpenRouter,
-        model: ProviderKind::OpenRouter.preset().default_models[0].to_string(),
+        model: String::new(),
         api_key: None,
         base_url: None,
         custom_models: Vec::new(),
@@ -25,8 +25,10 @@ pub async fn run_setup_wizard(profile: &SystemProfile) -> UiResult<Config> {
     // 1. Provider + API key
     change_provider_interactive(&mut ui, &mut cfg).await?;
 
-    // 2. Immediately fetch LIVE models from provider API -> searchable picker + `+ add your model`!
-    pick_model_interactive(&mut ui, &mut cfg).await?;
+    // 2. Immediately fetch LIVE models from provider API — user explicitly chooses (no hardcoded default!)
+    while cfg.model.trim().is_empty() {
+        pick_model_interactive(&mut ui, &mut cfg).await?;
+    }
 
     // 3. Web search backend
     change_search_interactive(&mut ui, &mut cfg).await?;

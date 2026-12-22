@@ -61,6 +61,12 @@ impl PolicyGuard {
         self.user_answers.push(answer);
     }
 
+    pub fn begin_followup(&mut self, new_prompt: String) {
+        self.original_prompt = new_prompt;
+        self.asked_user_count = 0;
+        self.rejections = 0;
+    }
+
     /// Strict allow/deny check for `check_system` read-only tool calls.
     pub fn validate_readonly(&self, cmd: &str) -> Result<(), String> {
         let trimmed = cmd.trim();

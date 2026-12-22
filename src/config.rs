@@ -61,10 +61,10 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://openrouter.ai/api/v1",
         default_models: &[
-            "google/gemini-3.8-flash",
-            "anthropic/claude-sonnet-4.6",
+            "nvidia/nemotron-3.5-super-vl:free",
+            "google/gemini-2.5-flash",
+            "anthropic/claude-sonnet-4",
             "openai/gpt-4.1-mini",
-            "deepseek/deepseek-chat-v3.1",
         ],
         env_var: "OPENROUTER_API_KEY",
         needs_key: true,

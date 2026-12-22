@@ -6,16 +6,16 @@ pub mod setup;
 use crate::agent::guard::ImpactLevel;
 use crate::llm::models::ModelOption;
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{poll, read, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, size as term_size, Clear, ClearType,
 };
-use futures_util::StreamExt;
 use mascot::{
     render_inline_face, render_mascot_lines, render_shimmer_spans, MascotMood, MASCOT_HEIGHT,
     MASCOT_STAGE_WIDTH,
 };
+use prompt_bar::PromptLineState;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -30,10 +30,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::interval;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub const INLINE_HEIGHT: u16 = 11;
+pub const INLINE_HEIGHT: u16 = 15;
 pub const MAX_CARD_WIDTH: u16 = 86;
 pub const MIN_MASCOT_TERMINAL_WIDTH: u16 = 56;
+const MODEL_PILL_INNER_W: usize = 16;
 const TICK_MS: u64 = 75; // ~13.3 FPS for silky smooth blink & shimmer wave
+const DIVIDER_COLOR: Color = Color::Rgb(42, 46, 68);
 
 pub(crate) static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -96,7 +98,10 @@ impl StepKind {
     }
 
     fn visible_when_compact(self) -> bool {
-        !matches!(self, StepKind::Think | StepKind::Guard | StepKind::Ask)
+        matches!(
+            self,
+            StepKind::Check | StepKind::Search | StepKind::Fetch | StepKind::Ask | StepKind::Run
+        )
     }
 }
 
@@ -109,6 +114,13 @@ pub struct StepEntry {
     pub invocation: Option<String>,
     pub started_at: Instant,
     pub elapsed_ms: Option<u128>,
+}
+
+impl StepEntry {
+    fn visible_in_compact(&self) -> bool {
+        self.kind.visible_when_compact()
+            || (self.kind == StepKind::Think && self.status == StepStatus::Active)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +144,14 @@ pub struct PollOption {
 }
 
 #[derive(Debug, Clone)]
+pub struct PollQuestion {
+    pub question: String,
+    pub options: Vec<PollOption>,
+    pub allow_custom: bool,
+    pub is_question: bool,
+}
+
+#[derive(Debug, Clone)]
 pub enum PollAnswer {
     Selected(usize, String),
     Custom(String),
@@ -140,7 +160,19 @@ pub enum PollAnswer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
     Run(String),
+    Edit(String),
     Skip,
+}
+
+pub struct ExitLogData<'a> {
+    pub title: &'a str,
+    pub summary: &'a str,
+    pub changes: &'a [String],
+    pub executed: &'a [(String, i32)],
+    pub log_path: &'a str,
+    pub is_error: bool,
+    pub cancelled: bool,
+    pub done_steps: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -284,26 +316,33 @@ impl ModelPickerState {
 enum ActivePanel {
     None,
     Poll {
-        question: String,
-        options: Vec<PollOption>,
-        allow_custom: bool,
+        questions: Vec<PollQuestion>,
+        current: usize,
+        answers: Vec<Option<PollAnswer>>,
         selected: usize,
         typing_custom: bool,
-        custom_text: String,
+        custom_input: PromptLineState,
     },
     ModelPicker(ModelPickerState),
     Confirm {
         command: String,
         impact: ImpactLevel,
+        description: Option<String>,
         warning: Option<String>,
         selected: usize, // 0 = Run, 1 = Edit, 2 = Skip
         editing: bool,
-        edited_command: String,
+        edit_input: PromptLineState,
+    },
+    FollowUp {
+        summary: String,
+        next_tip: Option<String>,
+        is_error: bool,
+        input: PromptLineState,
     },
     TextInput {
         title: String,
         prompt_label: String,
-        buffer: String,
+        input: PromptLineState,
         masked: bool,
         hint: String,
     },
@@ -312,11 +351,13 @@ enum ActivePanel {
 pub struct KikoUi {
     terminal: Option<Terminal<CrosstermBackend<io::Stdout>>>,
     height: u16,
+    anchor_y: u16,
+    last_term_size: (u16, u16),
     last_area: Option<Rect>,
     anchor_origin_y: Option<u16>,
     distro_tag: String,
     model_tag: String,
-    query_text: Option<String>,
+    session_title: Option<String>,
     show_mascot: bool,
     mood: MascotMood,
     tick: usize,
@@ -369,11 +410,15 @@ impl KikoUi {
         let mut ui = Self {
             terminal: None,
             height: INLINE_HEIGHT,
+            anchor_y: anchor_origin_y.unwrap_or(0),
+            last_term_size: term_size().unwrap_or((80, 24)),
             last_area: None,
             anchor_origin_y,
             distro_tag,
             model_tag,
-            query_text: query_text.filter(|q| !q.trim().is_empty()),
+            session_title: query_text
+                .filter(|q| !q.trim().is_empty())
+                .map(|q| compact_fallback_title(&q, 28)),
             show_mascot,
             mood: MascotMood::Idle,
             tick: 0,
@@ -395,6 +440,21 @@ impl KikoUi {
         self.model_tag = tag;
     }
 
+    pub fn set_session_title(&mut self, title: String) {
+        let cleaned = fit_single_line(&title, 36);
+        if !cleaned.is_empty() {
+            self.session_title = Some(cleaned);
+            let _ = self.render();
+        }
+    }
+
+    pub fn done_step_count(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| s.kind.visible_when_compact() && s.status == StepStatus::Done)
+            .count()
+    }
+
     pub fn set_mood(&mut self, mood: MascotMood) {
         self.mood = mood;
     }
@@ -411,18 +471,44 @@ impl KikoUi {
     }
 
     fn attach(&mut self) -> UiResult<()> {
-        let (_, rows) = term_size().unwrap_or((80, 24));
-        self.height = INLINE_HEIGHT.min(rows.saturating_sub(1).max(7));
+        let (cols, rows) = term_size().unwrap_or((80, 24));
+        self.height = INLINE_HEIGHT.min(rows.saturating_sub(2).max(8));
         enable_raw_mode().map_err(|e| UiError::Io(e.to_string()))?;
         RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
         let mut stdout = io::stdout();
         let _ = execute!(stdout, Hide);
 
+        let start_y = match self.anchor_origin_y {
+            Some(y) => y,
+            None => crossterm::cursor::position().unwrap_or((0, 0)).1,
+        };
+        if start_y.saturating_add(self.height) > rows {
+            let need = start_y.saturating_add(self.height).saturating_sub(rows) as usize;
+            let _ = write!(stdout, "{}", "\n".repeat(need));
+            let _ = stdout.flush();
+            self.anchor_y = rows.saturating_sub(self.height);
+        } else {
+            self.anchor_y = start_y;
+        }
+
+        let _ = execute!(
+            stdout,
+            MoveTo(0, self.anchor_y),
+            Clear(ClearType::FromCursorDown)
+        );
+        let _ = stdout.flush();
+
         let backend = CrosstermBackend::new(io::stdout());
+        let vp = Rect {
+            x: 0,
+            y: self.anchor_y,
+            width: cols,
+            height: self.height,
+        };
         let term = Terminal::with_options(
             backend,
             TerminalOptions {
-                viewport: Viewport::Inline(self.height),
+                viewport: Viewport::Fixed(vp),
             },
         )
         .map_err(|e| {
@@ -433,9 +519,50 @@ impl KikoUi {
         })?;
 
         self.terminal = Some(term);
-        self.last_area = None;
+        self.last_term_size = (cols, rows);
+        self.last_area = Some(vp);
         self.restored = false;
         self.render()?;
+        Ok(())
+    }
+
+    fn handle_resize(&mut self, new_w: u16, new_h: u16) -> UiResult<()> {
+        let (next_anchor, next_h) = compute_resize_anchor(self.anchor_y, new_h);
+        self.anchor_y = next_anchor;
+        self.height = next_h;
+        self.last_term_size = (new_w, new_h);
+        let _ = self.terminal.take();
+
+        let mut stdout = io::stdout();
+        let _ = write!(stdout, "\x1b[?2026h");
+        let _ = execute!(
+            stdout,
+            MoveTo(0, self.anchor_y),
+            Clear(ClearType::FromCursorDown)
+        );
+        let _ = stdout.flush();
+
+        let backend = CrosstermBackend::new(io::stdout());
+        let vp = Rect {
+            x: 0,
+            y: self.anchor_y,
+            width: new_w,
+            height: self.height,
+        };
+        let term = Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Fixed(vp),
+            },
+        )
+        .map_err(|e| {
+            let _ = write!(io::stdout(), "\x1b[?2026l");
+            UiError::Io(e.to_string())
+        })?;
+        self.terminal = Some(term);
+        self.last_area = Some(vp);
+        let _ = write!(io::stdout(), "\x1b[?2026l");
+        let _ = io::stdout().flush();
         Ok(())
     }
 
@@ -444,17 +571,10 @@ impl KikoUi {
         if self.restored {
             return;
         }
-        let area = self.last_area;
-        let anchor_y = self.anchor_origin_y;
+        let anchor_y = self.anchor_y;
         let _ = self.terminal.take();
         let mut stdout = io::stdout();
-        if let Some(y) = anchor_y {
-            let _ = execute!(stdout, MoveTo(0, y), Clear(ClearType::FromCursorDown));
-        } else if let Some(a) = area {
-            let _ = execute!(stdout, MoveTo(0, a.y), Clear(ClearType::FromCursorDown));
-        } else {
-            let _ = execute!(stdout, Clear(ClearType::FromCursorDown));
-        }
+        let _ = execute!(stdout, MoveTo(0, anchor_y), Clear(ClearType::FromCursorDown));
         let _ = execute!(stdout, Show);
         let _ = stdout.flush();
         let _ = disable_raw_mode();
@@ -462,82 +582,157 @@ impl KikoUi {
         self.restored = true;
     }
 
-    /// Erases the interactive rounded box and prints only a crisp permanent summary into scrollback,
-    /// leaving prior terminal history completely intact.
-    pub fn finish_with_summary(&mut self, summary: &str, next_tip: Option<&str>, is_error: bool) {
+    /// Erases the interactive rounded box and prints an ultra-compact plain session log (2–3 lines).
+    pub fn finish_session_log(&mut self, data: &ExitLogData<'_>) {
         self.cancel_and_restore();
 
-        let mut header = format!(
-            "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m \x1b[1;38;2;15;23;42;48;2;56;189;248m {} \x1b[0m",
-            self.distro_tag
-        );
-        if let Some(q) = &self.query_text {
-            header.push_str(&format!(
-                " \x1b[1;38;2;192;132;252m›\x1b[0m \x1b[38;2;203;213;225m{q}\x1b[0m"
-            ));
-        }
-        println!("{header}");
+        let (term_w, _) = term_size().unwrap_or((80, 24));
+        let full_w = (term_w as usize).saturating_sub(4).max(36);
 
-        let (glyph, color) = if is_error {
-            ("×", "248;113;113")
+        let title = strip_markdown_plain(data.title);
+        if title.is_empty() {
+            println!("\x1b[2mkiko\x1b[0m");
         } else {
-            ("✓", "74;222;128")
+            println!("\x1b[2mkiko ·\x1b[0m {title}");
+        }
+
+        if data.cancelled {
+            if data.done_steps == 0 {
+                println!("  \x1b[2mcancelled (no changes)\x1b[0m");
+            } else {
+                let unit = if data.done_steps == 1 { "step" } else { "steps" };
+                println!("  \x1b[2mcancelled ({} {unit})\x1b[0m", data.done_steps);
+            }
+        } else {
+            let one_line = strip_markdown_plain(data.summary)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ");
+            let wrapped = wrap_words(&one_line, full_w);
+            let sum_col = if data.is_error { "\x1b[38;2;248;113;113m" } else { "" };
+            let sum_end = if data.is_error { "\x1b[0m" } else { "" };
+            match wrapped.len() {
+                0 => println!("  done"),
+                1 => println!("  {sum_col}{}{sum_end}", wrapped[0]),
+                2 => {
+                    println!("  {sum_col}{}{sum_end}", wrapped[0]);
+                    println!("  {sum_col}{}{sum_end}", wrapped[1]);
+                }
+                _ => {
+                    println!("  {sum_col}{}{sum_end}", wrapped[0]);
+                    println!("  {sum_col}{}{sum_end}", fit_single_line(&wrapped[1..].join(" "), full_w));
+                }
+            }
+        }
+
+        // Collect deduped change entries: explicit changes + executed commands
+        let mut change_items: Vec<String> = Vec::new();
+        for c in data.changes {
+            let clean = strip_markdown_plain(c).trim().to_string();
+            if !clean.is_empty() && !change_items.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
+                change_items.push(clean);
+            }
+        }
+        for (cmd, code) in data.executed {
+            let tag = if *code == 0 {
+                "ok".to_string()
+            } else {
+                format!("exit {code}")
+            };
+            change_items.push(format!("ran {} ({tag})", fit_single_line(cmd, 36)));
+        }
+
+        let log_part = if data.log_path.is_empty() {
+            String::new()
+        } else {
+            format!("log: {}", data.log_path)
         };
 
-        for (idx, line) in summary.lines().enumerate() {
-            let trimmed = line.trim_end();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if idx == 0 {
-                println!("\x1b[38;2;{color}m{glyph}\x1b[0m {trimmed}");
+        if change_items.is_empty() {
+            if log_part.is_empty() {
+                println!("  \x1b[2mno changes\x1b[0m");
             } else {
-                println!("  {trimmed}");
+                let single = format!("no changes · {log_part}");
+                if single.width() <= full_w {
+                    println!("  \x1b[2m{single}\x1b[0m");
+                } else {
+                    println!("  \x1b[2mno changes\x1b[0m");
+                    println!("  \x1b[2m{log_part}\x1b[0m");
+                }
             }
-        }
-        if let Some(tip) = next_tip.filter(|t| !t.trim().is_empty()) {
-            println!("  \x1b[38;2;56;189;248m› {tip}\x1b[0m");
+        } else {
+            let joined = change_items.join("; ");
+            let combined = if log_part.is_empty() {
+                format!("changed: {joined}")
+            } else {
+                format!("changed: {joined} · {log_part}")
+            };
+            if change_items.len() == 1 && combined.width() <= full_w {
+                println!("  \x1b[2m{combined}\x1b[0m");
+            } else {
+                println!(
+                    "  \x1b[2mchanged:\x1b[0m {}",
+                    fit_single_line(&joined, full_w.saturating_sub(9))
+                );
+                if !log_part.is_empty() {
+                    println!("  \x1b[2m{log_part}\x1b[0m");
+                }
+            }
         }
         let _ = io::stdout().flush();
     }
 
-    /// Erases the interactive box and prints a concise 1-line English cancel log.
-    pub fn finish_cancelled(&mut self) {
+    /// Plain summary exit kept for setup/settings flows.
+    pub fn finish_with_summary(&mut self, summary: &str, next_tip: Option<&str>, is_error: bool) {
         self.cancel_and_restore();
 
-        let mut header = format!(
-            "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m \x1b[1;38;2;15;23;42;48;2;56;189;248m {} \x1b[0m",
-            self.distro_tag
-        );
-        if let Some(q) = &self.query_text {
-            header.push_str(&format!(
-                " \x1b[1;38;2;192;132;252m›\x1b[0m \x1b[38;2;203;213;225m{q}\x1b[0m"
-            ));
-        }
-        println!("{header}");
-
-        let done_steps: Vec<&StepEntry> = self
-            .steps
-            .iter()
-            .filter(|s| s.kind.visible_when_compact() && s.status == StepStatus::Done)
-            .collect();
-        if done_steps.is_empty() {
-            println!("\x1b[38;2;248;113;113m×\x1b[0m cancelled before any changes");
+        let title = self.session_title.as_deref().unwrap_or("");
+        if title.is_empty() {
+            println!("\x1b[2mkiko\x1b[0m");
         } else {
-            let n = done_steps.len();
-            let last_label = done_steps.last().map(|s| s.label.as_str()).unwrap_or("step");
-            let unit = if n == 1 { "step" } else { "steps" };
-            let ran_cmd = done_steps.iter().any(|s| s.kind == StepKind::Run);
-            let tail = if ran_cmd {
-                "ran command"
+            println!("\x1b[2mkiko:\x1b[0m {title}");
+        }
+
+        let (term_w, _) = term_size().unwrap_or((80, 24));
+        let wrap_w = (term_w as usize).saturating_sub(6).max(36);
+        let (glyph, color) = if is_error {
+            ("error:", "248;113;113")
+        } else {
+            ("ok:", "74;222;128")
+        };
+
+        let plain = strip_markdown_plain(summary);
+        let wrapped = wrap_words(&plain, wrap_w);
+        for (idx, line) in wrapped.iter().enumerate() {
+            if idx == 0 {
+                println!("  \x1b[38;2;{color}m{glyph}\x1b[0m {line}");
             } else {
-                "no system changes"
-            };
-            println!(
-                "\x1b[38;2;248;113;113m×\x1b[0m cancelled ({n} {unit} done · last: {last_label} · {tail})"
-            );
+                println!("      {line}");
+            }
+        }
+        if let Some(tip) = next_tip.filter(|t| !t.trim().is_empty()) {
+            let clean_tip = tip.trim().replace('`', "");
+            println!("  \x1b[2mnext:\x1b[0m {clean_tip}");
         }
         let _ = io::stdout().flush();
+    }
+
+    /// Erases the interactive box and prints a concise plain cancel log.
+    pub fn finish_cancelled(&mut self) {
+        let title = self.session_title.clone().unwrap_or_default();
+        let done_steps = self.done_step_count();
+        self.finish_session_log(&ExitLogData {
+            title: &title,
+            summary: "",
+            changes: &[],
+            executed: &[],
+            log_path: "",
+            is_error: false,
+            cancelled: true,
+            done_steps,
+        });
     }
 
     pub fn push_active_step(
@@ -626,7 +821,6 @@ impl KikoUi {
     {
         self.mood = mood;
         let _idx = self.push_active_step(kind, label, invocation);
-        let mut events = EventStream::new();
         let mut ticker = interval(Duration::from_millis(TICK_MS));
         tokio::pin!(fut);
 
@@ -634,32 +828,49 @@ impl KikoUi {
             tokio::select! {
                 res = &mut fut => return Ok(res),
                 _ = ticker.tick() => {
+                    while let Some(ev) = poll_event_immediate() {
+                        if let Event::Key(key) = ev {
+                            if key.kind == KeyEventKind::Release {
+                                continue;
+                            }
+                            if is_ctrl(&key, 'c') {
+                                self.cancel_and_restore();
+                                return Err(UiError::Cancelled);
+                            }
+                            if is_toggle_trace(&key) {
+                                self.expanded_thinking = !self.expanded_thinking;
+                                if self.expanded_thinking {
+                                    self.trace_age = 0;
+                                }
+                            }
+                        }
+                    }
                     self.tick = self.tick.wrapping_add(1);
                     if self.expanded_thinking {
                         self.trace_age = self.trace_age.saturating_add(1);
                     }
                     let _ = self.render();
                 }
-                maybe_ev = events.next() => {
-                    if let Some(Ok(Event::Key(key))) = maybe_ev {
-                        if key.kind == KeyEventKind::Release {
-                            continue;
-                        }
-                        if is_ctrl(&key, 'c') {
-                            self.cancel_and_restore();
-                            return Err(UiError::Cancelled);
-                        }
-                        if is_toggle_trace(&key) {
-                            self.expanded_thinking = !self.expanded_thinking;
-                            if self.expanded_thinking {
-                                self.trace_age = 0;
-                            }
-                            let _ = self.render();
-                        }
-                    }
-                }
             }
         }
+    }
+
+    pub async fn ask_menu(
+        &mut self,
+        title: String,
+        options: Vec<PollOption>,
+    ) -> UiResult<PollAnswer> {
+        let mut answers = self
+            .ask_poll_batch(vec![PollQuestion {
+                question: title,
+                options,
+                allow_custom: false,
+                is_question: false,
+            }])
+            .await?;
+        Ok(answers
+            .pop()
+            .unwrap_or_else(|| PollAnswer::Custom(String::new())))
     }
 
     pub async fn ask_poll(
@@ -668,120 +879,161 @@ impl KikoUi {
         options: Vec<PollOption>,
         allow_custom: bool,
     ) -> UiResult<PollAnswer> {
+        let mut answers = self
+            .ask_poll_batch(vec![PollQuestion {
+                question,
+                options,
+                allow_custom,
+                is_question: true,
+            }])
+            .await?;
+        Ok(answers
+            .pop()
+            .unwrap_or_else(|| PollAnswer::Custom(String::new())))
+    }
+
+    pub async fn ask_poll_batch(
+        &mut self,
+        questions: Vec<PollQuestion>,
+    ) -> UiResult<Vec<PollAnswer>> {
+        if questions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let q_count = questions.len();
         self.mood = MascotMood::Asking;
         self.selection_age = 0;
         self.panel = ActivePanel::Poll {
-            question,
-            options,
-            allow_custom,
+            questions,
+            current: 0,
+            answers: vec![None; q_count],
             selected: 0,
             typing_custom: false,
-            custom_text: String::new(),
+            custom_input: PromptLineState::default(),
         };
         self.render()?;
 
-        let mut events = EventStream::new();
-        let mut ticker = interval(Duration::from_millis(TICK_MS));
-
         loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    self.tick = self.tick.wrapping_add(1);
-                    self.selection_age = self.selection_age.saturating_add(1);
-                    if self.expanded_thinking {
-                        self.trace_age = self.trace_age.saturating_add(1);
-                    }
+            let Some(ev) = poll_event_wait(TICK_MS) else {
+                self.tick = self.tick.wrapping_add(1);
+                self.selection_age = self.selection_age.saturating_add(1);
+                if self.expanded_thinking {
+                    self.trace_age = self.trace_age.saturating_add(1);
+                }
+                let _ = self.render();
+                continue;
+            };
+            let Event::Key(key) = ev else {
+                if matches!(ev, Event::Resize(_, _)) {
                     let _ = self.render();
                 }
-                maybe_ev = events.next() => {
-                    let Some(Ok(ev)) = maybe_ev else { continue };
-                    let Event::Key(key) = ev else {
-                        if matches!(ev, Event::Resize(_, _)) {
-                            let _ = self.render();
-                        }
-                        continue;
-                    };
-                    if key.kind == KeyEventKind::Release {
-                        continue;
-                    }
-                    if is_ctrl(&key, 'c') {
-                        self.cancel_and_restore();
-                        return Err(UiError::Cancelled);
-                    }
-                    if is_toggle_trace(&key) {
-                        self.expanded_thinking = !self.expanded_thinking;
-                        if self.expanded_thinking {
-                            self.trace_age = 0;
-                        }
-                        let _ = self.render();
-                        continue;
-                    }
+                continue;
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if is_ctrl(&key, 'c') {
+                self.cancel_and_restore();
+                return Err(UiError::Cancelled);
+            }
+            if is_toggle_trace(&key) {
+                self.expanded_thinking = !self.expanded_thinking;
+                if self.expanded_thinking {
+                    self.trace_age = 0;
+                }
+                let _ = self.render();
+                continue;
+            }
 
-                    let mut finished: Option<PollAnswer> = None;
-                    let mut reset_age = false;
-                    if let ActivePanel::Poll {
-                        options,
-                        allow_custom,
-                        selected,
-                        typing_custom,
-                        custom_text,
-                        ..
-                    } = &mut self.panel
-                    {
-                        let total = options.len() + usize::from(*allow_custom);
-                        if total == 0 {
-                            finished = Some(PollAnswer::Custom(String::new()));
-                        } else if *typing_custom {
-                            match key.code {
-                                KeyCode::Esc => *typing_custom = false,
-                                KeyCode::Enter => {
-                                    let val = custom_text.trim().to_string();
-                                    if !val.is_empty() {
-                                        finished = Some(PollAnswer::Custom(val));
-                                    }
-                                }
-                                KeyCode::Backspace => {
-                                    custom_text.pop();
-                                }
-                                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                    custom_text.push(c);
-                                }
-                                _ => {}
-                            }
-                        } else {
-                            match key.code {
-                                KeyCode::Up | KeyCode::Char('k') => {
-                                    *selected = if *selected == 0 { total - 1 } else { *selected - 1 };
-                                    reset_age = true;
-                                }
-                                KeyCode::Down | KeyCode::Char('j') => {
-                                    *selected = (*selected + 1) % total;
-                                    reset_age = true;
-                                }
-                                KeyCode::Enter => {
-                                    if *allow_custom && *selected == options.len() {
-                                        *typing_custom = true;
-                                    } else {
-                                        let label = options[*selected].label.clone();
-                                        finished = Some(PollAnswer::Selected(*selected, label));
-                                    }
-                                }
-                                _ => {}
+            let mut finished_all: Option<Vec<PollAnswer>> = None;
+            let mut reset_age = false;
+            if let ActivePanel::Poll {
+                questions,
+                current,
+                answers,
+                selected,
+                typing_custom,
+                custom_input,
+            } = &mut self.panel
+            {
+                let q = &questions[*current];
+                let total = q.options.len() + usize::from(q.allow_custom);
+                let mut commit: Option<PollAnswer> = None;
+
+                if total == 0 {
+                    commit = Some(PollAnswer::Custom(String::new()));
+                } else if *typing_custom {
+                    match key.code {
+                        KeyCode::Esc => *typing_custom = false,
+                        KeyCode::Enter => {
+                            let val = custom_input.text().trim().to_string();
+                            if !val.is_empty() {
+                                commit = Some(PollAnswer::Custom(val));
                             }
                         }
+                        _ => {
+                            custom_input.handle_key(&key);
+                        }
                     }
+                } else {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            *selected = if *selected == 0 { total - 1 } else { *selected - 1 };
+                            reset_age = true;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            *selected = (*selected + 1) % total;
+                            reset_age = true;
+                        }
+                        KeyCode::Esc | KeyCode::Left if *current > 0 => {
+                            *current -= 1;
+                            *selected = match answers[*current] {
+                                Some(PollAnswer::Selected(i, _)) => i,
+                                _ => 0,
+                            };
+                            *typing_custom = false;
+                            custom_input.clear();
+                            reset_age = true;
+                        }
+                        KeyCode::Enter => {
+                            if q.allow_custom && *selected == q.options.len() {
+                                *typing_custom = true;
+                            } else {
+                                let label = q.options[*selected].label.clone();
+                                commit = Some(PollAnswer::Selected(*selected, label));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
 
-                    if reset_age {
-                        self.selection_age = 0;
+                if let Some(ans) = commit {
+                    answers[*current] = Some(ans);
+                    if *current + 1 < questions.len() {
+                        *current += 1;
+                        *selected = 0;
+                        *typing_custom = false;
+                        custom_input.clear();
+                        reset_age = true;
+                    } else {
+                        finished_all = Some(
+                            answers
+                                .drain(..)
+                                .map(|a| a.unwrap_or_else(|| PollAnswer::Custom(String::new())))
+                                .collect(),
+                        );
                     }
-                    if let Some(ans) = finished {
-                        self.panel = ActivePanel::None;
-                        self.render()?;
-                        return Ok(ans);
-                    }
-                    self.render()?;
                 }
             }
+
+            if reset_age {
+                self.selection_age = 0;
+            }
+            if let Some(all) = finished_all {
+                self.panel = ActivePanel::None;
+                self.render()?;
+                return Ok(all);
+            }
+            self.render()?;
         }
     }
 
@@ -802,147 +1054,139 @@ impl KikoUi {
         ));
         self.render()?;
 
-        let mut events = EventStream::new();
-        let mut ticker = interval(Duration::from_millis(TICK_MS));
-
         let mut pick_result: Option<ModelPickerOutcome> = None;
         let mut prefill_id = String::new();
 
         loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    self.tick = self.tick.wrapping_add(1);
-                    self.selection_age = self.selection_age.saturating_add(1);
+            let Some(ev) = poll_event_wait(TICK_MS) else {
+                self.tick = self.tick.wrapping_add(1);
+                self.selection_age = self.selection_age.saturating_add(1);
+                let _ = self.render();
+                continue;
+            };
+            let Event::Key(key) = ev else {
+                if matches!(ev, Event::Resize(_, _)) {
                     let _ = self.render();
                 }
-                maybe_ev = events.next() => {
-                    let Some(Ok(ev)) = maybe_ev else { continue };
-                    let Event::Key(key) = ev else {
-                        if matches!(ev, Event::Resize(_, _)) {
-                            let _ = self.render();
-                        }
-                        continue;
-                    };
-                    if key.kind == KeyEventKind::Release {
-                        continue;
-                    }
-                    if is_ctrl(&key, 'c') {
-                        self.cancel_and_restore();
-                        return Err(UiError::Cancelled);
-                    }
+                continue;
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if is_ctrl(&key, 'c') {
+                self.cancel_and_restore();
+                return Err(UiError::Cancelled);
+            }
 
-                    let vis_rows = self.model_picker_visible_rows();
-                    let mut enter_add_custom = false;
-                    let mut reset_age = false;
+            let vis_rows = self.model_picker_visible_rows();
+            let mut enter_add_custom = false;
+            let mut reset_age = false;
 
-                    if let ActivePanel::ModelPicker(state) = &mut self.panel {
-                        match key.code {
-                            KeyCode::Up => {
-                                state.move_up(vis_rows);
-                                reset_age = true;
-                            }
-                            KeyCode::Down => {
-                                state.move_down(vis_rows);
-                                reset_age = true;
-                            }
-                            KeyCode::PageUp => {
-                                state.page_up(vis_rows);
-                                reset_age = true;
-                            }
-                            KeyCode::PageDown => {
-                                state.page_down(vis_rows);
-                                reset_age = true;
-                            }
-                            KeyCode::Esc => {
-                                if !state.query.is_empty() {
-                                    state.query.clear();
-                                    state.apply_filter(true);
-                                    reset_age = true;
-                                } else {
-                                    pick_result = Some(ModelPickerOutcome::Back);
-                                }
-                            }
-                            KeyCode::Backspace => {
-                                state.query.pop();
-                                state.apply_filter(true);
-                                reset_age = true;
-                            }
-                            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                state.query.clear();
-                                state.apply_filter(true);
-                                reset_age = true;
-                            }
-                            KeyCode::Enter => {
-                                if state.cursor == 0 {
-                                    prefill_id = state.query.trim().to_string();
-                                    enter_add_custom = true;
-                                } else if let Some(id) = state.selected_model_id() {
-                                    pick_result = Some(ModelPickerOutcome::Selected(id));
-                                }
-                            }
-                            KeyCode::Char(c)
-                                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-                            {
-                                state.query.push(c);
-                                state.apply_filter(true);
-                                reset_age = true;
-                            }
-                            _ => {}
-                        }
+            if let ActivePanel::ModelPicker(state) = &mut self.panel {
+                match key.code {
+                    KeyCode::Up => {
+                        state.move_up(vis_rows);
+                        reset_age = true;
                     }
-
-                    if reset_age {
-                        self.selection_age = 0;
+                    KeyCode::Down => {
+                        state.move_down(vis_rows);
+                        reset_age = true;
                     }
-                    if enter_add_custom {
-                        drop(events);
-                        let name = self
-                            .prompt_text(
-                                "Add your model — display name".to_string(),
-                                "name ›".to_string(),
-                                String::new(),
-                                false,
-                                "Optional label (leave blank to use model ID)".to_string(),
-                            )
-                            .await?;
-                        let id = self
-                            .prompt_text(
-                                "Add your model — API model ID".to_string(),
-                                "id ›".to_string(),
-                                prefill_id,
-                                false,
-                                "Exact identifier sent to the provider API".to_string(),
-                            )
-                            .await?;
-                        if id.trim().is_empty() {
-                            return Ok(ModelPickerOutcome::Back);
-                        }
-                        let final_name = if name.trim().is_empty() {
-                            id.trim().to_string()
+                    KeyCode::PageUp => {
+                        state.page_up(vis_rows);
+                        reset_age = true;
+                    }
+                    KeyCode::PageDown => {
+                        state.page_down(vis_rows);
+                        reset_age = true;
+                    }
+                    KeyCode::Esc => {
+                        if !state.query.is_empty() {
+                            state.query.clear();
+                            state.apply_filter(true);
+                            reset_age = true;
                         } else {
-                            name.trim().to_string()
-                        };
-                        return Ok(ModelPickerOutcome::AddCustom {
-                            name: final_name,
-                            id: id.trim().to_string(),
-                        });
+                            pick_result = Some(ModelPickerOutcome::Back);
+                        }
                     }
-
-                    if let Some(outcome) = pick_result {
-                        self.panel = ActivePanel::None;
-                        self.render()?;
-                        return Ok(outcome);
+                    KeyCode::Backspace => {
+                        state.query.pop();
+                        state.apply_filter(true);
+                        reset_age = true;
                     }
-                    self.render()?;
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        state.query.clear();
+                        state.apply_filter(true);
+                        reset_age = true;
+                    }
+                    KeyCode::Enter => {
+                        if state.cursor == 0 {
+                            prefill_id = state.query.trim().to_string();
+                            enter_add_custom = true;
+                        } else if let Some(id) = state.selected_model_id() {
+                            pick_result = Some(ModelPickerOutcome::Selected(id));
+                        }
+                    }
+                    KeyCode::Char(c)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        state.query.push(c);
+                        state.apply_filter(true);
+                        reset_age = true;
+                    }
+                    _ => {}
                 }
             }
+
+            if reset_age {
+                self.selection_age = 0;
+            }
+            if enter_add_custom {
+                let name = self
+                    .prompt_text(
+                        "Add your model — display name".to_string(),
+                        "name ›".to_string(),
+                        String::new(),
+                        false,
+                        "Optional label (leave blank to use model ID)".to_string(),
+                    )
+                    .await?;
+                let id = self
+                    .prompt_text(
+                        "Add your model — API model ID".to_string(),
+                        "id ›".to_string(),
+                        prefill_id,
+                        false,
+                        "Exact identifier sent to the provider API".to_string(),
+                    )
+                    .await?;
+                if id.trim().is_empty() {
+                    return Ok(ModelPickerOutcome::Back);
+                }
+                let final_name = if name.trim().is_empty() {
+                    id.trim().to_string()
+                } else {
+                    name.trim().to_string()
+                };
+                return Ok(ModelPickerOutcome::AddCustom {
+                    name: final_name,
+                    id: id.trim().to_string(),
+                });
+            }
+
+            if let Some(outcome) = pick_result {
+                self.panel = ActivePanel::None;
+                self.render()?;
+                return Ok(outcome);
+            }
+            self.render()?;
         }
     }
 
     fn model_picker_visible_rows(&self) -> usize {
-        // height = 11 -> inner = 9 -> header (1) + footer (1) + search bar (1) => 6 visible model rows
-        let h = self.height.saturating_sub(5) as usize;
+        // Account for border (2), header (1), header spacer (1), search bar (1), footer spacer (1), footer (1)
+        let h = self.height.saturating_sub(7) as usize;
         h.max(2)
     }
 
@@ -950,118 +1194,193 @@ impl KikoUi {
         &mut self,
         command: String,
         impact: ImpactLevel,
+        description: Option<String>,
         warning: Option<String>,
     ) -> UiResult<ConfirmAction> {
         self.mood = MascotMood::Confirm;
         self.selection_age = 0;
         let default_sel = if impact.is_high_risk() { 2 } else { 0 };
         self.panel = ActivePanel::Confirm {
-            command: command.clone(),
+            command,
             impact,
+            description,
             warning,
             selected: default_sel,
             editing: false,
-            edited_command: command,
+            edit_input: PromptLineState::default(),
         };
         self.render()?;
 
-        let mut events = EventStream::new();
-        let mut ticker = interval(Duration::from_millis(TICK_MS));
-
         loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    self.tick = self.tick.wrapping_add(1);
-                    self.selection_age = self.selection_age.saturating_add(1);
-                    if self.expanded_thinking {
-                        self.trace_age = self.trace_age.saturating_add(1);
-                    }
+            let Some(ev) = poll_event_wait(TICK_MS) else {
+                self.tick = self.tick.wrapping_add(1);
+                self.selection_age = self.selection_age.saturating_add(1);
+                if self.expanded_thinking {
+                    self.trace_age = self.trace_age.saturating_add(1);
+                }
+                let _ = self.render();
+                continue;
+            };
+            let Event::Key(key) = ev else {
+                if matches!(ev, Event::Resize(_, _)) {
                     let _ = self.render();
                 }
-                maybe_ev = events.next() => {
-                    let Some(Ok(ev)) = maybe_ev else { continue };
-                    let Event::Key(key) = ev else {
-                        if matches!(ev, Event::Resize(_, _)) {
-                            let _ = self.render();
-                        }
-                        continue;
-                    };
-                    if key.kind == KeyEventKind::Release {
-                        continue;
-                    }
-                    if is_ctrl(&key, 'c') {
-                        self.cancel_and_restore();
-                        return Err(UiError::Cancelled);
-                    }
-                    if is_toggle_trace(&key) {
-                        self.expanded_thinking = !self.expanded_thinking;
-                        if self.expanded_thinking {
-                            self.trace_age = 0;
-                        }
-                        let _ = self.render();
-                        continue;
-                    }
+                continue;
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if is_ctrl(&key, 'c') {
+                self.cancel_and_restore();
+                return Err(UiError::Cancelled);
+            }
+            if is_toggle_trace(&key) {
+                self.expanded_thinking = !self.expanded_thinking;
+                if self.expanded_thinking {
+                    self.trace_age = 0;
+                }
+                let _ = self.render();
+                continue;
+            }
 
-                    let mut result: Option<ConfirmAction> = None;
-                    if let ActivePanel::Confirm {
-                        command,
-                        selected,
-                        editing,
-                        edited_command,
-                        ..
-                    } = &mut self.panel
-                    {
-                        if *editing {
-                            match key.code {
-                                KeyCode::Esc => *editing = false,
-                                KeyCode::Enter => {
-                                    let trimmed = edited_command.trim().to_string();
-                                    if !trimmed.is_empty() {
-                                        *command = trimmed;
-                                        *editing = false;
-                                        *selected = 0;
-                                    }
-                                }
-                                KeyCode::Backspace => {
-                                    edited_command.pop();
-                                }
-                                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                    edited_command.push(c);
-                                }
-                                _ => {}
-                            }
-                        } else {
-                            match key.code {
-                                KeyCode::Left | KeyCode::Char('h') => {
-                                    *selected = if *selected == 0 { 2 } else { *selected - 1 };
-                                }
-                                KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
-                                    *selected = (*selected + 1) % 3;
-                                }
-                                KeyCode::Esc => {
-                                    result = Some(ConfirmAction::Skip);
-                                }
-                                KeyCode::Enter => match *selected {
-                                    0 => result = Some(ConfirmAction::Run(command.clone())),
-                                    1 => {
-                                        *edited_command = command.clone();
-                                        *editing = true;
-                                    }
-                                    _ => result = Some(ConfirmAction::Skip),
-                                },
-                                _ => {}
+            let mut result: Option<ConfirmAction> = None;
+            if let ActivePanel::Confirm {
+                command,
+                selected,
+                editing,
+                edit_input,
+                ..
+            } = &mut self.panel
+            {
+                if *editing {
+                    match key.code {
+                        KeyCode::Esc => *editing = false,
+                        KeyCode::Tab => {
+                            if edit_input.is_empty() {
+                                edit_input.set_text(command);
                             }
                         }
+                        KeyCode::Enter => {
+                            let trimmed = edit_input.text().trim().to_string();
+                            if !trimmed.is_empty() {
+                                result = Some(ConfirmAction::Edit(trimmed));
+                            }
+                        }
+                        _ => {
+                            edit_input.handle_key(&key);
+                        }
                     }
-
-                    if let Some(action) = result {
-                        self.panel = ActivePanel::None;
-                        self.render()?;
-                        return Ok(action);
+                } else {
+                    match key.code {
+                        KeyCode::Left | KeyCode::Char('h') => {
+                            *selected = if *selected == 0 { 2 } else { *selected - 1 };
+                        }
+                        KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                            *selected = (*selected + 1) % 3;
+                        }
+                        KeyCode::Esc => {
+                            result = Some(ConfirmAction::Skip);
+                        }
+                        KeyCode::Enter => match *selected {
+                            0 => result = Some(ConfirmAction::Run(command.clone())),
+                            1 => {
+                                edit_input.clear();
+                                *editing = true;
+                            }
+                            _ => result = Some(ConfirmAction::Skip),
+                        },
+                        _ => {}
                     }
-                    self.render()?;
                 }
             }
+
+            if let Some(action) = result {
+                self.panel = ActivePanel::None;
+                self.render()?;
+                return Ok(action);
+            }
+            self.render()?;
+        }
+    }
+
+    /// Shows the finished answer inside the same rounded frame with a unified `» anything else?` input.
+    /// Returns `Ok(Some(prompt))` for a follow-up turn, or `Ok(None)` when the user exits (`Ctrl+C`, `Esc`, or empty `Enter`).
+    pub async fn ask_followup(
+        &mut self,
+        summary: String,
+        next_tip: Option<String>,
+        is_error: bool,
+    ) -> UiResult<Option<String>> {
+        self.mood = if is_error {
+            MascotMood::Error
+        } else {
+            MascotMood::Success
+        };
+        self.panel = ActivePanel::FollowUp {
+            summary,
+            next_tip,
+            is_error,
+            input: PromptLineState::default(),
+        };
+        self.render()?;
+
+        loop {
+            let Some(ev) = poll_event_wait(TICK_MS) else {
+                self.tick = self.tick.wrapping_add(1);
+                if self.expanded_thinking {
+                    self.trace_age = self.trace_age.saturating_add(1);
+                }
+                let _ = self.render();
+                continue;
+            };
+            let Event::Key(key) = ev else {
+                if matches!(ev, Event::Resize(_, _)) {
+                    let _ = self.render();
+                }
+                continue;
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if is_ctrl(&key, 'c') {
+                self.panel = ActivePanel::None;
+                return Ok(None);
+            }
+            if is_toggle_trace(&key) {
+                self.expanded_thinking = !self.expanded_thinking;
+                if self.expanded_thinking {
+                    self.trace_age = 0;
+                }
+                let _ = self.render();
+                continue;
+            }
+
+            let mut done: Option<Option<String>> = None;
+            if let ActivePanel::FollowUp { input, .. } = &mut self.panel {
+                match key.code {
+                    KeyCode::Esc if input.is_empty() => {
+                        done = Some(None);
+                    }
+                    KeyCode::Enter => {
+                        let trimmed = input.text().trim().to_string();
+                        if trimmed.is_empty() {
+                            done = Some(None);
+                        } else {
+                            done = Some(Some(trimmed));
+                        }
+                    }
+                    _ => {
+                        input.handle_key(&key);
+                    }
+                }
+            }
+
+            if let Some(res) = done {
+                self.panel = ActivePanel::None;
+                self.render()?;
+                return Ok(res);
+            }
+            self.render()?;
         }
     }
 
@@ -1077,78 +1396,70 @@ impl KikoUi {
         self.panel = ActivePanel::TextInput {
             title,
             prompt_label,
-            buffer: initial,
+            input: PromptLineState::new(if initial.is_empty() {
+                None
+            } else {
+                Some(&initial)
+            }),
             masked,
             hint,
         };
         self.render()?;
 
-        let mut events = EventStream::new();
-        let mut ticker = interval(Duration::from_millis(TICK_MS));
-
         loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    self.tick = self.tick.wrapping_add(1);
+            let Some(ev) = poll_event_wait(TICK_MS) else {
+                self.tick = self.tick.wrapping_add(1);
+                let _ = self.render();
+                continue;
+            };
+            let Event::Key(key) = ev else {
+                if matches!(ev, Event::Resize(_, _)) {
                     let _ = self.render();
                 }
-                maybe_ev = events.next() => {
-                    let Some(Ok(ev)) = maybe_ev else { continue };
-                    let Event::Key(key) = ev else {
-                        if matches!(ev, Event::Resize(_, _)) {
-                            let _ = self.render();
-                        }
-                        continue;
-                    };
-                    if key.kind == KeyEventKind::Release {
-                        continue;
-                    }
-                    if is_ctrl(&key, 'c') {
-                        self.cancel_and_restore();
-                        return Err(UiError::Cancelled);
-                    }
+                continue;
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if is_ctrl(&key, 'c') {
+                self.cancel_and_restore();
+                return Err(UiError::Cancelled);
+            }
 
-                    let mut done: Option<String> = None;
-                    if let ActivePanel::TextInput { buffer, .. } = &mut self.panel {
-                        match key.code {
-                            KeyCode::Enter => {
-                                done = Some(buffer.trim().to_string());
-                            }
-                            KeyCode::Backspace => {
-                                buffer.pop();
-                            }
-                            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                buffer.push(c);
-                            }
-                            _ => {}
-                        }
+            let mut done: Option<String> = None;
+            if let ActivePanel::TextInput { input, .. } = &mut self.panel {
+                match key.code {
+                    KeyCode::Enter => {
+                        done = Some(input.text().trim().to_string());
                     }
-
-                    if let Some(val) = done {
-                        self.panel = ActivePanel::None;
-                        self.render()?;
-                        return Ok(val);
+                    _ => {
+                        input.handle_key(&key);
                     }
-                    self.render()?;
                 }
             }
+
+            if let Some(val) = done {
+                self.panel = ActivePanel::None;
+                self.render()?;
+                return Ok(val);
+            }
+            self.render()?;
         }
     }
 
     pub fn run_native_command(&mut self, cmd: &str) -> UiResult<i32> {
-        let area = self.last_area;
+        let anchor_y = self.anchor_y;
         let _ = self.terminal.take();
         let mut stdout = io::stdout();
-        if let Some(a) = area {
-            let _ = execute!(stdout, MoveTo(0, a.y), Clear(ClearType::FromCursorDown));
-        }
+        let _ = execute!(stdout, MoveTo(0, anchor_y), Clear(ClearType::FromCursorDown));
         let _ = execute!(stdout, Show);
         let _ = stdout.flush();
         let _ = disable_raw_mode();
         RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
         self.restored = true;
 
-        println!("\x1b[38;2;192;132;252m›\x1b[0m \x1b[2m{cmd}\x1b[0m");
+        let preview = fit_single_line(cmd, 72);
+        println!("\x1b[2m$ {preview}\x1b[0m");
         let status = std::process::Command::new("sh")
             .arg("-c")
             .arg(cmd)
@@ -1156,10 +1467,11 @@ impl KikoUi {
             .map_err(|e| UiError::Io(format!("Failed spawning shell: {e}")))?;
         let code = status.code().unwrap_or(-1);
         if code == 0 {
-            println!("\x1b[1;38;2;15;23;42;48;2;74;222;128m ok \x1b[0m");
+            println!("\x1b[38;2;74;222;128mok\x1b[0m");
         } else {
-            println!("\x1b[1;38;2;15;23;42;48;2;248;113;113m exit {code} \x1b[0m");
+            println!("\x1b[38;2;248;113;113mexit {code}\x1b[0m");
         }
+        let _ = io::stdout().flush();
 
         self.anchor_origin_y = None;
         self.attach()?;
@@ -1167,13 +1479,22 @@ impl KikoUi {
     }
 
     pub fn render(&mut self) -> UiResult<()> {
+        if self.terminal.is_none() {
+            return Ok(());
+        }
+        let cur_size = term_size().unwrap_or(self.last_term_size);
+        if cur_size != self.last_term_size && cur_size.0 >= 10 && cur_size.1 >= 4 {
+            self.handle_resize(cur_size.0, cur_size.1)?;
+        }
+        let _ = write!(io::stdout(), "\x1b[?2026h");
         let Some(term) = &mut self.terminal else {
+            let _ = write!(io::stdout(), "\x1b[?2026l");
             return Ok(());
         };
         let mut captured_area = None;
         let distro = self.distro_tag.clone();
         let model = self.model_tag.clone();
-        let query_text = self.query_text.clone();
+        let session_title = self.session_title.clone();
         let show_mascot = self.show_mascot;
         let mood = self.mood;
         let tick = self.tick;
@@ -1219,10 +1540,14 @@ impl KikoUi {
                 && inner.height >= MASCOT_HEIGHT + 2;
             let show_inline_buddy = show_mascot && !has_side_buddy;
 
-            // Top header row inside the rounded frame
+            // Top header row + 1 clean breathing row before main content
             let outer_rows = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(1), Constraint::Min(2)])
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(4),
+                ])
                 .split(inner);
 
             let header_w = outer_rows[0].width as usize;
@@ -1258,39 +1583,38 @@ impl KikoUi {
                     h_spans.extend(render_shimmer_spans(mood, tick, seed, rem));
                 }
             } else {
-                // Desktop/laptop layout: query inline + right-aligned model pill
-                let model_pill = format!(" {model} ");
-                let show_model = header_w >= h_used + model_pill.width() + 6;
-                let right_reserve = if show_model { model_pill.width() + 2 } else { 0 };
+                // Desktop/laptop layout: calm gray title + fixed-width scrolling model pill (>= 4 cols gap)
+                let short_model = model.rsplit('/').next().unwrap_or(&model);
+                let pill_total_w = MODEL_PILL_INNER_W + 2;
+                let show_model = header_w >= h_used + pill_total_w + 10;
+                let right_reserve = if show_model { pill_total_w + 4 } else { 0 };
 
-                if let Some(q) = &query_text {
-                    let q_avail = header_w.saturating_sub(h_used + right_reserve + 3);
-                    if q_avail >= 4 {
-                        let q_fit = fit_single_line(q, q_avail);
-                        let q_w = q_fit.width();
+                if let Some(t) = &session_title {
+                    let t_avail = header_w.saturating_sub(h_used + right_reserve + 3);
+                    if t_avail >= 4 {
+                        let t_fit = fit_single_line(t, t_avail);
+                        let t_w = t_fit.width();
                         h_spans.push(Span::styled(" › ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
-                        h_spans.push(Span::styled(
-                            q_fit,
-                            Style::default().fg(TEXT_MAIN).add_modifier(Modifier::BOLD),
-                        ));
-                        h_used += 3 + q_w;
+                        h_spans.push(Span::styled(t_fit, Style::default().fg(TEXT_MUTED)));
+                        h_used += 3 + t_w;
                     }
                 }
 
                 if show_model {
-                    let gap = header_w.saturating_sub(h_used + model_pill.width());
+                    let gap = header_w.saturating_sub(h_used + pill_total_w);
                     if gap >= 1 {
                         h_spans.push(Span::raw(" ".repeat(gap)));
                     }
-                    h_spans.push(Span::styled(
-                        model_pill,
-                        Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP),
+                    h_spans.extend(render_scrolling_model_pill(
+                        short_model,
+                        MODEL_PILL_INNER_W,
+                        tick,
                     ));
                 }
             }
             frame.render_widget(Paragraph::new(Line::from(h_spans)), outer_rows[0]);
 
-            // Below header: main left column + centered 16-col right buddy stage (zero internal line!)
+            // Below header spacer: main left column + centered 16-col right buddy stage (zero internal line!)
             let (left_area, mascot_area) = if has_side_buddy {
                 let cols = Layout::default()
                     .direction(Direction::Horizontal)
@@ -1299,29 +1623,40 @@ impl KikoUi {
                         Constraint::Length(1),
                         Constraint::Length(MASCOT_STAGE_WIDTH),
                     ])
-                    .split(outer_rows[1]);
+                    .split(outer_rows[2]);
                 (cols[0], Some(cols[2]))
             } else {
-                (outer_rows[1], None)
+                (outer_rows[2], None)
             };
 
             let left_w = left_area.width as usize;
-            let (body_chunk, todo_chunk, footer_chunk) = if todos.is_empty() {
-                let main_rows = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Min(2), Constraint::Length(1)])
-                    .split(left_area);
-                (main_rows[0], None, main_rows[1])
-            } else {
+            let (body_chunk, todo_sep_chunk, todo_chunk, footer_chunk) = if todos.is_empty() {
                 let main_rows = Layout::default()
                     .direction(Direction::Vertical)
                     .constraints([
-                        Constraint::Min(2),
+                        Constraint::Min(3),
                         Constraint::Length(1),
                         Constraint::Length(1),
                     ])
                     .split(left_area);
-                (main_rows[0], Some(main_rows[1]), main_rows[2])
+                (main_rows[0], None, None, main_rows[2])
+            } else {
+                let main_rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Min(3),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                    ])
+                    .split(left_area);
+                (
+                    main_rows[0],
+                    Some(main_rows[1]),
+                    Some(main_rows[2]),
+                    main_rows[4],
+                )
             };
 
             let body_h = body_chunk.height as usize;
@@ -1331,107 +1666,184 @@ impl KikoUi {
                 ActivePanel::Poll { .. }
                     | ActivePanel::ModelPicker(_)
                     | ActivePanel::Confirm { .. }
+                    | ActivePanel::FollowUp { .. }
                     | ActivePanel::TextInput { .. }
             );
             let spinner = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
 
-            // 1. Compact Step / Expandable Trace (Todo now lives in the clean bottom strip)
-            let panel_reserved = match &panel {
-                ActivePanel::None => 0,
-                ActivePanel::Poll {
-                    options,
-                    allow_custom,
-                    ..
-                } => 1 + options.len() + usize::from(*allow_custom),
-                ActivePanel::ModelPicker(_) => body_h,
-                ActivePanel::Confirm { .. } => 3,
-                ActivePanel::TextInput { hint, .. } => {
-                    if hint.is_empty() { 2 } else { 3 }
-                }
-            };
-
-            let step_budget = if expanded {
-                body_h
-                    .saturating_sub(lines.len())
-                    .saturating_sub(panel_reserved.min(body_h.saturating_sub(2)))
-                    .max(usize::from(!steps.is_empty()))
-            } else {
-                body_h
-                    .saturating_sub(lines.len())
-                    .saturating_sub(panel_reserved)
-                    .min(if panel_is_interactive { 1 } else { 4 })
-            };
-
-            if step_budget > 0 {
-                if expanded {
-                    let start = steps.len().saturating_sub(step_budget);
-                    let visible_slice = &steps[start..];
-                    let last_idx = visible_slice.len().saturating_sub(1);
-                    for (i, step) in visible_slice.iter().enumerate() {
-                        lines.push(render_expanded_trace_row(
-                            step,
-                            left_w,
-                            spinner,
-                            trace_age,
-                            i == last_idx,
-                        ));
-                    }
-                } else {
-                    let visible: Vec<&StepEntry> = steps
-                        .iter()
-                        .filter(|s| s.kind.visible_when_compact())
-                        .collect();
-                    let start = visible.len().saturating_sub(step_budget);
-                    let visible_slice = &visible[start..];
-                    let last_idx = visible_slice.len().saturating_sub(1);
-                    for (i, step) in visible_slice.iter().enumerate() {
-                        lines.push(render_compact_step_row(
-                            step,
-                            left_w,
-                            spinner,
-                            tick,
-                            i == last_idx,
-                            panel_is_interactive,
-                        ));
-                    }
-                }
-            }
-
-            // 3. Interactive panel (full-width tinted cards & pill chips)
+            // Three strictly separate, non-overlapping body states:
+            //   State A: expanded `ctrl+o` trace fills all body_h rows (no poll/confirm underneath)
+            //   State B: interactive panel (Poll/Confirm/TextInput/ModelPicker) owns body_h cleanly (zero step rows above)
+            //   State C: chronological compact step stream fills all body_h rows (oldest scrolls off top)
             let has_trace = !steps.is_empty();
-            let footer_line = match &panel {
-                ActivePanel::None => {
-                    let mut caps = Vec::new();
-                    if has_trace {
-                        caps.push(("^o", if expanded { "hide" } else { "trace" }));
-                    }
-                    caps.push(("^c", "cancel"));
-                    render_keycap_footer(&caps, left_w)
+            let footer_line = if expanded {
+                let start = steps.len().saturating_sub(body_h);
+                let visible_slice = &steps[start..];
+                let last_idx = visible_slice.len().saturating_sub(1);
+                for (i, step) in visible_slice.iter().enumerate() {
+                    lines.push(render_expanded_trace_row(
+                        step,
+                        left_w,
+                        spinner,
+                        trace_age,
+                        i == last_idx,
+                    ));
                 }
-                ActivePanel::Poll {
-                    question,
-                    options,
-                    allow_custom,
+                render_keycap_footer(&[("^o", "back"), ("^c", "exit")], left_w)
+            } else if !panel_is_interactive {
+                let visible: Vec<&StepEntry> = steps
+                    .iter()
+                    .filter(|s| s.visible_in_compact())
+                    .collect();
+                let start = visible.len().saturating_sub(body_h);
+                let visible_slice = &visible[start..];
+                let last_idx = visible_slice.len().saturating_sub(1);
+                for (i, step) in visible_slice.iter().enumerate() {
+                    lines.push(render_compact_step_row(
+                        step,
+                        left_w,
+                        spinner,
+                        tick,
+                        i == last_idx,
+                        false,
+                    ));
+                }
+                let mut caps = Vec::new();
+                if has_trace {
+                    caps.push(("^o", "trace"));
+                }
+                caps.push(("^c", "cancel"));
+                render_keycap_footer(&caps, left_w)
+            } else {
+                match &panel {
+                    ActivePanel::None => unreachable!(),
+                    ActivePanel::Poll {
+                    questions,
+                    current,
                     selected,
                     typing_custom,
-                    custom_text,
+                    custom_input,
+                    ..
                 } => {
+                    let cur_q = &questions[*current];
+                    let q_total = questions.len();
+                    let opts_needed = cur_q.options.len() + usize::from(cur_q.allow_custom);
                     if lines.len() < body_h {
-                        lines.push(Line::from(marquee_styled_spans(
-                            &[(
-                                question.as_str(),
-                                Style::default()
-                                    .fg(TEXT_BRIGHT)
-                                    .add_modifier(Modifier::BOLD),
-                            )],
-                            left_w,
-                            sel_age,
-                            Color::Reset,
-                            TEXT_DIM,
-                        )));
+                        if cur_q.is_question {
+                            // Crisp ` ? ` badge at start + optional ` 1/N ` counter pill at the end
+                            let q_pill = " ? ";
+                            let q_pill_w = 3usize;
+                            let count_pill = if q_total > 1 {
+                                Some(format!(" {}/{} ", current + 1, q_total))
+                            } else {
+                                None
+                            };
+                            let count_w = count_pill.as_deref().map(UnicodeWidthStr::width).unwrap_or(0);
+                            let dots = if q_total > 1 && left_w >= q_pill_w + count_w + q_total * 2 + 16 {
+                                Some(
+                                    (0..q_total)
+                                        .map(|i| if i == *current { "●" } else { "○" })
+                                        .collect::<Vec<_>>()
+                                        .join(" "),
+                                )
+                            } else {
+                                None
+                            };
+                            let dots_w = dots.as_deref().map(UnicodeWidthStr::width).unwrap_or(0);
+                            let right_w = if count_w > 0 {
+                                count_w + if dots_w > 0 { dots_w + 1 } else { 0 } + 2
+                            } else {
+                                0
+                            };
+                            let q_avail = left_w.saturating_sub(q_pill_w + 1 + right_w);
+                            let wrapped_q = wrap_words(&cur_q.question, q_avail.max(10));
+                            let first_line = wrapped_q.first().cloned().unwrap_or_default();
+                            let first_w = first_line.width();
+
+                            let mut q_spans = vec![
+                                Span::styled(
+                                    q_pill,
+                                    Style::default()
+                                        .fg(INK_DARK)
+                                        .bg(ACCENT)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(" "),
+                                Span::styled(
+                                    first_line,
+                                    Style::default()
+                                        .fg(TEXT_BRIGHT)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                            ];
+                            if let Some(cp) = count_pill {
+                                let used_right = count_w + if dots_w > 0 { dots_w + 1 } else { 0 };
+                                let gap = left_w.saturating_sub(q_pill_w + 1 + first_w + used_right);
+                                if gap >= 1 {
+                                    q_spans.push(Span::raw(" ".repeat(gap)));
+                                }
+                                if let Some(d) = dots {
+                                    q_spans.push(Span::styled(d, Style::default().fg(ACCENT_SOFT)));
+                                    q_spans.push(Span::raw(" "));
+                                }
+                                q_spans.push(Span::styled(
+                                    cp,
+                                    Style::default()
+                                        .fg(ACCENT_SOFT)
+                                        .bg(SURFACE_KEYCAP)
+                                        .add_modifier(Modifier::BOLD),
+                                ));
+                            }
+                            lines.push(Line::from(q_spans));
+
+                            if wrapped_q.len() > 1 && lines.len() + opts_needed < body_h {
+                                let second = if wrapped_q.len() > 2 {
+                                    fit_single_line(&wrapped_q[1..].join(" "), q_avail.max(10))
+                                } else {
+                                    wrapped_q[1].clone()
+                                };
+                                lines.push(Line::from(vec![
+                                    Span::raw("    "),
+                                    Span::styled(
+                                        second,
+                                        Style::default()
+                                            .fg(TEXT_BRIGHT)
+                                            .add_modifier(Modifier::BOLD),
+                                    ),
+                                ]));
+                            }
+                        } else {
+                            let wrapped_q = wrap_words(&cur_q.question, left_w.max(10));
+                            if let Some(first) = wrapped_q.first() {
+                                lines.push(Line::from(Span::styled(
+                                    first.clone(),
+                                    Style::default()
+                                        .fg(TEXT_BRIGHT)
+                                        .add_modifier(Modifier::BOLD),
+                                )));
+                            }
+                            if wrapped_q.len() > 1 && lines.len() + opts_needed < body_h {
+                                let second = if wrapped_q.len() > 2 {
+                                    fit_single_line(&wrapped_q[1..].join(" "), left_w.max(10))
+                                } else {
+                                    wrapped_q[1].clone()
+                                };
+                                lines.push(Line::from(Span::styled(
+                                    second,
+                                    Style::default()
+                                        .fg(TEXT_BRIGHT)
+                                        .add_modifier(Modifier::BOLD),
+                                )));
+                            }
+                        }
                     }
 
-                    for (idx, opt) in options.iter().enumerate() {
+                    // Clean blank breathing row between question and option rows (never glued together)
+                    if lines.len() < body_h && body_h >= lines.len() + opts_needed + 1 {
+                        lines.push(Line::default());
+                    }
+
+                    for (idx, opt) in cur_q.options.iter().enumerate() {
                         if lines.len() >= body_h {
                             break;
                         }
@@ -1445,24 +1857,16 @@ impl KikoUi {
                         ));
                     }
 
-                    if *allow_custom && lines.len() < body_h {
-                        let is_custom = *selected == options.len();
+                    if cur_q.allow_custom && lines.len() < body_h {
+                        let is_custom = *selected == cur_q.options.len();
                         if *typing_custom {
-                            let cursor = if (tick / 5) % 2 == 0 { "▎" } else { " " };
-                            let shown = fit_single_line(custom_text, left_w.saturating_sub(4));
-                            lines.push(pad_card_line(
-                                vec![
-                                    Span::styled("▌ ", Style::default().fg(ACCENT).bg(SURFACE_ACTIVE)),
-                                    Span::styled(
-                                        shown,
-                                        Style::default()
-                                            .fg(TEXT_BRIGHT)
-                                            .bg(SURFACE_ACTIVE)
-                                            .add_modifier(Modifier::BOLD),
-                                    ),
-                                    Span::styled(cursor, Style::default().fg(ACCENT).bg(SURFACE_ACTIVE)),
-                                ],
+                            lines.push(render_scrolling_input_row(
+                                custom_input,
+                                "» ",
+                                ACCENT,
+                                "type your answer...",
                                 left_w,
+                                tick,
                                 SURFACE_ACTIVE,
                             ));
                         } else {
@@ -1470,16 +1874,18 @@ impl KikoUi {
                         }
                     }
 
+                    let ok_lbl = if *current + 1 < q_total { "next" } else { "ok" };
                     if *typing_custom {
-                        render_keycap_footer(&[("⏎", "ok"), ("esc", "back"), ("^c", "exit")], left_w)
-                    } else if has_trace {
-                        let t_lbl = if expanded { "hide" } else { "trace" };
-                        render_keycap_footer(
-                            &[("↑↓", "pick"), ("⏎", "ok"), ("^o", t_lbl), ("^c", "exit")],
-                            left_w,
-                        )
+                        render_keycap_footer(&[("⏎", ok_lbl), ("esc", "back"), ("^c", "exit")], left_w)
                     } else {
-                        render_keycap_footer(&[("↑↓", "pick"), ("⏎", "ok"), ("^c", "exit")], left_w)
+                        let mut caps = vec![("↑↓", "pick"), ("⏎", ok_lbl)];
+                        if *current > 0 {
+                            caps.push(("esc", "back"));
+                        } else if has_trace {
+                            caps.push(("^o", if expanded { "hide" } else { "trace" }));
+                        }
+                        caps.push(("^c", "exit"));
+                        render_keycap_footer(&caps, left_w)
                     }
                 }
                 ActivePanel::ModelPicker(state) => {
@@ -1614,137 +2020,157 @@ impl KikoUi {
                 ActivePanel::Confirm {
                     command,
                     impact,
+                    description,
                     warning,
                     selected,
                     editing,
-                    edited_command,
+                    edit_input,
                 } => {
-                    let rail_col = match impact {
-                        ImpactLevel::Normal => ACCENT,
-                        ImpactLevel::Hardware => AMBER,
-                        ImpactLevel::Destructive => RED,
+                    // Confirm label mirrors the active button color (Run=green, Edit=yellow, Skip=red).
+                    let action_col = if *editing {
+                        AMBER
+                    } else {
+                        match *selected {
+                            0 => GREEN,
+                            1 => AMBER,
+                            _ => RED,
+                        }
                     };
                     if lines.len() < body_h {
-                        let warn_opt = warning.as_deref().filter(|s| !s.trim().is_empty());
+                        let desc_txt = description
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| warning.as_deref().filter(|s| !s.trim().is_empty()));
+                        let mut h_spans = vec![Span::styled(
+                            "Confirm",
+                            Style::default()
+                                .fg(action_col)
+                                .add_modifier(Modifier::BOLD),
+                        )];
+                        let mut used = 7usize;
                         match impact {
-                            ImpactLevel::Normal => {
-                                let mut h_spans = vec![Span::styled(
-                                    "Confirm",
+                            ImpactLevel::Hardware => {
+                                h_spans.push(Span::raw(" "));
+                                h_spans.push(Span::styled(
+                                    " hw ",
+                                    Style::default()
+                                        .fg(AMBER)
+                                        .bg(Color::Rgb(58, 43, 22))
+                                        .add_modifier(Modifier::BOLD),
+                                ));
+                                used += 5;
+                            }
+                            ImpactLevel::Destructive => {
+                                h_spans.push(Span::raw(" "));
+                                h_spans.push(Span::styled(
+                                    " danger ",
+                                    Style::default()
+                                        .fg(RED)
+                                        .bg(Color::Rgb(62, 26, 32))
+                                        .add_modifier(Modifier::BOLD),
+                                ));
+                                used += 9;
+                            }
+                            ImpactLevel::Normal => {}
+                        }
+                        if let Some(d) = desc_txt {
+                            h_spans.push(Span::raw("  "));
+                            used += 2;
+                            h_spans.extend(marquee_styled_spans(
+                                &[(
+                                    d,
                                     Style::default()
                                         .fg(TEXT_BRIGHT)
                                         .add_modifier(Modifier::BOLD),
-                                )];
-                                if let Some(w) = warn_opt {
-                                    let warn_fit = fit_single_line(w, left_w.saturating_sub(9));
-                                    h_spans.push(Span::styled(
-                                        format!("  {warn_fit}"),
-                                        Style::default().fg(TEXT_DIM),
-                                    ));
-                                }
-                                lines.push(Line::from(h_spans));
-                            }
-                            ImpactLevel::Hardware => {
-                                let warn_str = warn_opt.unwrap_or("hardware change");
-                                let warn_fit = fit_single_line(warn_str, left_w.saturating_sub(12));
-                                lines.push(Line::from(vec![
-                                    Span::styled(
-                                        " hardware ",
-                                        Style::default()
-                                            .fg(AMBER)
-                                            .bg(Color::Rgb(58, 43, 22))
-                                            .add_modifier(Modifier::BOLD),
-                                    ),
-                                    Span::styled(
-                                        format!("  {warn_fit}"),
-                                        Style::default().fg(TEXT_MUTED),
-                                    ),
-                                ]));
-                            }
-                            ImpactLevel::Destructive => {
-                                let warn_str = warn_opt.unwrap_or("destructive");
-                                let warn_fit = fit_single_line(warn_str, left_w.saturating_sub(10));
-                                lines.push(Line::from(vec![
-                                    Span::styled(
-                                        " danger ",
-                                        Style::default()
-                                            .fg(RED)
-                                            .bg(Color::Rgb(62, 26, 32))
-                                            .add_modifier(Modifier::BOLD),
-                                    ),
-                                    Span::styled(
-                                        format!("  {warn_fit}"),
-                                        Style::default().fg(TEXT_MUTED),
-                                    ),
-                                ]));
-                            }
+                                )],
+                                left_w.saturating_sub(used),
+                                sel_age,
+                                Color::Reset,
+                                TEXT_DIM,
+                            ));
                         }
+                        lines.push(Line::from(h_spans));
+                    }
+
+                    // Calm gray command preview line
+                    if lines.len() < body_h {
+                        let cmd_style = Style::default().fg(TEXT_MUTED).bg(SURFACE_CARD);
+                        let mut c_spans = vec![
+                            Span::styled("▌ ", Style::default().fg(action_col).bg(SURFACE_CARD)),
+                            Span::styled("$ ", Style::default().fg(TEXT_DIM).bg(SURFACE_CARD)),
+                        ];
+                        c_spans.extend(marquee_styled_spans(
+                            &[(command.as_str(), cmd_style)],
+                            left_w.saturating_sub(4),
+                            sel_age,
+                            SURFACE_CARD,
+                            TEXT_DIM,
+                        ));
+                        lines.push(pad_card_line(c_spans, left_w, SURFACE_CARD));
+                    }
+
+                    // Subtle hairline separator between command preview and controls
+                    if lines.len() < body_h {
+                        lines.push(render_hairline(left_w));
                     }
 
                     if *editing {
                         if lines.len() < body_h {
-                            let cursor = if (tick / 5) % 2 == 0 { "▎" } else { " " };
-                            let shown = fit_single_line(edited_command, left_w.saturating_sub(6));
-                            lines.push(pad_card_line(
-                                vec![
-                                    Span::styled("▌ ", Style::default().fg(AMBER).bg(SURFACE_ACTIVE)),
-                                    Span::styled("$ ", Style::default().fg(AMBER).bg(SURFACE_ACTIVE)),
-                                    Span::styled(
-                                        shown,
-                                        Style::default()
-                                            .fg(TEXT_BRIGHT)
-                                            .bg(SURFACE_ACTIVE)
-                                            .add_modifier(Modifier::BOLD),
-                                    ),
-                                    Span::styled(cursor, Style::default().fg(AMBER).bg(SURFACE_ACTIVE)),
-                                ],
+                            lines.push(render_scrolling_input_row(
+                                edit_input,
+                                "» ",
+                                AMBER,
+                                "tell kiko what to change (tab: raw cmd)...",
                                 left_w,
+                                tick,
                                 SURFACE_ACTIVE,
                             ));
                         }
-                        render_keycap_footer(&[("⏎", "save"), ("esc", "back"), ("^c", "exit")], left_w)
+                        render_keycap_footer(
+                            &[("⏎", "send"), ("tab", "cmd"), ("esc", "back"), ("^c", "exit")],
+                            left_w,
+                        )
                     } else {
                         if lines.len() < body_h {
-                            let cmd_style = Style::default()
-                                .fg(TEXT_BRIGHT)
-                                .bg(SURFACE_CARD)
-                                .add_modifier(Modifier::BOLD);
-                            let mut c_spans = vec![
-                                Span::styled("▌ ", Style::default().fg(rail_col).bg(SURFACE_CARD)),
-                                Span::styled("$ ", Style::default().fg(TEXT_DIM).bg(SURFACE_CARD)),
-                            ];
-                            c_spans.extend(marquee_styled_spans(
-                                &[(command.as_str(), cmd_style)],
-                                left_w.saturating_sub(4),
-                                sel_age,
-                                SURFACE_CARD,
-                                TEXT_DIM,
-                            ));
-                            lines.push(pad_card_line(c_spans, left_w, SURFACE_CARD));
-                        }
-
-                        if lines.len() < body_h {
                             let labels = ["Run", "Edit", "Skip"];
-                            let mut spans = vec![Span::raw(" ")];
+                            let mut spans = Vec::new();
                             for (i, label) in labels.iter().enumerate() {
                                 let active = i == *selected;
                                 let style = if active {
                                     let bg = match i {
                                         0 => GREEN,
                                         1 => AMBER,
-                                        _ => TEXT_MAIN,
+                                        _ => RED,
                                     };
                                     Style::default()
                                         .fg(INK_DARK)
                                         .bg(bg)
                                         .add_modifier(Modifier::BOLD)
                                 } else {
-                                    Style::default().fg(TEXT_MUTED)
+                                    Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP)
                                 };
                                 spans.push(Span::styled(format!(" {label} "), style));
-                                spans.push(Span::raw("  "));
+                                if i < 2 {
+                                    spans.push(Span::raw("  "));
+                                }
                             }
                             lines.push(Line::from(spans));
                         }
+
+                        if let Some(w) = warning.as_deref().filter(|s| !s.trim().is_empty()) {
+                            if lines.len() < body_h {
+                                let w_col = if *impact == ImpactLevel::Destructive {
+                                    RED
+                                } else {
+                                    AMBER
+                                };
+                                lines.push(Line::from(Span::styled(
+                                    fit_single_line(&format!("· {w}"), left_w),
+                                    Style::default().fg(w_col),
+                                )));
+                            }
+                        }
+
                         let t_lbl = if expanded { "hide" } else { "trace" };
                         render_keycap_footer(
                             &[("←→", "pick"), ("⏎", "ok"), ("^o", t_lbl), ("^c", "exit")],
@@ -1752,10 +2178,78 @@ impl KikoUi {
                         )
                     }
                 }
+                ActivePanel::FollowUp {
+                    summary,
+                    next_tip,
+                    is_error,
+                    input,
+                } => {
+                    let max_summary_rows = body_h.saturating_sub(2).max(1);
+                    let (glyph, g_col) = if *is_error { ("×", RED) } else { ("✓", GREEN) };
+                    let plain_sum = strip_markdown_plain(summary);
+                    let wrapped = wrap_words(&plain_sum, left_w.saturating_sub(2).max(10));
+                    let show_tip = next_tip
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .filter(|_| wrapped.len() < max_summary_rows);
+                    let take_n = max_summary_rows.saturating_sub(usize::from(show_tip.is_some()));
+
+                    for (i, wline) in wrapped.iter().take(take_n).enumerate() {
+                        if i == 0 {
+                            lines.push(Line::from(vec![
+                                Span::styled(format!("{glyph} "), Style::default().fg(g_col)),
+                                Span::styled(wline.clone(), Style::default().fg(TEXT_BRIGHT)),
+                            ]));
+                        } else {
+                            lines.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled(wline.clone(), Style::default().fg(TEXT_MAIN)),
+                            ]));
+                        }
+                    }
+                    if let Some(tip) = show_tip {
+                        let clean_tip = tip.trim().replace('`', "");
+                        lines.push(Line::from(Span::styled(
+                            fit_single_line(&format!("  › {clean_tip}"), left_w),
+                            Style::default().fg(DISTRO_BG),
+                        )));
+                    }
+
+                    // Pin hairline divider + unified follow-up input cleanly to bottom of body
+                    while lines.len() + 2 < body_h {
+                        lines.push(render_ambient_star_row(lines.len(), left_w, tick, seed, mood));
+                    }
+                    if lines.len() + 1 < body_h {
+                        lines.push(render_hairline(left_w));
+                    }
+                    if lines.len() < body_h {
+                        lines.push(render_scrolling_input_row(
+                            input,
+                            "» ",
+                            ACCENT,
+                            "anything else?",
+                            left_w,
+                            tick,
+                            SURFACE_CARD,
+                        ));
+                    }
+
+                    let mut caps = Vec::new();
+                    if input.is_empty() {
+                        caps.push(("⏎", "done"));
+                    } else {
+                        caps.push(("⏎", "send"));
+                    }
+                    if has_trace {
+                        caps.push(("^o", if expanded { "hide" } else { "trace" }));
+                    }
+                    caps.push(("^c", "exit"));
+                    render_keycap_footer(&caps, left_w)
+                }
                 ActivePanel::TextInput {
                     title,
                     prompt_label,
-                    buffer,
+                    input,
                     masked,
                     hint,
                 } => {
@@ -1768,28 +2262,23 @@ impl KikoUi {
                         )));
                     }
                     if lines.len() < body_h {
-                        let shown_raw = if *masked {
-                            "•".repeat(buffer.chars().count())
+                        lines.push(Line::default());
+                    }
+                    if lines.len() < body_h {
+                        let shown_input = if *masked {
+                            let dots = "•".repeat(input.text().chars().count());
+                            PromptLineState::new(Some(&dots))
                         } else {
-                            buffer.clone()
+                            input.clone()
                         };
-                        let p_w = prompt_label.width();
-                        let shown = fit_single_line(&shown_raw, left_w.saturating_sub(p_w + 5));
-                        let cursor = if (tick / 5) % 2 == 0 { "▎" } else { " " };
-                        lines.push(pad_card_line(
-                            vec![
-                                Span::styled("▌ ", Style::default().fg(ACCENT).bg(SURFACE_ACTIVE)),
-                                Span::styled(
-                                    format!("{prompt_label} "),
-                                    Style::default()
-                                        .fg(ACCENT_SOFT)
-                                        .bg(SURFACE_ACTIVE)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(shown, Style::default().fg(TEXT_BRIGHT).bg(SURFACE_ACTIVE)),
-                                Span::styled(cursor, Style::default().fg(ACCENT).bg(SURFACE_ACTIVE)),
-                            ],
+                        let pref = format!("{prompt_label} ");
+                        lines.push(render_scrolling_input_row(
+                            &shown_input,
+                            &pref,
+                            ACCENT,
+                            "type here...",
                             left_w,
+                            tick,
                             SURFACE_ACTIVE,
                         ));
                     }
@@ -1801,9 +2290,28 @@ impl KikoUi {
                     }
                     render_keycap_footer(&[("⏎", "ok"), ("^c", "exit")], left_w)
                 }
+                }
             };
 
+            if !expanded
+                && !matches!(panel, ActivePanel::ModelPicker(_) | ActivePanel::FollowUp { .. })
+                && lines.len() < body_h
+            {
+                let remaining = body_h - lines.len();
+                if !lines.is_empty() && remaining >= 2 {
+                    // Clean breathing row right below content before subtle stars
+                    lines.push(Line::default());
+                }
+                while lines.len() < body_h {
+                    let row_idx = lines.len();
+                    lines.push(render_ambient_star_row(row_idx, left_w, tick, seed, mood));
+                }
+            }
+
             frame.render_widget(Paragraph::new(lines), body_chunk);
+            if let Some(sep_chunk) = todo_sep_chunk {
+                frame.render_widget(Paragraph::new(render_hairline(left_w)), sep_chunk);
+            }
             if let Some(t_chunk) = todo_chunk {
                 frame.render_widget(
                     Paragraph::new(render_bottom_todo_strip(&todos, left_w, tick)),
@@ -1815,19 +2323,26 @@ impl KikoUi {
             // Centered mini-buddy + shimmering synonym hugging right edge inside the rounded frame
             if let Some(m_area) = mascot_area {
                 let top_pad = m_area.height.saturating_sub(MASCOT_HEIGHT) / 2;
-                let centered = Rect {
-                    x: m_area.x,
-                    y: m_area.y + top_pad,
-                    width: m_area.width,
-                    height: m_area.height.saturating_sub(top_pad),
-                };
-                frame.render_widget(
-                    Paragraph::new(render_mascot_lines(mood, tick, seed)),
-                    centered,
-                );
+                let mut m_lines: Vec<Line<'static>> = Vec::with_capacity(m_area.height as usize);
+                for r in 0..top_pad as usize {
+                    m_lines.push(render_buddy_margin_stars(r, m_area.width as usize, tick, seed, mood));
+                }
+                m_lines.extend(render_mascot_lines(mood, tick, seed));
+                let mut r_idx = (top_pad + MASCOT_HEIGHT) as usize;
+                while m_lines.len() < m_area.height as usize {
+                    m_lines.push(render_buddy_margin_stars(r_idx, m_area.width as usize, tick, seed, mood));
+                    r_idx += 1;
+                }
+                frame.render_widget(Paragraph::new(m_lines), m_area);
             }
         })
-        .map_err(|e| UiError::Io(e.to_string()))?;
+        .map_err(|e| {
+            let _ = write!(io::stdout(), "\x1b[?2026l");
+            let _ = io::stdout().flush();
+            UiError::Io(e.to_string())
+        })?;
+        let _ = write!(io::stdout(), "\x1b[?2026l");
+        let _ = io::stdout().flush();
 
         if let Some(a) = captured_area {
             self.last_area = Some(a);
@@ -1847,6 +2362,249 @@ impl Drop for KikoUi {
             self.restored = true;
         }
     }
+}
+
+fn render_hairline(width: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        "─".repeat(width),
+        Style::default().fg(DIVIDER_COLOR),
+    ))
+}
+
+/// Renders the model name inside a fixed-width pill box, continuously scrolling long names.
+fn render_scrolling_model_pill(short_model: &str, inner_w: usize, tick: usize) -> Vec<Span<'static>> {
+    let style = Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP);
+    let model_w = short_model.width();
+    let content = if model_w <= inner_w {
+        let pad = inner_w - model_w;
+        let left = pad / 2;
+        let right = pad - left;
+        format!("{}{short_model}{}", " ".repeat(left), " ".repeat(right))
+    } else {
+        let track: Vec<char> = format!("{short_model}   ·   ").chars().collect();
+        let len = track.len();
+        let offset = (tick / 2) % len;
+        let mut win = String::with_capacity(inner_w + 4);
+        let mut used = 0usize;
+        let mut idx = offset;
+        for _ in 0..len {
+            let ch = track[idx];
+            let cw = ch.width().unwrap_or(1);
+            if used + cw > inner_w {
+                break;
+            }
+            win.push(ch);
+            used += cw;
+            idx = (idx + 1) % len;
+        }
+        if used < inner_w {
+            win.push_str(&" ".repeat(inner_w - used));
+        }
+        win
+    };
+    vec![Span::styled(format!(" {content} "), style)]
+}
+
+fn render_scrolling_input_row(
+    input: &PromptLineState,
+    prefix: &str,
+    accent: Color,
+    placeholder: &str,
+    width: usize,
+    tick: usize,
+    bg: Color,
+) -> Line<'static> {
+    let pref_w = prefix.width();
+    let avail = width.saturating_sub(pref_w);
+    let cursor = if (tick / 5) % 2 == 0 { "▎" } else { " " };
+    let mut spans = vec![Span::styled(
+        prefix.to_string(),
+        Style::default()
+            .fg(accent)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD),
+    )];
+
+    if input.is_empty() {
+        let ph = fit_single_line(placeholder, avail.saturating_sub(1));
+        spans.push(Span::styled(cursor, Style::default().fg(accent).bg(bg)));
+        spans.push(Span::styled(ph, Style::default().fg(TEXT_DIM).bg(bg)));
+    } else {
+        let (before, after, scrolled_left) = input.visible_window(avail);
+        if scrolled_left {
+            spans.push(Span::styled("‹", Style::default().fg(TEXT_DIM).bg(bg)));
+        }
+        spans.push(Span::styled(
+            before,
+            Style::default()
+                .fg(TEXT_BRIGHT)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(cursor, Style::default().fg(accent).bg(bg)));
+        spans.push(Span::styled(
+            after,
+            Style::default()
+                .fg(TEXT_BRIGHT)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    pad_card_line(spans, width, bg)
+}
+
+pub fn compact_fallback_title(query: &str, max_cols: usize) -> String {
+    let words: Vec<&str> = query.split_whitespace().take(4).collect();
+    let joined = words.join(" ").to_lowercase();
+    fit_single_line(&joined, max_cols)
+}
+
+/// Strips inline Markdown markers (`**`, `` ` ``) cleanly so plain logs never show raw syntax.
+pub fn strip_markdown_plain(raw: &str) -> String {
+    raw.replace("**", "").replace('`', "")
+}
+
+/// Word-wraps text cleanly to `max_cols` display columns without breaking words in the middle.
+pub fn wrap_words(text: &str, max_cols: usize) -> Vec<String> {
+    if max_cols == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for para in text.lines() {
+        let words: Vec<&str> = para.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_w = 0usize;
+        for word in words {
+            let ww = word.width();
+            if cur.is_empty() {
+                if ww <= max_cols {
+                    cur.push_str(word);
+                    cur_w = ww;
+                } else {
+                    cur.push_str(&fit_single_line(word, max_cols));
+                    lines.push(cur);
+                    cur = String::new();
+                    cur_w = 0;
+                }
+            } else if cur_w + 1 + ww <= max_cols {
+                cur.push(' ');
+                cur.push_str(word);
+                cur_w += 1 + ww;
+            } else {
+                lines.push(cur);
+                if ww <= max_cols {
+                    cur = word.to_string();
+                    cur_w = ww;
+                } else {
+                    lines.push(fit_single_line(word, max_cols));
+                    cur = String::new();
+                    cur_w = 0;
+                }
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    lines
+}
+
+fn render_ambient_star_row(
+    row_idx: usize,
+    width: usize,
+    tick: usize,
+    seed: usize,
+    mood: MascotMood,
+) -> Line<'static> {
+    if width < 8 {
+        return Line::default();
+    }
+    let peak_color = match mood {
+        MascotMood::Working | MascotMood::Searching => Color::Rgb(110, 152, 196),
+        MascotMood::Confirm => Color::Rgb(176, 146, 98),
+        MascotMood::Success => Color::Rgb(104, 168, 132),
+        MascotMood::Error => Color::Rgb(176, 108, 118),
+        _ => Color::Rgb(138, 132, 198),
+    };
+    let rest_color = Color::Rgb(40, 44, 66);
+    let mid_color = Color::Rgb(74, 80, 114);
+
+    // Deterministic airy placement: 3–5 stars max across width, >= 10 cols apart.
+    let target = (width / 13).clamp(2, 5);
+    let mut stars: Vec<(usize, usize)> = Vec::with_capacity(target);
+    let mut h = seed
+        .wrapping_mul(2654435761)
+        .wrapping_add(row_idx.wrapping_mul(97531))
+        .wrapping_add(17);
+
+    let usable = width.saturating_sub(2);
+    for slot in 0..target {
+        h = h.wrapping_mul(1664525).wrapping_add(1013904223);
+        let seg_start = (slot * usable) / target;
+        let seg_end = (((slot + 1) * usable) / target).max(seg_start + 1);
+        let seg_w = (seg_end - seg_start).max(1);
+        let col = 1 + seg_start + (h % seg_w);
+        if stars.last().is_some_and(|&(prev, _)| col < prev + 10) {
+            continue;
+        }
+        if col < width {
+            stars.push((col, (h >> 8) % 48));
+        }
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(stars.len() * 2);
+    let mut cursor = 0usize;
+    for (col, phase_off) in stars {
+        if col > cursor {
+            spans.push(Span::raw(" ".repeat(col - cursor)));
+        }
+        let phase = (tick + phase_off) % 48;
+        let (glyph, color) = match phase {
+            0 | 47 => ("✦", peak_color),
+            1 | 2 | 45 | 46 => ("✧", peak_color),
+            3..=6 | 41..=44 => ("∙", mid_color),
+            _ => ("·", rest_color),
+        };
+        spans.push(Span::styled(glyph, Style::default().fg(color)));
+        cursor = col + 1;
+    }
+    Line::from(spans)
+}
+
+fn render_buddy_margin_stars(
+    row_idx: usize,
+    width: usize,
+    tick: usize,
+    seed: usize,
+    mood: MascotMood,
+) -> Line<'static> {
+    if width < 6 {
+        return Line::default();
+    }
+    let peak_color = match mood {
+        MascotMood::Working | MascotMood::Searching => Color::Rgb(110, 152, 196),
+        MascotMood::Confirm => Color::Rgb(176, 146, 98),
+        _ => Color::Rgb(126, 120, 184),
+    };
+    let h = seed
+        .wrapping_mul(1103515245)
+        .wrapping_add(row_idx.wrapping_mul(31337))
+        .wrapping_add(7);
+    let col = 1 + (h % (width.saturating_sub(2).max(1)));
+    let phase = (tick + ((h >> 7) % 48)) % 48;
+    let (glyph, color) = match phase {
+        0 | 1 | 47 => ("✧", peak_color),
+        2..=5 | 43..=46 => ("∙", Color::Rgb(68, 74, 108)),
+        _ => ("·", Color::Rgb(38, 42, 62)),
+    };
+    Line::from(vec![
+        Span::raw(" ".repeat(col)),
+        Span::styled(glyph, Style::default().fg(color)),
+    ])
 }
 
 fn render_option_card(
@@ -1878,9 +2636,9 @@ fn render_option_card(
         spans.extend(marquee_styled_spans(&parts, avail, selection_age, bg, TEXT_DIM));
         pad_card_line(spans, width, bg)
     } else {
-        // Airy transparent unselected row — drops the heavy gray slab!
-        let label_style = Style::default().fg(TEXT_MAIN);
-        let hint_style = Style::default().fg(TEXT_DIM);
+        // Calm gray inactive options so the bright selected row pops unmistakably
+        let label_style = Style::default().fg(TEXT_DIM);
+        let hint_style = Style::default().fg(Color::Rgb(71, 85, 105));
 
         let label_fit = fit_single_line(label, avail);
         let label_w = label_fit.width();
@@ -2216,20 +2974,21 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
     let make_item_spans = |idx: usize| -> Vec<Span<'static>> {
         let item = &todos[idx];
         let num = idx + 1;
+        let short_txt = fit_single_line(&item.text, 18);
         match item.status {
             TodoStatus::Done => vec![
-                Span::styled(format!("{num}: "), Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("✓ {num}. "), Style::default().fg(TEXT_DIM)),
                 Span::styled(
-                    item.text.clone(),
+                    short_txt,
                     Style::default()
                         .fg(TEXT_DIM)
                         .add_modifier(Modifier::CROSSED_OUT),
                 ),
             ],
             TodoStatus::Skipped => vec![
-                Span::styled(format!("{num}: "), Style::default().fg(pending_fg)),
+                Span::styled(format!("- {num}. "), Style::default().fg(pending_fg)),
                 Span::styled(
-                    item.text.clone(),
+                    short_txt,
                     Style::default()
                         .fg(pending_fg)
                         .add_modifier(Modifier::CROSSED_OUT),
@@ -2237,24 +2996,24 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
             ],
             TodoStatus::InProgress => vec![
                 Span::styled(
-                    "› ".to_string(),
+                    "● ".to_string(),
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("{num}: "),
+                    format!("{num}. "),
                     Style::default()
                         .fg(ACCENT_SOFT)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    item.text.clone(),
+                    short_txt,
                     Style::default()
                         .fg(TEXT_BRIGHT)
                         .add_modifier(Modifier::BOLD),
                 ),
             ],
             TodoStatus::Pending => vec![Span::styled(
-                format!("· {num}: {}", item.text),
+                format!("○ {num}. {short_txt}"),
                 Style::default().fg(pending_fg),
             )],
         }
@@ -2264,18 +3023,16 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
         .map(|i| {
             let item = &todos[i];
             let num_w = (i + 1).to_string().len();
-            let prefix_w = match item.status {
-                TodoStatus::Done | TodoStatus::Skipped => num_w + 2, // "2: "
-                TodoStatus::InProgress | TodoStatus::Pending => 2 + num_w + 2, // "› 2: " / "· 2: "
-            };
-            prefix_w + item.text.width()
+            let short_w = fit_single_line(&item.text, 18).width();
+            // "● 2. " / "✓ 2. " / "○ 2. " / "- 2. " => 2 + num_w + 2
+            2 + num_w + 2 + short_w
         })
         .collect();
 
     let render_single_badge = || -> Line<'static> {
         let active = &todos[active_idx];
         let badge = format!(" {}/{} ", active_idx + 1, todos.len());
-        let (chev, chev_col, text_style) = match active.status {
+        let (marker, marker_col, text_style) = match active.status {
             TodoStatus::Done => (
                 " ✓ ",
                 TEXT_DIM,
@@ -2291,14 +3048,14 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
                     .add_modifier(Modifier::CROSSED_OUT),
             ),
             TodoStatus::InProgress | TodoStatus::Pending => (
-                " › ",
+                " ● ",
                 ACCENT,
                 Style::default()
                     .fg(TEXT_BRIGHT)
                     .add_modifier(Modifier::BOLD),
             ),
         };
-        let used = badge.width() + chev.width();
+        let used = badge.width() + marker.width();
         let mut spans = vec![
             Span::styled(
                 badge,
@@ -2307,7 +3064,7 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
                     .bg(SURFACE_KEYCAP)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(chev, Style::default().fg(chev_col).add_modifier(Modifier::BOLD)),
+            Span::styled(marker, Style::default().fg(marker_col).add_modifier(Modifier::BOLD)),
         ];
         spans.extend(marquee_styled_spans(
             &[(active.text.as_str(), text_style)],
@@ -2389,6 +3146,28 @@ pub fn fit_single_line(text: &str, max_cols: usize) -> String {
     }
     out.push('…');
     out
+}
+
+pub fn compute_resize_anchor(current_anchor_y: u16, new_rows: u16) -> (u16, u16) {
+    let card_h = INLINE_HEIGHT.min(new_rows.saturating_sub(2).max(8)).min(new_rows);
+    let max_anchor = new_rows.saturating_sub(card_h);
+    (current_anchor_y.min(max_anchor), card_h)
+}
+
+fn poll_event_wait(ms: u64) -> Option<Event> {
+    if matches!(poll(Duration::from_millis(ms)), Ok(true)) {
+        read().ok()
+    } else {
+        None
+    }
+}
+
+fn poll_event_immediate() -> Option<Event> {
+    if matches!(poll(Duration::from_millis(0)), Ok(true)) {
+        read().ok()
+    } else {
+        None
+    }
 }
 
 fn is_ctrl(key: &KeyEvent, ch: char) -> bool {
@@ -2492,50 +3271,50 @@ mod tests {
                 .collect()
         };
 
-        // Narrow window (~25 cols) fits two items: slides [1,2] -> [2̶,3] -> [3̶,4] -> [4̶,5] -> [5̶,6]
-        let s0: String = render_bottom_todo_strip(&make_state(0), 25, 0)
+        // Narrow window (~28 cols) fits two items: slides [1,2] -> [2̶,3] -> [3̶,4] -> [4̶,5] -> [5̶,6]
+        let s0: String = render_bottom_todo_strip(&make_state(0), 28, 0)
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(s0.contains("› 1: Audit"));
-        assert!(s0.contains("· 2: Search"));
+        assert!(s0.contains("● 1. Audit"));
+        assert!(s0.contains("○ 2. Search"));
 
-        let s1 = render_bottom_todo_strip(&make_state(1), 25, 0);
+        let s1 = render_bottom_todo_strip(&make_state(1), 28, 0);
         let s1_txt: String = s1.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(s1_txt.contains("1: Audit"));
-        assert!(s1_txt.contains("› 2: Search"));
+        assert!(s1_txt.contains("✓ 1. Audit"));
+        assert!(s1_txt.contains("● 2. Search"));
         assert!(s1
             .spans
             .iter()
             .any(|sp| sp.content == "Audit" && sp.style.add_modifier.contains(Modifier::CROSSED_OUT)));
 
-        let s2 = render_bottom_todo_strip(&make_state(2), 25, 0);
+        let s2 = render_bottom_todo_strip(&make_state(2), 28, 0);
         let s2_txt: String = s2.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(s2_txt.contains("2: Search"));
-        assert!(s2_txt.contains("› 3: Method"));
-        assert!(!s2_txt.contains("1: Audit"));
+        assert!(s2_txt.contains("✓ 2. Search"));
+        assert!(s2_txt.contains("● 3. Method"));
+        assert!(!s2_txt.contains("1. Audit"));
         assert!(s2
             .spans
             .iter()
             .any(|sp| sp.content == "Search" && sp.style.add_modifier.contains(Modifier::CROSSED_OUT)));
 
-        let s5: String = render_bottom_todo_strip(&make_state(5), 25, 0)
+        let s5: String = render_bottom_todo_strip(&make_state(5), 28, 0)
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(s5.contains("5: Service"));
-        assert!(s5.contains("› 6: Verify"));
+        assert!(s5.contains("✓ 5. Service"));
+        assert!(s5.contains("● 6. Verify"));
 
         // Wide screen shows all 6 items at once with zero cap
-        let wide: String = render_bottom_todo_strip(&make_state(2), 90, 0)
+        let wide: String = render_bottom_todo_strip(&make_state(2), 95, 0)
             .spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
         for (i, lbl) in labels.iter().enumerate() {
-            assert!(wide.contains(&format!("{}: {lbl}", i + 1)));
+            assert!(wide.contains(&format!("{}. {lbl}", i + 1)));
         }
 
         // Ultra-narrow screen collapses to single numbered badge
@@ -2544,6 +3323,82 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(tiny.starts_with(" 3/6  › Method"));
+        assert!(tiny.starts_with(" 3/6  ● Method"));
+    }
+
+    #[test]
+    fn scrolling_model_pill_stays_fixed_width_and_scrolls() {
+        let long_name = "nemotron-3.5-super-vl:free";
+        let f0: String = render_scrolling_model_pill(long_name, MODEL_PILL_INNER_W, 0)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        let f1: String = render_scrolling_model_pill(long_name, MODEL_PILL_INNER_W, 6)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(f0.width(), MODEL_PILL_INNER_W + 2);
+        assert_eq!(f1.width(), MODEL_PILL_INNER_W + 2);
+        assert_ne!(f0, f1);
+
+        let short: String = render_scrolling_model_pill("gpt-4.1", MODEL_PILL_INNER_W, 0)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(short.width(), MODEL_PILL_INNER_W + 2);
+        assert!(short.contains("gpt-4.1"));
+    }
+
+    #[test]
+    fn ambient_star_row_stays_within_width_and_sparse() {
+        for width in [20, 42, 58, 80] {
+            for row in 0..8 {
+                let line = render_ambient_star_row(row, width, row * 7, 13, MascotMood::Thinking);
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                assert!(text.width() <= width);
+                let star_count = text.chars().filter(|c| *c != ' ').count();
+                assert!(star_count <= 6, "too many stars ({star_count}) for width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_words_never_breaks_mid_word_and_strips_markdown() {
+        let raw = "Turbo Boost: **disabled** (`intel_pstate/no_turbo = 1`), governor is powersave on all 20 cores";
+        let plain = strip_markdown_plain(raw);
+        assert!(!plain.contains("**"));
+        assert!(!plain.contains('`'));
+        let wrapped = wrap_words(&plain, 34);
+        assert!(wrapped.len() >= 2);
+        for line in &wrapped {
+            assert!(line.width() <= 34, "line too wide: {line}");
+        }
+        assert!(wrapped.iter().any(|l| l.contains("governor")));
+        assert!(!wrapped.iter().any(|l| l.ends_with("gover")));
+    }
+
+    #[test]
+    fn compute_resize_anchor_stays_monotonic_and_in_bounds() {
+        let (a1, h1) = compute_resize_anchor(8, 24);
+        assert_eq!((a1, h1), (8, 15));
+        assert!(a1 + h1 <= 24);
+
+        // Zooming in (fewer rows) clamps anchor cleanly so card stays fully visible
+        let (a2, h2) = compute_resize_anchor(a1, 16);
+        assert_eq!(h2, 14);
+        assert_eq!(a2, 2);
+        assert!(a2 + h2 <= 16);
+
+        // Shrinking further
+        let (a3, h3) = compute_resize_anchor(a2, 12);
+        assert_eq!(h3, 10);
+        assert_eq!(a3, 2);
+        assert!(a3 + h3 <= 12);
+
+        // Zooming back out preserves the smaller anchor (never smears downward over stale lines)
+        let (a4, h4) = compute_resize_anchor(a3, 30);
+        assert_eq!(h4, 15);
+        assert_eq!(a4, 2);
+        assert!(a4 + h4 <= 30);
     }
 }

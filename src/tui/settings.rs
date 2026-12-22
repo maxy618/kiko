@@ -166,7 +166,7 @@ pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiR
             },
         ];
 
-        match ui.ask_poll("Settings".to_string(), opts, false).await? {
+        match ui.ask_menu("Settings".to_string(), opts).await? {
             PollAnswer::Selected(0, _) => {
                 if pick_model_interactive(&mut ui, cfg).await? {
                     let _ = cfg.save();
@@ -234,7 +234,7 @@ pub async fn change_provider_interactive(ui: &mut KikoUi, cfg: &mut Config) -> U
     });
 
     let chosen_preset = match ui
-        .ask_poll("Pick AI provider:".to_string(), first_opts, false)
+        .ask_menu("Pick AI provider:".to_string(), first_opts)
         .await?
     {
         PollAnswer::Selected(idx, _) if idx < top_indices.len() => {
@@ -253,7 +253,7 @@ pub async fn change_provider_interactive(ui: &mut KikoUi, cfg: &mut Config) -> U
                 })
                 .collect();
             match ui
-                .ask_poll("More AI providers:".to_string(), more_opts, false)
+                .ask_menu("More AI providers:".to_string(), more_opts)
                 .await?
             {
                 PollAnswer::Selected(idx, _) => &PROVIDER_PRESETS[more_indices[idx]],
@@ -321,7 +321,7 @@ pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiR
     ];
 
     cfg.search.provider = match ui
-        .ask_poll("Web search backend:".to_string(), search_opts, false)
+        .ask_menu("Web search backend:".to_string(), search_opts)
         .await?
     {
         PollAnswer::Selected(1, _) => SearchProviderKind::Tavily,

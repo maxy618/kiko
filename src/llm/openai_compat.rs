@@ -25,26 +25,36 @@ pub async fn call(
 
     let payload = build_payload(&model, system_prompt, messages, tools);
 
-    let mut req = http.post(&url).json(&payload);
-    if let Some(key) = api_key {
-        if !key.trim().is_empty() {
-            req = req.bearer_auth(key.trim());
+    let mut attempt = 0u8;
+    let (status, body) = loop {
+        let mut req = http.post(&url).json(&payload);
+        if let Some(key) = api_key {
+            if !key.trim().is_empty() {
+                req = req.bearer_auth(key.trim());
+            }
         }
-    }
-    if config.provider == ProviderKind::OpenRouter {
-        req = req
-            .header("HTTP-Referer", "https://github.com/maxy618/kiko")
-            .header("X-Title", "kiko");
-    }
+        if config.provider == ProviderKind::OpenRouter {
+            req = req
+                .header("HTTP-Referer", "https://github.com/maxy618/kiko")
+                .header("X-Title", "kiko");
+        }
 
-    let resp = req.send().await.with_context(|| {
-        format!(
-            "Failed connecting to {} ({url})",
-            config.provider.preset().display_name
-        )
-    })?;
-    let status = resp.status();
-    let body = resp.text().await.context("Failed reading LLM response")?;
+        let resp = req.send().await.with_context(|| {
+            format!(
+                "Failed connecting to {} ({url})",
+                config.provider.preset().display_name
+            )
+        })?;
+        let status = resp.status();
+        let body = resp.text().await.context("Failed reading LLM response")?;
+
+        if matches!(status.as_u16(), 429 | 502 | 503) && attempt == 0 {
+            attempt += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            continue;
+        }
+        break (status, body);
+    };
 
     if !status.is_success() {
         return Err(format_http_error(

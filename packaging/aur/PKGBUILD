@@ -1,11 +1,11 @@
-# Maintainer: Maxim <maxy618@users.noreply.github.com>
+# Maintainer: maxy618 <maxy618@users.noreply.github.com>
 pkgname=kiko-bin
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Small, distro-aware Linux terminal assistant"
 arch=('x86_64' 'aarch64')
 url="https://github.com/maxy618/kiko"
-license=('custom:All-Rights-Reserved')
+license=('CC-BY-NC-ND-4.0')
 provides=('kiko')
 conflicts=('kiko')
 source_x86_64=("${url}/releases/download/v${pkgver}/kiko-x86_64-unknown-linux-musl.tar.gz")

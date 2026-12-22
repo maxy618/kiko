@@ -1,13 +1,15 @@
 use super::guard::{GuardDecision, ImpactLevel, PolicyGuard};
 use super::prompt::{build_system_prompt, build_tools};
+use super::trim;
 use crate::config::Config;
 use crate::llm::{LlmClient, Message};
+use crate::log::SessionLog;
 use crate::search::{format_results_for_llm, WebSearcher};
 use crate::sysprobe::SystemProfile;
 use crate::tui::mascot::MascotMood;
 use crate::tui::{
-    ConfirmAction, KikoUi, PollAnswer, PollOption, StepKind, StepStatus, TodoItem, TodoStatus,
-    UiError,
+    compact_fallback_title, ConfirmAction, ExitLogData, KikoUi, PollAnswer, PollOption,
+    PollQuestion, StepKind, StepStatus, TodoItem, TodoStatus, UiError,
 };
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -19,6 +21,7 @@ const MAX_AGENT_STEPS: usize = 24;
 
 struct FinalSummary {
     summary: String,
+    changes: Vec<String>,
     next_tip: Option<String>,
     is_error: bool,
 }
@@ -35,6 +38,13 @@ pub async fn run_agent(
     let tools = build_tools();
     let mut guard = PolicyGuard::new(prompt.clone(), profile.install_backends());
     let mut messages = vec![Message::user(prompt.clone())];
+    let mut session_log = SessionLog::start(&profile.short_distro(), &config.model, &prompt);
+    let mut session_title = compact_fallback_title(&prompt, 28);
+    let mut title_set_by_llm = false;
+    let mut active_prompt = prompt.clone();
+    let mut all_changes: Vec<String> = Vec::new();
+    let mut last_summary = String::new();
+    let mut last_is_error;
 
     let mut ui = KikoUi::new_anchored(
         profile.short_distro(),
@@ -45,54 +55,117 @@ pub async fn run_agent(
     )
     .map_err(|e| anyhow!(e))?;
 
-    let outcome = run_loop(
-        &mut ui,
-        &llm,
-        &searcher,
-        &system_prompt,
-        &tools,
-        &mut guard,
-        &mut messages,
-    )
-    .await;
+    loop {
+        let outcome = run_loop(
+            &mut ui,
+            &llm,
+            &searcher,
+            &active_prompt,
+            &system_prompt,
+            &tools,
+            &mut guard,
+            &mut messages,
+            &mut session_log,
+            &mut session_title,
+            &mut title_set_by_llm,
+        )
+        .await;
 
-    match outcome {
-        Ok(final_msg) => {
-            ui.finish_with_summary(
-                &final_msg.summary,
-                final_msg.next_tip.as_deref(),
-                final_msg.is_error,
-            );
-            Ok(())
-        }
-        Err(UiError::Cancelled) => {
-            ui.finish_cancelled();
-            std::process::exit(130);
-        }
-        Err(UiError::Io(msg)) => {
-            ui.cancel_and_restore();
-            Err(anyhow!(msg))
+        match outcome {
+            Ok(final_msg) => {
+                session_log.log_event("finish", &final_msg.summary);
+                for c in &final_msg.changes {
+                    session_log.log_event("change", c);
+                    if !all_changes.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                        all_changes.push(c.clone());
+                    }
+                }
+                last_summary = final_msg.summary.clone();
+                last_is_error = final_msg.is_error;
+
+                match ui
+                    .ask_followup(final_msg.summary, final_msg.next_tip, final_msg.is_error)
+                    .await
+                {
+                    Ok(Some(followup)) => {
+                        session_log.log_event("followup", &followup);
+                        active_prompt = followup.clone();
+                        messages.push(Message::user(followup.clone()));
+                        guard.begin_followup(followup);
+                        ui.set_todos(None, Vec::new());
+                    }
+                    Ok(None) | Err(UiError::Cancelled) => {
+                        let done_steps = ui.done_step_count();
+                        ui.finish_session_log(&ExitLogData {
+                            title: &session_title,
+                            summary: &last_summary,
+                            changes: &all_changes,
+                            executed: session_log.executed_commands(),
+                            log_path: session_log.display_path(),
+                            is_error: last_is_error,
+                            cancelled: false,
+                            done_steps,
+                        });
+                        return Ok(());
+                    }
+                    Err(UiError::Io(msg)) => {
+                        ui.cancel_and_restore();
+                        return Err(anyhow!(msg));
+                    }
+                }
+            }
+            Err(UiError::Cancelled) => {
+                session_log.log_event("status", "cancelled by user");
+                let done_steps = ui.done_step_count();
+                ui.finish_session_log(&ExitLogData {
+                    title: &session_title,
+                    summary: &last_summary,
+                    changes: &all_changes,
+                    executed: session_log.executed_commands(),
+                    log_path: session_log.display_path(),
+                    is_error: false,
+                    cancelled: true,
+                    done_steps,
+                });
+                std::process::exit(130);
+            }
+            Err(UiError::Io(msg)) => {
+                session_log.log_event("error", &msg);
+                ui.cancel_and_restore();
+                return Err(anyhow!(msg));
+            }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_loop(
     ui: &mut KikoUi,
     llm: &LlmClient,
     searcher: &WebSearcher,
+    user_prompt: &str,
     system_prompt: &str,
     tools: &[crate::llm::ToolDef],
     guard: &mut PolicyGuard,
     messages: &mut Vec<Message>,
+    session_log: &mut SessionLog,
+    session_title: &mut String,
+    title_set_by_llm: &mut bool,
 ) -> std::result::Result<FinalSummary, UiError> {
     let mut next_llm_mood = MascotMood::Thinking;
 
     for _step in 0..MAX_AGENT_STEPS {
+        trim::compact_old_tool_messages(messages, 2, 450);
+        let wait_label = if next_llm_mood == MascotMood::Planning {
+            "planning..."
+        } else {
+            "thinking..."
+        };
         let resp = ui
             .run_with_spinner(
                 next_llm_mood,
                 StepKind::Think,
-                "thinking...",
+                wait_label,
                 None,
                 llm.chat(system_prompt, messages, tools),
             )
@@ -103,7 +176,7 @@ async fn run_loop(
         let resp = match resp {
             Ok(r) => {
                 // Remove transient spinner placeholder; record concise reasoning in trace instead.
-                if ui.steps.get(last_idx).map(|s| s.label.as_str()) == Some("thinking...") {
+                if ui.steps.get(last_idx).map(|s| s.label.as_str()) == Some(wait_label) {
                     ui.steps.pop();
                 }
                 r
@@ -118,20 +191,32 @@ async fn run_loop(
                 );
                 return Ok(FinalSummary {
                     summary: format!("{err}"),
+                    changes: Vec::new(),
                     next_tip: Some("kiko setup".to_string()),
                     is_error: true,
                 });
             }
         };
 
-        // Record short thought line in the collapsible `ctrl+o` trace
-        let thought = resp
+        // Check for optional inline `[title: ...]` tag in text or reasoning
+        let (clean_text, text_title) = extract_inline_title(&resp.text);
+        let (clean_reasoning, reasoning_title) = resp
             .reasoning
             .as_deref()
+            .map(extract_inline_title)
+            .unwrap_or_default();
+        if !*title_set_by_llm {
+            if let Some(t) = text_title.or(reasoning_title) {
+                apply_llm_title(&t, ui, session_log, session_title, title_set_by_llm);
+            }
+        }
+
+        // Record short thought line in the collapsible `ctrl+o` trace and log file
+        let thought = Some(clean_reasoning.as_str())
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
-                if !resp.tool_calls.is_empty() && !resp.text.trim().is_empty() {
-                    Some(resp.text.as_str())
+                if !resp.tool_calls.is_empty() && !clean_text.trim().is_empty() {
+                    Some(clean_text.as_str())
                 } else {
                     None
                 }
@@ -139,32 +224,45 @@ async fn run_loop(
         if let Some(raw) = thought {
             let one_line = first_sentence(raw, 120);
             if !one_line.is_empty() {
+                session_log.log_event("think", &one_line);
                 ui.push_trace(StepKind::Think, StepStatus::Done, one_line, None);
             }
         }
 
         if resp.tool_calls.is_empty() {
-            let text = if resp.text.trim().is_empty() {
+            let text = if clean_text.trim().is_empty() {
                 "Done.".to_string()
             } else {
-                resp.text.trim().to_string()
+                clean_text.trim().to_string()
             };
             return Ok(FinalSummary {
                 summary: text,
+                changes: Vec::new(),
                 next_tip: None,
                 is_error: false,
             });
         }
 
-        messages.push(Message::assistant(resp.text.clone(), resp.tool_calls.clone()));
+        messages.push(Message::assistant(clean_text, resp.tool_calls.clone()));
 
         for call in resp.tool_calls {
             let args = &call.arguments;
+            if !*title_set_by_llm && call.name != "update_todo" {
+                if let Some(t) = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    apply_llm_title(t, ui, session_log, session_title, title_set_by_llm);
+                }
+            }
             match call.name.as_str() {
                 "start_planning" => {
                     let reason = str_arg_or(args, "reason", "complex multi-step task");
                     next_llm_mood = MascotMood::Planning;
                     ui.set_mood(MascotMood::Planning);
+                    session_log.log_event("plan", &reason);
                     ui.push_trace(
                         StepKind::Todo,
                         StepStatus::Done,
@@ -174,7 +272,7 @@ async fn run_loop(
                     messages.push(Message::tool_result(
                         call.id,
                         call.name,
-                        "Planning mode active. Now call update_todo with ordered short English step titles (typically 3-6 items) and start step 1.",
+                        "Planning mode active. Now call update_todo with ordered short 1-2 word English step titles (typically 3-6 items) and start step 1.",
                     ));
                 }
 
@@ -186,16 +284,13 @@ async fn run_loop(
                     let items = parse_todo_items(args.get("items"));
                     if !items.is_empty() {
                         ui.set_todos(title.clone(), items.clone());
-                        ui.push_trace(
-                            StepKind::Todo,
-                            StepStatus::Done,
-                            format!(
-                                "{} ({} steps)",
-                                title.as_deref().unwrap_or("updated plan"),
-                                items.len()
-                            ),
-                            None,
+                        let note = format!(
+                            "{} ({} steps)",
+                            title.as_deref().unwrap_or("updated plan"),
+                            items.len()
                         );
+                        session_log.log_event("todo", &note);
+                        ui.push_trace(StepKind::Todo, StepStatus::Done, note, None);
                         messages.push(Message::tool_result(
                             call.id,
                             call.name,
@@ -215,6 +310,7 @@ async fn run_loop(
                     let label = str_arg_or(args, "label", "checking system");
 
                     if let Err(reject_msg) = guard.validate_readonly(&cmd) {
+                        session_log.log_event("guard", &format!("blocked readonly check: {cmd}"));
                         // Silent policy bounce — visible only in `ctrl+o` trace
                         ui.push_trace(
                             StepKind::Guard,
@@ -227,6 +323,7 @@ async fn run_loop(
                     }
 
                     guard.record_readonly_check();
+                    session_log.log_event("check", &format!("{label} :: {cmd}"));
                     let out = ui
                         .run_with_spinner(
                             MascotMood::Working,
@@ -238,8 +335,10 @@ async fn run_loop(
                         .await?;
                     let idx = ui.steps.len().saturating_sub(1);
                     let detail = summarize_check_pill(&out);
-                    ui.update_step(idx, StepStatus::Done, Some(label), detail);
-                    messages.push(Message::tool_result(call.id, call.name, out));
+                    ui.update_step(idx, StepStatus::Done, Some(label.clone()), detail);
+                    let trimmed =
+                        trim::trim_shell_output(&out, &format!("{user_prompt} {label} {cmd}"), 2200);
+                    messages.push(Message::tool_result(call.id, call.name, trimmed));
                 }
 
                 "web_search" => {
@@ -247,6 +346,7 @@ async fn run_loop(
                     let scope = args.get("scope").and_then(|v| v.as_str());
                     let label = str_arg_or(args, "label", &format!("searching {query}"));
                     let inv = format!("{}:\"{query}\"", scope.unwrap_or("web"));
+                    session_log.log_event("search", &format!("{label} :: {inv}"));
 
                     let res = ui
                         .run_with_spinner(
@@ -267,13 +367,14 @@ async fn run_loop(
                                 Some(label),
                                 Some(format!("{count} hits")),
                             );
-                            messages.push(Message::tool_result(
-                                call.id,
-                                call.name,
-                                format_results_for_llm(&results),
-                            ));
+                            let formatted = trim::trim_search_results(
+                                &format_results_for_llm(&results),
+                                2000,
+                            );
+                            messages.push(Message::tool_result(call.id, call.name, formatted));
                         }
                         Err(e) => {
+                            session_log.log_event("search_err", &e.to_string());
                             ui.update_step(
                                 idx,
                                 StepStatus::Warn,
@@ -292,6 +393,7 @@ async fn run_loop(
                 "fetch_url" => {
                     let url = str_arg(args, "url");
                     let label = str_arg_or(args, "label", "reading docs");
+                    session_log.log_event("fetch", &format!("{label} :: {url}"));
 
                     let res = ui
                         .run_with_spinner(
@@ -305,10 +407,16 @@ async fn run_loop(
                     let idx = ui.steps.len().saturating_sub(1);
                     match res {
                         Ok(text) => {
-                            ui.update_step(idx, StepStatus::Done, Some(label), Some("read".into()));
-                            messages.push(Message::tool_result(call.id, call.name, text));
+                            ui.update_step(idx, StepStatus::Done, Some(label.clone()), Some("read".into()));
+                            let trimmed = trim::trim_web_text(
+                                &text,
+                                &format!("{user_prompt} {label} {url}"),
+                                2800,
+                            );
+                            messages.push(Message::tool_result(call.id, call.name, trimmed));
                         }
                         Err(e) => {
+                            session_log.log_event("fetch_err", &e.to_string());
                             ui.update_step(
                                 idx,
                                 StepStatus::Warn,
@@ -325,27 +433,56 @@ async fn run_loop(
                 }
 
                 "ask_user" => {
-                    let question = str_arg_or(args, "question", "Choose an option:");
-                    let allow_custom = bool_arg_or(args, "allow_custom", true);
-                    let options = parse_poll_options(args.get("options"));
-
-                    let ans = ui.ask_poll(question.clone(), options, allow_custom).await?;
-                    let chosen = match ans {
-                        PollAnswer::Selected(_, label) => label,
-                        PollAnswer::Custom(text) => text,
-                    };
-                    guard.record_user_answer(chosen.clone());
-                    ui.push_trace(
-                        StepKind::Ask,
-                        StepStatus::Done,
-                        format!("asked: {question}"),
-                        Some(format!("picked: {chosen}")),
-                    );
-                    messages.push(Message::tool_result(
-                        call.id,
-                        call.name,
-                        format!("User selected: {chosen}"),
-                    ));
+                    let questions = parse_poll_questions(args);
+                    if questions.is_empty() {
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            "No valid questions or options provided.",
+                        ));
+                        continue;
+                    }
+                    let q_titles: Vec<String> =
+                        questions.iter().map(|q| q.question.clone()).collect();
+                    let answers = ui.ask_poll_batch(questions).await?;
+                    if answers.len() == 1 {
+                        let chosen = match &answers[0] {
+                            PollAnswer::Selected(_, label) => label.clone(),
+                            PollAnswer::Custom(text) => text.clone(),
+                        };
+                        guard.record_user_answer(chosen.clone());
+                        session_log.log_event("ask", &format!("{} -> {chosen}", q_titles[0]));
+                        ui.push_note(StepKind::Ask, StepStatus::Done, format!("chose {chosen}"));
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            format!("User selected: {chosen}"),
+                        ));
+                    } else {
+                        let mut reply_lines = Vec::new();
+                        let mut summary_parts = Vec::new();
+                        for (i, ans) in answers.iter().enumerate() {
+                            let chosen = match ans {
+                                PollAnswer::Selected(_, label) => label.clone(),
+                                PollAnswer::Custom(text) => text.clone(),
+                            };
+                            guard.record_user_answer(chosen.clone());
+                            let qt = q_titles.get(i).map(String::as_str).unwrap_or("Question");
+                            session_log.log_event("ask", &format!("{qt} -> {chosen}"));
+                            reply_lines.push(format!("{}. {qt} -> {chosen}", i + 1));
+                            summary_parts.push(chosen);
+                        }
+                        ui.push_note(
+                            StepKind::Ask,
+                            StepStatus::Done,
+                            format!("chose {}", summary_parts.join(", ")),
+                        );
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            format!("User answered:\n{}", reply_lines.join("\n")),
+                        ));
+                    }
                 }
 
                 "run_command" => {
@@ -355,6 +492,7 @@ async fn run_loop(
 
                     match guard.validate_mutation(&cmd, &impact) {
                         GuardDecision::RejectToLlm(reject_msg) => {
+                            session_log.log_event("guard", &format!("requested choice before: {cmd}"));
                             // Keep compact UI calm & quiet — bounce silently back to LLM; visible in `ctrl+o` trace!
                             ui.push_trace(
                                 StepKind::Guard,
@@ -369,11 +507,17 @@ async fn run_loop(
                             warning,
                         } => {
                             match ui
-                                .confirm_command(cmd.clone(), effective_impact, warning)
+                                .confirm_command(
+                                    cmd.clone(),
+                                    effective_impact,
+                                    Some(label.clone()),
+                                    warning,
+                                )
                                 .await?
                             {
                                 ConfirmAction::Run(approved_cmd) => {
                                     let code = ui.run_native_command(&approved_cmd)?;
+                                    session_log.record_command(&approved_cmd, code);
                                     let status = if code == 0 {
                                         StepStatus::Done
                                     } else {
@@ -402,7 +546,27 @@ async fn run_loop(
                                         ),
                                     ));
                                 }
+                                ConfirmAction::Edit(feedback) => {
+                                    session_log.log_event(
+                                        "edit",
+                                        &format!("{cmd} :: user requested: {feedback}"),
+                                    );
+                                    ui.push_note(
+                                        StepKind::Run,
+                                        StepStatus::Warn,
+                                        format!("edited: {feedback}"),
+                                    );
+                                    messages.push(Message::tool_result(
+                                        call.id,
+                                        call.name,
+                                        format!(
+                                            "User clicked Edit on `{cmd}` and requested: {feedback}. \
+                                             Adjust the command or approach accordingly and propose the revised command via run_command (or answer if no command is needed)."
+                                        ),
+                                    ));
+                                }
                                 ConfirmAction::Skip => {
+                                    session_log.log_event("skip", &format!("{label} :: {cmd}"));
                                     ui.push_note(
                                         StepKind::Run,
                                         StepStatus::Warn,
@@ -421,6 +585,17 @@ async fn run_loop(
 
                 "finish" => {
                     let summary = str_arg_or(args, "summary", "All done!");
+                    let changes = args
+                        .get("changes")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::trim))
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
                     let next_tip = args
                         .get("next_tip")
                         .and_then(|v| v.as_str())
@@ -428,6 +603,7 @@ async fn run_loop(
                         .map(String::from);
                     return Ok(FinalSummary {
                         summary,
+                        changes,
                         next_tip,
                         is_error: false,
                     });
@@ -443,6 +619,7 @@ async fn run_loop(
 
     Ok(FinalSummary {
         summary: "Stopped after max steps.".to_string(),
+        changes: Vec::new(),
         next_tip: None,
         is_error: false,
     })
@@ -467,6 +644,7 @@ pub async fn run_demo(
             &profile.short_distro(),
             "demo",
             Some(default_query),
+            show_mascot,
         )
         .await
         {
@@ -489,13 +667,6 @@ pub async fn run_demo(
 
     let flow: std::result::Result<FinalSummary, UiError> = if complex {
         async {
-            ui.push_trace(
-                StepKind::Todo,
-                StepStatus::Done,
-                "planning mode",
-                Some("multi-step CPU power audit and persistent config".to_string()),
-            );
-
             // Phase 1: visible `planning...` state before checklist appears
             let _ = ui
                 .run_with_spinner(
@@ -566,37 +737,53 @@ pub async fn run_demo(
                 Some("3 hits".to_string()),
             );
 
-            // Phase 4: step 3 — Method (slides `2: Search` crossed-out left, `› 3: Method` active)
+            // Phase 4: step 3 — Method (slides `2. Search` crossed-out left, `● 3. Method` active)
             ui.set_todos(None, make_plan(2));
-            let options = vec![
-                PollOption {
-                    label: "tmpfiles.d rule".to_string(),
-                    hint: Some("writes no_turbo on boot".to_string()),
-                },
-                PollOption {
-                    label: "systemd service".to_string(),
-                    hint: Some("oneshot unit on multi-user".to_string()),
-                },
-                PollOption {
-                    label: "One-shot until reboot".to_string(),
-                    hint: Some("temporary sysfs write".to_string()),
-                },
-            ];
-            let choice = match ui
-                .ask_poll("How should Turbo Boost be disabled?".to_string(), options, true)
-                .await?
-            {
-                PollAnswer::Selected(_, l) => l,
-                PollAnswer::Custom(c) => c,
+            let answers = ui
+                .ask_poll_batch(vec![
+                    PollQuestion {
+                        question: "How should Turbo Boost be disabled?".to_string(),
+                        options: vec![
+                            PollOption {
+                                label: "tmpfiles.d rule".to_string(),
+                                hint: Some("writes no_turbo on boot".to_string()),
+                            },
+                            PollOption {
+                                label: "systemd service".to_string(),
+                                hint: Some("oneshot unit on multi-user".to_string()),
+                            },
+                            PollOption {
+                                label: "One-shot until reboot".to_string(),
+                                hint: Some("temporary sysfs write".to_string()),
+                            },
+                        ],
+                        allow_custom: true,
+                        is_question: true,
+                    },
+                    PollQuestion {
+                        question: "Apply immediately or only on next boot?".to_string(),
+                        options: vec![
+                            PollOption {
+                                label: "Apply now".to_string(),
+                                hint: Some("immediate + boot".to_string()),
+                            },
+                            PollOption {
+                                label: "Next boot only".to_string(),
+                                hint: Some("safer test".to_string()),
+                            },
+                        ],
+                        allow_custom: false,
+                        is_question: true,
+                    },
+                ])
+                .await?;
+            let choice = match &answers[0] {
+                PollAnswer::Selected(_, l) => l.clone(),
+                PollAnswer::Custom(c) => c.clone(),
             };
-            ui.push_trace(
-                StepKind::Ask,
-                StepStatus::Done,
-                "selected persistence method",
-                Some(choice.clone()),
-            );
+            ui.push_note(StepKind::Ask, StepStatus::Done, format!("chose {choice}"));
 
-            // Phase 5: step 4 — Service (slides `3: Method` crossed-out left, `› 4: Service` active)
+            // Phase 5: step 4 — Service (slides `3. Method` crossed-out left, `● 4. Service` active)
             ui.set_todos(None, make_plan(3));
             let demo_cmd = if choice.to_lowercase().contains("systemd") {
                 "sudo systemctl enable --now disable-turbo.service".to_string()
@@ -610,18 +797,27 @@ pub async fn run_demo(
                 .confirm_command(
                     demo_cmd,
                     ImpactLevel::Hardware,
-                    Some("Touches CPU power scaling config".to_string()),
+                    Some("enable turbo boost policy".to_string()),
+                    Some("touches CPU power scaling — default is Skip".to_string()),
                 )
                 .await?;
 
             Ok(match action {
                 ConfirmAction::Run(_) => FinalSummary {
                     summary: "Dry-run complete: turbo boost plan ready (no changes made).".to_string(),
+                    changes: Vec::new(),
+                    next_tip: Some("kiko".to_string()),
+                    is_error: false,
+                },
+                ConfirmAction::Edit(fb) => FinalSummary {
+                    summary: format!("Dry-run edit noted: {fb} (no changes made)."),
+                    changes: Vec::new(),
                     next_tip: Some("kiko".to_string()),
                     is_error: false,
                 },
                 ConfirmAction::Skip => FinalSummary {
                     summary: "Skipped — no changes made.".to_string(),
+                    changes: Vec::new(),
                     next_tip: Some("kiko".to_string()),
                     is_error: false,
                 },
@@ -705,12 +901,19 @@ pub async fn run_demo(
                 PollAnswer::Selected(_, l) => l,
                 PollAnswer::Custom(c) => c,
             };
-            ui.push_trace(
-                StepKind::Ask,
-                StepStatus::Done,
-                "selected backend",
-                Some(choice.clone()),
-            );
+            ui.push_note(StepKind::Ask, StepStatus::Done, format!("chose {choice}"));
+            let _ = ui
+                .run_with_spinner(
+                    MascotMood::Thinking,
+                    StepKind::Think,
+                    "preparing command",
+                    None,
+                    tokio::time::sleep(Duration::from_millis(750)),
+                )
+                .await?;
+            if ui.steps.last().map(|s| s.label.as_str()) == Some("preparing command") {
+                ui.steps.pop();
+            }
 
             let demo_cmd = if choice.to_lowercase().contains("flatpak") {
                 "flatpak install -y flathub org.telegram.desktop".to_string()
@@ -721,7 +924,12 @@ pub async fn run_demo(
             };
 
             let action = ui
-                .confirm_command(demo_cmd.clone(), ImpactLevel::Normal, None)
+                .confirm_command(
+                    demo_cmd.clone(),
+                    ImpactLevel::Normal,
+                    Some("install telegram".to_string()),
+                    None,
+                )
                 .await?;
 
             Ok(match action {
@@ -729,11 +937,19 @@ pub async fn run_demo(
                     summary: format!(
                         "Dry-run complete: selected `{choice}`, command `{cmd}` (no changes made)."
                     ),
+                    changes: Vec::new(),
+                    next_tip: Some("kiko".to_string()),
+                    is_error: false,
+                },
+                ConfirmAction::Edit(fb) => FinalSummary {
+                    summary: format!("Dry-run edit noted: {fb} (no changes made)."),
+                    changes: Vec::new(),
                     next_tip: Some("kiko".to_string()),
                     is_error: false,
                 },
                 ConfirmAction::Skip => FinalSummary {
                     summary: "Skipped — no changes made.".to_string(),
+                    changes: Vec::new(),
                     next_tip: Some("kiko".to_string()),
                     is_error: false,
                 },
@@ -744,11 +960,24 @@ pub async fn run_demo(
 
     match flow {
         Ok(final_msg) => {
-            ui.finish_with_summary(
-                &final_msg.summary,
-                final_msg.next_tip.as_deref(),
-                final_msg.is_error,
-            );
+            let _ = ui
+                .ask_followup(final_msg.summary.clone(), final_msg.next_tip, final_msg.is_error)
+                .await;
+            let done_steps = ui.done_step_count();
+            ui.finish_session_log(&ExitLogData {
+                title: if complex {
+                    "disable turbo boost"
+                } else {
+                    "install telegram"
+                },
+                summary: &final_msg.summary,
+                changes: &final_msg.changes,
+                executed: &[],
+                log_path: "",
+                is_error: final_msg.is_error,
+                cancelled: false,
+                done_steps,
+            });
             Ok(())
         }
         Err(UiError::Cancelled) => {
@@ -777,8 +1006,8 @@ async fn run_readonly_shell(cmd: &str) -> String {
             format!(
                 "exit_code: {}\nstdout:\n{}\nstderr:\n{}",
                 out.status.code().unwrap_or(-1),
-                truncate(&stdout, 3000),
-                truncate(&stderr, 1000)
+                truncate(&stdout, 65536),
+                truncate(&stderr, 16384)
             )
         }
         Ok(Err(e)) => format!("error spawning command: {e}"),
@@ -814,10 +1043,106 @@ fn summarize_check_pill(raw: &str) -> Option<String> {
     if line.starts_with('/') && !line.contains(' ') {
         return Some("installed".into());
     }
+    if !line.chars().any(|c| c.is_alphanumeric()) {
+        return Some("ok".into());
+    }
     if line.chars().count() <= 16 {
         Some(line.to_string())
     } else {
-        Some("found".into())
+        let non_empty = raw
+            .lines()
+            .skip_while(|l| !l.starts_with("stdout:"))
+            .skip(1)
+            .take_while(|l| !l.starts_with("stderr:"))
+            .filter(|l| !l.trim().is_empty())
+            .count();
+        if non_empty > 1 {
+            Some(format!("{non_empty} lines"))
+        } else {
+            Some("ok".into())
+        }
+    }
+}
+
+fn apply_llm_title(
+    raw: &str,
+    ui: &mut KikoUi,
+    session_log: &mut SessionLog,
+    session_title: &mut String,
+    title_set_by_llm: &mut bool,
+) {
+    let cleaned = raw
+        .replace('\n', " ")
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+        .to_string();
+    if cleaned.is_empty() {
+        return;
+    }
+    *session_title = cleaned.clone();
+    *title_set_by_llm = true;
+    ui.set_session_title(cleaned.clone());
+    session_log.log_event("title", &cleaned);
+}
+
+fn extract_inline_title(raw: &str) -> (String, Option<String>) {
+    let lower = raw.to_lowercase();
+    let Some(start) = lower.find("[title:") else {
+        return (raw.to_string(), None);
+    };
+    let rest = &raw[start + "[title:".len()..];
+    let Some(end_rel) = rest.find(']') else {
+        return (raw.to_string(), None);
+    };
+    let title = rest[..end_rel].trim().to_string();
+    let mut cleaned = String::with_capacity(raw.len());
+    cleaned.push_str(&raw[..start]);
+    cleaned.push_str(&rest[end_rel + 1..]);
+    (
+        cleaned.trim().to_string(),
+        if title.is_empty() { None } else { Some(title) },
+    )
+}
+
+fn parse_poll_questions(args: &Value) -> Vec<PollQuestion> {
+    if let Some(arr) = args.get("questions").and_then(|v| v.as_array()) {
+        let mut out = Vec::new();
+        for item in arr {
+            let question = item
+                .get("question")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Choose an option:")
+                .to_string();
+            let options = parse_poll_options(item.get("options"));
+            let allow_custom = bool_arg_or(item, "allow_custom", true);
+            if !options.is_empty() || allow_custom {
+                out.push(PollQuestion {
+                    question,
+                    options,
+                    allow_custom,
+                    is_question: true,
+                });
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    let question = str_arg_or(args, "question", "Choose an option:");
+    let allow_custom = bool_arg_or(args, "allow_custom", true);
+    let options = parse_poll_options(args.get("options"));
+    if options.is_empty() && !allow_custom {
+        Vec::new()
+    } else {
+        vec![PollQuestion {
+            question,
+            options,
+            allow_custom,
+            is_question: true,
+        }]
     }
 }
 
@@ -970,5 +1295,24 @@ mod tests {
             summarize_check_pill("exit_code: 0\nstdout:\nnot installed\nstderr:\n"),
             Some("not found".into())
         );
+    }
+
+    #[test]
+    fn parses_batch_poll_questions_and_inline_title() {
+        let qs = parse_poll_questions(&json!({
+            "questions": [
+                { "question": "Threshold?", "options": [{ "label": "80%" }, { "label": "85%" }], "allow_custom": true },
+                { "question": "Method?", "options": [{ "label": "systemd" }], "allow_custom": false }
+            ]
+        }));
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[0].question, "Threshold?");
+        assert_eq!(qs[0].options.len(), 2);
+        assert!(qs[0].allow_custom);
+        assert!(!qs[1].allow_custom);
+
+        let (clean, title) = extract_inline_title("[title: battery limit setup] Let's audit sysfs.");
+        assert_eq!(title.as_deref(), Some("battery limit setup"));
+        assert_eq!(clean, "Let's audit sysfs.");
     }
 }

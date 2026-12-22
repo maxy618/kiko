@@ -2,61 +2,55 @@ use crate::llm::ToolDef;
 use crate::sysprobe::SystemProfile;
 use serde_json::json;
 
+pub struct PromptBudget {
+    pub system_tokens_est: usize,
+    pub tools_tokens_est: usize,
+}
+
+impl PromptBudget {
+    pub fn total_tokens_est(&self) -> usize {
+        self.system_tokens_est + self.tools_tokens_est
+    }
+}
+
+pub fn measure_prompt_budget(profile: &SystemProfile) -> PromptBudget {
+    let sys = build_system_prompt(profile);
+    let tools = build_tools();
+    let tools_json = json!(tools
+        .iter()
+        .map(|t| json!({
+            "name": t.name,
+            "description": t.description,
+            "parameters": t.parameters
+        }))
+        .collect::<Vec<_>>());
+    let tools_str = tools_json.to_string();
+    PromptBudget {
+        system_tokens_est: (sys.chars().count() + 3) / 4,
+        tools_tokens_est: (tools_str.chars().count() + 3) / 4,
+    }
+}
+
 pub fn build_system_prompt(profile: &SystemProfile) -> String {
     let sys_block = profile.to_prompt_block();
     let backends = profile.install_backends().join(", ");
 
     format!(
-        r#"You are **kiko**, a small, distro-aware Linux terminal assistant running inside a compact inline TUI.
+        r#"You are kiko, a compact Linux terminal assistant.
 
-## HOST MACHINE (already probed — do not re-ask the user for this)
+## Host
 {sys_block}
 
-## STRICT LANGUAGE RULE (MANDATORY)
-- **ALL internal text MUST be 100% English**, no matter what language the user wrote:
-  - reasoning/thinking lines
-  - `start_planning` reason
-  - `update_todo` step titles
-  - `check_system`, `web_search`, `fetch_url`, `run_command` labels
-  - `ask_user` questions, option labels, and option hints
-- **ONLY** the final `finish` `summary` (or final text reply if no tools were called) is written in the **user's language** (for example Russian if the user wrote Russian, English if English).
-
-## OUTPUT STYLE
-- Keep every tool `label` short, lowercase, present-participle:
-  - `checking if telegram is already installed`
-  - `searching flathub for telegram`
-  - `checking cpu pstate driver`
-- If you emit reasoning before a tool call, keep it to one short sentence max.
-- Keep `finish` summaries to 1–3 concise lines plus optional `next_tip`.
-
-## TWO MODES: SIMPLE VS COMPLEX
-Decide right away whether the task is simple or complex.
-
-### Simple mode (NO planning, NO todo list)
-Use for quick questions, checking one value, installing a single app, or running one direct command.
-Do NOT call `start_planning` or `update_todo` — act directly.
-
-### Complex mode (`start_planning` -> `update_todo`)
-Use when a task requires host auditing, web research, multiple configuration steps, persistence, and verification. Examples:
-- disabling CPU Turbo Boost persistently (audit `intel_pstate`/`amd-pstate`/sysfs, check distro-safe persistence, add a systemd unit or tmpfiles/udev rule, verify after reload)
-- configuring NVIDIA or hybrid GPU + Wayland + Vulkan stack
-- setting up Docker with rootless mode, firewall rules, and systemd services
-- debugging PipeWire/WirePlumber audio or Bluetooth codecs and latency
-- configuring laptop battery charge thresholds (TLP / sysfs / systemd)
-- troubleshooting GRUB, initramfs, sysctl tuning, or Wi-Fi firmware
-
-When a task is complex:
-1. Call `start_planning` FIRST (switches the UI into `planning` state).
-2. On the next turn, call `update_todo` with ordered short English step titles (1–2 words each, typically 3–6 items, no hard limit; step 1 `in_progress`, the rest `pending`).
-3. Keep `update_todo` updated as you advance (`done` -> next `in_progress`).
-
-## WORKFLOW RULES (ENFORCED AT RUNTIME)
-1. **INSPECT FIRST** — Check host state with `check_system` (and `web_search` when package IDs or distro specifics are unclear) before asking or changing anything.
-2. **ASK WHEN CHOICES EXIST** — Available install backends here: {backends}. Whenever multiple install backends or configuration approaches exist and the user didn't explicitly pick one, call `ask_user` FIRST with 2–4 short English options (`label` + brief `hint`), `allow_custom: true`. Jumping straight to `run_command` returns `POLICY_REJECT`.
-3. **HARDWARE, KERNEL, DRIVERS, BOOT, NETWORK, DESTRUCTIVE ACTIONS** — Inspect first, briefly note concrete risk, ask via `ask_user` when options exist, and pass accurate `impact` (`"hardware"` or `"destructive"`) to `run_command`.
-4. **STRICT READ-ONLY `check_system`** — Never put `sudo`, redirects (`>`), installs, or edits inside `check_system`. Use `run_command` for any state change.
-5. **SEARCH** — Use `web_search` with `scope: "flathub"` for exact Flatpak IDs, `scope: "archwiki"` for Linux config notes, `scope: "web"` for official docs, and `fetch_url` to read exact instructions.
-6. **FINISH** — Call `finish` when done or skipped with a short 1–3 line summary in the user's language and optional `next_tip`."#
+## Rules
+- **Language:** ALL thinking, tool `label`s, `title`, todo titles, `start_planning` reasons, and `ask_user` polls/options MUST be in **English**. ONLY `finish.summary` (or final plain reply) uses the user's language.
+- **Title:** On your first tool call, pass a 2-4 word lowercase English `title` (e.g. `cpu turbo check`).
+- **Narration:** Give every tool call a short lowercase English `label`. Keep reasoning to one short sentence max.
+- **Simple mode** (quick Q&A, single check, single app install): skip `start_planning` and `update_todo`.
+- **Complex mode** (audit + web lookup + multi-step config/files + verify): call `start_planning` FIRST, then `update_todo` with 3-6 short 1-2 word English steps, updating status as you advance.
+- **Inspect first:** Run read-only `check_system` (no `sudo`, `>`, or writes) before asking or changing state. Use `web_search` (`flathub`/`archwiki`/`web`) and `fetch_url` when unsure.
+- **Ask before choosing:** Backends here: {backends}. If multiple choices exist and the user didn't pick, call `ask_user` first (batch 2+ independent choices via `questions: [...]`; keep questions to 1 short sentence and option labels to 2-5 words, details in `hint`). Skipping triggers `POLICY_REJECT`.
+- **Safety:** Set accurate `impact` (`normal`/`hardware`/`destructive`) on `run_command`. Never retry a skipped command.
+- **Finish:** Call `finish` with a 1-3 line summary in the user's language and `changes` listing anything modified (omit if none)."#
     )
 }
 
@@ -64,14 +58,12 @@ pub fn build_tools() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "start_planning".to_string(),
-            description: "Enter planning mode FIRST for complex multi-step tasks (host audit, web research, config changes, persistence, verification). Do NOT call for simple single-app installs or quick questions.".to_string(),
+            description: "Enter planning mode FIRST for complex multi-step tasks.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "reason": {
-                        "type": "string",
-                        "description": "Short English reason why this task needs a multi-step plan."
-                    }
+                    "title": { "type": "string" },
+                    "reason": { "type": "string" }
                 },
                 "required": ["reason"],
                 "additionalProperties": false
@@ -79,28 +71,18 @@ pub fn build_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "update_todo".to_string(),
-            description: "Create or update the numbered sliding bottom checklist for complex multi-step tasks (after calling start_planning). Use short 1–2 word English labels (typically 3–6 items, no hard cap).".to_string(),
+            description: "Update the numbered bottom checklist (after start_planning).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "title": {
-                        "type": "string",
-                        "description": "Optional short English plan title, e.g. 'Disable Turbo Boost'."
-                    },
+                    "title": { "type": "string" },
                     "items": {
                         "type": "array",
-                        "description": "Ordered concise steps (typically 3–6 items, no hard limit).",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "text": {
-                                    "type": "string",
-                                    "description": "Short 1–2 word English step title, e.g. 'Audit', 'Search', 'Method', 'Service', 'Verify'."
-                                },
-                                "status": {
-                                    "type": "string",
-                                    "enum": ["pending", "in_progress", "done", "skipped"]
-                                }
+                                "text": { "type": "string" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "done", "skipped"] }
                             },
                             "required": ["text", "status"],
                             "additionalProperties": false
@@ -113,18 +95,13 @@ pub fn build_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "check_system".to_string(),
-            description: "Run a STRICTLY READ-ONLY shell inspection command (installed apps, repos, hardware, services). Never use sudo, redirects, or installs here.".to_string(),
+            description: "Run a read-only shell command (no sudo, redirects, or writes).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "Single read-only shell command to execute."
-                    },
-                    "label": {
-                        "type": "string",
-                        "description": "Short English status text, e.g. 'checking cpu pstate driver'."
-                    }
+                    "title": { "type": "string" },
+                    "command": { "type": "string" },
+                    "label": { "type": "string" }
                 },
                 "required": ["command", "label"],
                 "additionalProperties": false
@@ -132,23 +109,14 @@ pub fn build_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "web_search".to_string(),
-            description: "Search the web, Flathub, or ArchWiki for accurate Linux package names, Flatpak IDs, driver notes, or distro-specific steps.".to_string(),
+            description: "Search web, flathub, or archwiki.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Concise search query in English."
-                    },
-                    "scope": {
-                        "type": "string",
-                        "enum": ["web", "flathub", "archwiki"],
-                        "description": "Target source: 'flathub' for Flatpak IDs, 'archwiki' for Linux docs, 'web' for general search."
-                    },
-                    "label": {
-                        "type": "string",
-                        "description": "Short English status label, e.g. 'searching flathub for telegram'."
-                    }
+                    "title": { "type": "string" },
+                    "query": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["web", "flathub", "archwiki"] },
+                    "label": { "type": "string" }
                 },
                 "required": ["query", "label"],
                 "additionalProperties": false
@@ -156,18 +124,12 @@ pub fn build_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "fetch_url".to_string(),
-            description: "Fetch a webpage URL and extract clean readable text (max 5000 chars).".to_string(),
+            description: "Fetch readable text from a URL.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "url": {
-                        "type": "string",
-                        "description": "HTTP/HTTPS URL to fetch."
-                    },
-                    "label": {
-                        "type": "string",
-                        "description": "Short English status label, e.g. 'reading install docs'."
-                    }
+                    "url": { "type": "string" },
+                    "label": { "type": "string" }
                 },
                 "required": ["url", "label"],
                 "additionalProperties": false
@@ -175,65 +137,63 @@ pub fn build_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "ask_user".to_string(),
-            description: "Present a compact arrow-key poll in English. MUST be used whenever multiple install backends or configuration approaches exist, or before risky/hardware choices.".to_string(),
+            description: "Arrow-key poll. Pass question+options, or batch 2+ via questions.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "question": {
-                        "type": "string",
-                        "description": "Short, clear question in English."
-                    },
+                    "title": { "type": "string" },
+                    "question": { "type": "string" },
                     "options": {
                         "type": "array",
-                        "description": "2 to 5 concise English choices.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "label": {
-                                    "type": "string",
-                                    "description": "Short English option title, e.g. 'Flatpak'."
-                                },
-                                "hint": {
-                                    "type": "string",
-                                    "description": "Compact dim English hint, e.g. 'sandboxed · flathub'."
-                                }
+                                "label": { "type": "string" },
+                                "hint": { "type": "string" }
                             },
                             "required": ["label"],
                             "additionalProperties": false
                         }
                     },
-                    "allow_custom": {
-                        "type": "boolean",
-                        "description": "Allow user to select 'Other...' and type a custom answer."
+                    "allow_custom": { "type": "boolean" },
+                    "questions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string" },
+                                "options": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "label": { "type": "string" },
+                                            "hint": { "type": "string" }
+                                        },
+                                        "required": ["label"],
+                                        "additionalProperties": false
+                                    }
+                                },
+                                "allow_custom": { "type": "boolean" }
+                            },
+                            "required": ["question", "options"],
+                            "additionalProperties": false
+                        }
                     }
                 },
-                "required": ["question", "options"],
                 "additionalProperties": false
             }),
         },
         ToolDef {
             name: "run_command".to_string(),
-            description: "Propose a state-changing shell command (install, remove, configure, enable service, driver change). Always gated by runtime guard and explicit user confirmation.".to_string(),
+            description: "Propose a state-changing command (needs user confirm).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "command": {
-                        "type": "string",
-                        "description": "Exact shell command to run (include sudo if requires_sudo is true and host is not root)."
-                    },
-                    "label": {
-                        "type": "string",
-                        "description": "Short English status label, e.g. 'installing telegram via flatpak'."
-                    },
-                    "impact": {
-                        "type": "string",
-                        "enum": ["normal", "hardware", "destructive"],
-                        "description": "'normal' for standard packages/user config; 'hardware' for GPU/kernel/drivers/CPU/network/bluetooth/audio/boot/disks; 'destructive' for deletions/overwrites/rebuilds."
-                    },
-                    "requires_sudo": {
-                        "type": "boolean",
-                        "description": "Whether the command needs root/sudo privileges."
-                    }
+                    "command": { "type": "string" },
+                    "label": { "type": "string" },
+                    "impact": { "type": "string", "enum": ["normal", "hardware", "destructive"] },
+                    "requires_sudo": { "type": "boolean" }
                 },
                 "required": ["command", "label", "impact"],
                 "additionalProperties": false
@@ -241,22 +201,44 @@ pub fn build_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "finish".to_string(),
-            description: "Conclude the task cleanly with a short 1-3 line summary in the user's language.".to_string(),
+            description: "Finish with summary in user's language and optional changes list.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "summary": {
-                        "type": "string",
-                        "description": "Compact final summary in the user's language (Russian if the user wrote Russian, English if English)."
+                    "title": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "changes": {
+                        "type": "array",
+                        "items": { "type": "string" }
                     },
-                    "next_tip": {
-                        "type": "string",
-                        "description": "Optional short next command or tip (e.g. 'flatpak run org.telegram.desktop')."
-                    }
+                    "next_tip": { "type": "string" }
                 },
                 "required": ["summary"],
                 "additionalProperties": false
             }),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_and_tools_stay_under_lean_budget() {
+        let profile = SystemProfile::probe();
+        let b = measure_prompt_budget(&profile);
+        assert!(
+            b.system_tokens_est <= 650,
+            "system prompt too big: ~{} tok",
+            b.system_tokens_est
+        );
+        assert!(
+            b.total_tokens_est() <= 1450,
+            "total prompt+tools too big: ~{} tok (sys {}, tools {})",
+            b.total_tokens_est(),
+            b.system_tokens_est,
+            b.tools_tokens_est
+        );
+    }
 }

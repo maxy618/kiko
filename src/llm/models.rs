@@ -376,12 +376,12 @@ mod tests {
         let live = vec![
             ModelOption { id: "z-model".into(), display_name: None, hint: Some("64k".into()), is_custom: false },
             ModelOption { id: "a-model".into(), display_name: None, hint: Some("32k".into()), is_custom: false },
-            ModelOption { id: "google/gemini-3.8-flash".into(), display_name: None, hint: Some("1M".into()), is_custom: false },
+            ModelOption { id: "nvidia/nemotron-3.5-super-vl:free".into(), display_name: None, hint: Some("1M".into()), is_custom: false },
         ];
         let merged = merge_model_lists(ProviderKind::OpenRouter, &custom, live);
         assert_eq!(merged[0].id, "my/custom-model");
         assert!(merged[0].is_custom);
-        assert_eq!(merged[1].id, "google/gemini-3.8-flash");
+        assert_eq!(merged[1].id, "nvidia/nemotron-3.5-super-vl:free");
         assert!(merged[1].hint.as_deref().unwrap().contains("recommended"));
         // Rest are alphabetically sorted after presets
         let a_pos = merged.iter().position(|m| m.id == "a-model").unwrap();

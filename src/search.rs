@@ -320,7 +320,7 @@ impl WebSearcher {
         } else {
             collapse_whitespace(&body)
         };
-        Ok(truncate_chars(&text, 5000))
+        Ok(truncate_chars(&text, 20000))
     }
 }
 
