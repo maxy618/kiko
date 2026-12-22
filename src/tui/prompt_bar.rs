@@ -7,7 +7,7 @@ use crossterm::terminal::{
 };
 use std::io::{self, Write};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Clone)]
@@ -252,47 +252,132 @@ pub fn can_show_walker(show_mascot: bool, cols: u16, rows: u16) -> bool {
     show_mascot && cols >= 36 && rows >= 8
 }
 
-/// Steps the buddy gently (at most 1 col every 2 ticks) toward `target_x`, clamped to terminal bounds.
-pub fn walker_step_toward(current_x: isize, target_x: isize, total_cols: usize, tick: usize) -> isize {
-    let max_x = (total_cols as isize - 10).max(1);
-    let clamped_target = target_x.clamp(1, max_x);
-    let cur = current_x.clamp(1, max_x);
-    if tick % 2 == 0 {
-        let delta = clamped_target - cur;
-        (cur + delta.clamp(-1, 1)).clamp(1, max_x)
-    } else {
-        cur
+/// Autonomous free-roaming state for the little buddy below the prompt bar.
+/// He wanders playfully across the whole terminal width on his own while his eyes always track the cursor.
+#[derive(Debug, Clone)]
+pub struct WalkerState {
+    pub x: isize,
+    pub goal_x: isize,
+    pub pause_ticks: usize,
+    rng: u64,
+}
+
+impl WalkerState {
+    pub fn new(seed: u64, start_x: isize, total_cols: usize) -> Self {
+        let max_x = (total_cols as isize - 10).max(1);
+        let x = start_x.clamp(1, max_x);
+        let mut s = Self {
+            x,
+            goal_x: x,
+            pause_ticks: 0,
+            rng: seed | 1,
+        };
+        s.pick_next_goal(total_cols);
+        s
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    fn pick_next_goal(&mut self, total_cols: usize) {
+        let max_x = (total_cols as isize - 10).max(1);
+        if max_x <= 2 {
+            self.goal_x = 1;
+            self.pause_ticks = 8;
+            return;
+        }
+        let span = max_x as u64;
+        let min_dist = (max_x / 4).clamp(6, 18);
+        let mut chosen = 1 + (self.next_rand() % span) as isize;
+        for _ in 0..8 {
+            if (chosen - self.x).abs() >= min_dist {
+                break;
+            }
+            chosen = 1 + (self.next_rand() % span) as isize;
+        }
+        self.goal_x = chosen.clamp(1, max_x);
+        self.pause_ticks = 6 + (self.next_rand() % 11) as usize;
+    }
+
+    pub fn clamp_to_width(&mut self, total_cols: usize) {
+        let max_x = (total_cols as isize - 10).max(1);
+        self.x = self.x.clamp(1, max_x);
+        self.goal_x = self.goal_x.clamp(1, max_x);
+    }
+
+    pub fn step(&mut self, total_cols: usize, tick: usize) {
+        self.clamp_to_width(total_cols);
+        if self.x != self.goal_x {
+            // Smooth, playful stroll: moves 2 out of every 3 ticks (at 75ms/tick)
+            if tick % 3 != 0 {
+                let delta = self.goal_x - self.x;
+                self.x += delta.clamp(-1, 1);
+            }
+        } else if self.pause_ticks > 0 {
+            self.pause_ticks -= 1;
+        } else {
+            self.pick_next_goal(total_cols);
+        }
     }
 }
 
-fn walker_expression(current_x: isize, target_x: isize, tick: usize, idle_ticks: usize) -> (&'static str, &'static str) {
-    if target_x > current_x {
-        let eyes = if (tick / 4) % 2 == 0 { "►_►" } else { "◕_◕" };
-        let feet = if (tick / 3) % 2 == 0 { "▘▀ ▝▀" } else { "▀▘ ▀▝" };
-        (eyes, feet)
-    } else if target_x < current_x {
-        let eyes = if (tick / 4) % 2 == 0 { "◄_◄" } else { "◔_◔" };
-        let feet = if (tick / 3) % 2 == 0 { "▀▘ ▝▀" } else { "▘▀ ▀▝" };
-        (eyes, feet)
-    } else if idle_ticks < 24 {
-        // Looking up curiously at where the user is typing
-        let eyes = match tick % 30 {
-            27 | 28 => "·_·",
-            _ => "◓_◓",
-        };
-        (eyes, "▀▘ ▝▀")
+/// Eyes ALWAYS watch the cursor column independently of where the buddy is walking.
+pub fn walker_expression(
+    buddy_x: isize,
+    goal_x: isize,
+    cursor_col: usize,
+    tick: usize,
+) -> (&'static str, &'static str) {
+    let walking = buddy_x != goal_x;
+    let dx = cursor_col as isize - (buddy_x + 4);
+    let eyes = if tick % 34 == 32 {
+        "·_·"
+    } else if dx > 3 {
+        if (tick / 8) % 3 == 1 {
+            "◕_◕"
+        } else {
+            "►_►"
+        }
+    } else if dx < -3 {
+        if (tick / 8) % 3 == 1 {
+            "◔_◔"
+        } else {
+            "◄_◄"
+        }
+    } else if !walking && (tick / 10) % 3 == 1 {
+        "^‿^"
     } else {
-        let eyes = match tick % 34 {
-            28 | 32 => "·‿·",
-            29..=31 => "-‿-",
-            _ => "•‿•",
-        };
-        (eyes, "▀▘ ▝▀")
-    }
+        "◓_◓"
+    };
+
+    let feet = if walking {
+        match (tick / 2) % 4 {
+            0 => "▘▀ ▝▀",
+            1 => "▀▘ ▀▝",
+            2 => "▘▀ ▀▝",
+            _ => "▀▘ ▝▀",
+        }
+    } else if eyes == "^‿^" {
+        if (tick / 3) % 2 == 0 {
+            "▘   ▝"
+        } else {
+            "▀▘ ▝▀"
+        }
+    } else {
+        "▀▘ ▝▀"
+    };
+
+    (eyes, feet)
 }
 
-/// Same in-place prompt bar, also supporting `Ctrl+P` / `/settings`, `/model`, and a gentle
-/// walking buddy below the bar that watches the user's cursor when space allows.
+/// Same in-place prompt bar, also supporting `Ctrl+P` / `/settings`, `/model`, and a free-roaming
+/// buddy below the bar that wanders across the terminal while keeping his eyes on the cursor.
 pub async fn read_inline_action(
     distro_tag: &str,
     model_tag: &str,
@@ -315,18 +400,19 @@ pub async fn read_inline_action(
 
     let mut state = PromptLineState::new(prefill);
     let mut tick: usize = 0;
-    let mut idle_ticks: usize = 0;
-    let mut buddy_x: isize = if init_w >= 34 { 9 } else { 2 };
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mut walker = WalkerState::new(seed, (init_w as isize / 3).max(4), init_w as usize);
 
     let cur_col = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
     if can_show_walker(show_mascot, init_w, init_h) {
-        let target_x = (cur_col as isize - 4).clamp(1, (init_w as isize - 10).max(1));
-        buddy_x = target_x;
-        render_walker(origin_y, buddy_x, target_x, init_w, tick, idle_ticks);
+        render_walker(origin_y, &walker, cur_col, init_w, tick);
     }
 
     // Use synchronous poll/read (no EventStream background thread!) so crossterm never
-    // steals the subsequent CPR reply when KikoUi::attach() opens Viewport::Inline right after.
+    // steals the subsequent CPR reply when KikoUi::attach() opens Viewport::Fixed right after.
     loop {
         match poll(Duration::from_millis(75)) {
             Ok(true) => {
@@ -338,9 +424,8 @@ pub async fn read_inline_action(
                         clear_from(origin_y);
                         let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
                         if can_show_walker(show_mascot, w, h) && origin_y + 3 < h {
-                            let tx = (ccol as isize - 4).clamp(1, (w as isize - 10).max(1));
-                            buddy_x = buddy_x.clamp(1, (w as isize - 10).max(1));
-                            render_walker(origin_y, buddy_x, tx, w, tick, idle_ticks);
+                            walker.clamp_to_width(w as usize);
+                            render_walker(origin_y, &walker, ccol, w, tick);
                         }
                     }
                     continue;
@@ -376,9 +461,7 @@ pub async fn read_inline_action(
                         }
                     }
                     _ => {
-                        if state.handle_key(&key) {
-                            idle_ticks = 0;
-                        }
+                        state.handle_key(&key);
                     }
                 }
 
@@ -386,20 +469,17 @@ pub async fn read_inline_action(
                 let (w, h) = term_size().unwrap_or((80, 24));
                 let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
                 if can_show_walker(show_mascot, w, h) && origin_y + 3 < h {
-                    let tx = (ccol as isize - 4).clamp(1, (w as isize - 10).max(1));
-                    buddy_x = walker_step_toward(buddy_x, tx, w as usize, tick);
-                    render_walker(origin_y, buddy_x, tx, w, tick, idle_ticks);
+                    walker.step(w as usize, tick);
+                    render_walker(origin_y, &walker, ccol, w, tick);
                 }
             }
             Ok(false) => {
                 tick = tick.wrapping_add(1);
-                idle_ticks = idle_ticks.saturating_add(1);
                 let (w, h) = term_size().unwrap_or((80, 24));
                 let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
                 if can_show_walker(show_mascot, w, h) && origin_y + 3 < h {
-                    let tx = (ccol as isize - 4).clamp(1, (w as isize - 10).max(1));
-                    buddy_x = walker_step_toward(buddy_x, tx, w as usize, tick);
-                    render_walker(origin_y, buddy_x, tx, w, tick, idle_ticks);
+                    walker.step(w as usize, tick);
+                    render_walker(origin_y, &walker, ccol, w, tick);
                 }
             }
             Err(e) => {
@@ -418,16 +498,15 @@ fn clear_from(origin_y: u16) {
 
 fn render_walker(
     origin_y: u16,
-    buddy_x: isize,
-    target_x: isize,
+    walker: &WalkerState,
+    cursor_col: usize,
     term_w: u16,
     tick: usize,
-    idle_ticks: usize,
 ) {
     let max_pad = term_w.saturating_sub(10) as usize;
-    let pad = (buddy_x.max(0) as usize).min(max_pad);
+    let pad = (walker.x.max(0) as usize).min(max_pad);
     let indent = " ".repeat(pad);
-    let (eyes, feet) = walker_expression(buddy_x, target_x, tick, idle_ticks);
+    let (eyes, feet) = walker_expression(walker.x, walker.goal_x, cursor_col, tick);
 
     let mut stdout = io::stdout();
     let _ = execute!(stdout, MoveTo(0, origin_y + 1), Clear(ClearType::CurrentLine));
@@ -623,23 +702,33 @@ mod tests {
     }
 
     #[test]
-    fn walker_steps_gently_and_stays_in_bounds() {
+    fn walker_roams_autonomously_and_watches_cursor() {
         assert!(!can_show_walker(false, 80, 24));
         assert!(!can_show_walker(true, 30, 24));
         assert!(!can_show_walker(true, 80, 6));
         assert!(can_show_walker(true, 80, 24));
 
-        // Moves at most 1 col every 2 ticks
-        assert_eq!(walker_step_toward(10, 20, 80, 1), 10);
-        assert_eq!(walker_step_toward(10, 20, 80, 2), 11);
-        assert_eq!(walker_step_toward(10, 2, 80, 4), 9);
-        assert_eq!(walker_step_toward(75, 200, 80, 2), 70);
+        // Autonomous roaming visits many positions across the terminal width without any input
+        let mut w = WalkerState::new(0x1234_5678, 10, 80);
+        let mut min_x = w.x;
+        let mut max_x = w.x;
+        let mut distinct = std::collections::BTreeSet::new();
+        for t in 1..=260 {
+            w.step(80, t);
+            assert!((1..=70).contains(&w.x), "out of bounds: {}", w.x);
+            min_x = min_x.min(w.x);
+            max_x = max_x.max(w.x);
+            distinct.insert(w.x);
+        }
+        assert!(distinct.len() >= 15, "buddy barely moved: {:?}", distinct.len());
+        assert!(max_x - min_x >= 20, "roam range too small: {min_x}..={max_x}");
 
-        let (right_eyes, _) = walker_expression(5, 15, 0, 0);
-        assert_eq!(right_eyes, "►_►");
-        let (left_eyes, _) = walker_expression(15, 5, 0, 0);
-        assert_eq!(left_eyes, "◄_◄");
-        let (up_eyes, _) = walker_expression(15, 15, 0, 5);
-        assert_eq!(up_eyes, "◓_◓");
+        // Eyes ALWAYS track cursor_col independently of walking direction
+        let (look_right, _) = walker_expression(10, 2, 30, 0); // walking LEFT while cursor is RIGHT
+        assert_eq!(look_right, "►_►");
+        let (look_left, _) = walker_expression(40, 60, 10, 0); // walking RIGHT while cursor is LEFT
+        assert_eq!(look_left, "◄_◄");
+        let (look_up, _) = walker_expression(20, 40, 24, 0); // cursor directly above buddy center
+        assert_eq!(look_up, "◓_◓");
     }
 }
