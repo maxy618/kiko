@@ -11,130 +11,132 @@ const BODY_COLOR: Color = Color::Rgb(167, 139, 250);
 const FEET_COLOR: Color = Color::Rgb(129, 140, 248);
 
 pub const THINKING_VERBS: &[&str] = &[
+    "thinking",
     "pondering",
-    "noodling",
-    "scheming",
-    "brewing",
-    "percolating",
-    "mulling",
-    "tinkering",
-    "concocting",
+    "cogitating",
     "ruminating",
-    "calculating",
-    "synthesizing",
-    "untangling",
-    "marinating",
-    "daydreaming",
-    "decoding",
+    "mulling",
+    "musing",
     "deliberating",
-    "plotting",
-    "conjuring",
-    "assembling",
+    "noodling",
+    "percolating",
     "simmering",
-    "orbiting",
-    "reasoning",
-    "crunching",
-    "mapping",
-    "sketching",
-    "indexing",
+    "brewing",
+    "steeping",
+    "marinating",
     "distilling",
-    "weaving",
+    "synthesizing",
+    "calculating",
+    "computing",
+    "reasoning",
+    "analyzing",
+    "evaluating",
+    "deciphering",
+    "decoding",
+    "untangling",
     "unraveling",
-    "manifesting",
-    "vibing",
-    "channeling",
-    "harmonizing",
-    "improvising",
-    "composing",
-    "cooking",
+    "crystallizing",
+    "tinkering",
     "crafting",
     "forging",
-    "aligning",
-    "calibrating",
-    "divining",
-    "deciphering",
-    "envisioning",
-    "sculpting",
-    "polishing",
+    "weaving",
+    "conjuring",
+    "hatching",
+    "cooking",
+    "crunching",
+    "figuring",
+    "tracing",
+    "resolving",
+    "parsing",
+    "sorting",
+    "weighing",
+    "spindling",
+    "finagling",
+    "wrangling",
+    "dillydallying",
+    "meandering",
+    "ideating",
 ];
 
 pub const PLANNING_VERBS: &[&str] = &[
     "planning",
     "mapping",
     "scoping",
-    "sketching",
     "outlining",
     "charting",
     "drafting",
-    "plotting",
     "framing",
     "structuring",
     "blueprinting",
     "sequencing",
-    "laying out",
-    "sizing up",
     "organizing",
-    "routing",
     "architecting",
     "strategizing",
     "decomposing",
     "scheduling",
-    "ordering",
-    "calibrating",
     "staging",
     "diagramming",
+    "sketching",
+    "plotting",
+    "ordering",
+    "laying out",
+    "sizing up",
+    "breaking down",
+    "mapping out",
 ];
 
 pub const SEARCHING_VERBS: &[&str] = &[
-    "spelunking",
-    "foraging",
+    "searching",
+    "scanning",
     "scouting",
     "digging",
-    "prowling",
+    "foraging",
+    "spelunking",
+    "sifting",
+    "probing",
     "trawling",
     "hunting",
-    "roaming",
+    "fetching",
+    "looking up",
     "crawling",
-    "peeking",
-    "scanning",
-    "sleuthing",
+    "indexing",
 ];
 
 pub const WORKING_VERBS: &[&str] = &[
-    "probing",
-    "inspecting",
+    "running",
     "checking",
-    "poking",
-    "peering",
-    "measuring",
+    "inspecting",
+    "probing",
     "verifying",
     "auditing",
-    "polling",
-    "tuning",
-    "tapping",
+    "measuring",
+    "testing",
+    "executing",
     "diagnosing",
+    "querying",
+    "polling",
 ];
 
 pub const ASKING_QUIPS: &[&str] = &[
     "your call",
     "pick one",
-    "over to u",
     "choose",
     "up to you",
-    "lead on",
+    "your pick",
+    "decide",
 ];
 
 pub const CONFIRM_QUIPS: &[&str] = &[
     "run it?",
-    "ship it?",
     "go ahead?",
+    "proceed?",
     "ok to run?",
-    "greenlight?",
+    "confirm?",
 ];
 
-pub const LISTENING_QUIPS: &[&str] = &["listening", "hearing u", "all ears"];
+pub const LISTENING_QUIPS: &[&str] = &["listening", "recording", "all ears"];
 
-pub const SUCCESS_QUIPS: &[&str] = &["nailed it", "all set", "smooth", "crisp", "done"];
+pub const SUCCESS_QUIPS: &[&str] = &["done", "all set", "ready", "finished", "sorted", "complete"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MascotMood {
@@ -310,7 +312,7 @@ pub fn active_phrase(mood: MascotMood, tick: usize, seed: usize) -> (&'static st
         MascotMood::Asking => (ASKING_QUIPS[seed % ASKING_QUIPS.len()], false),
         MascotMood::Confirm => (CONFIRM_QUIPS[seed % CONFIRM_QUIPS.len()], false),
         MascotMood::Success => (SUCCESS_QUIPS[seed % SUCCESS_QUIPS.len()], false),
-        MascotMood::Error => ("hit a snag", false),
+        MascotMood::Error => ("failed", false),
     }
 }
 
@@ -569,8 +571,8 @@ mod tests {
 
     #[test]
     fn even_length_caption_leans_left_below_feet() {
-        // SUCCESS_QUIPS[4] == "done" (len 4) -> pad = (15 - 4) / 2 = 5 (cols 5..9, half-cell left of 7.0)
-        let lines = render_mascot_lines(MascotMood::Success, 0, 4);
+        // SUCCESS_QUIPS[0] == "done" (len 4) -> pad = (15 - 4) / 2 = 5 (cols 5..9, half-cell left of 7.0)
+        let lines = render_mascot_lines(MascotMood::Success, 0, 0);
         assert_eq!(lines.len(), 4);
         let caption: String = lines[3].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(caption, "     done");
