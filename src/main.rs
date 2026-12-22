@@ -6,6 +6,7 @@ mod search;
 mod sysprobe;
 mod tui;
 mod updater;
+mod voice;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -32,7 +33,7 @@ struct Cli {
     #[arg(short, long)]
     model: Option<String>,
 
-    /// Override reasoning effort for this run (default, off, low, medium, high, max)
+    /// Override reasoning effort for this run (default, none, minimal, low, medium, high, xhigh, max)
     #[arg(long)]
     effort: Option<String>,
 
@@ -141,6 +142,11 @@ async fn main() -> Result<()> {
                     println!("API Key  : {}", cfg.masked_key());
                     println!("Custom   : {} saved", cfg.custom_models.len());
                     println!("Search   : {}", cfg.search.provider.display_name());
+                    println!(
+                        "Voice    : {} ({})",
+                        cfg.voice.model.display_name(),
+                        config::hotkey_display(&cfg.voice.hotkey)
+                    );
                     println!("Mascot   : {}", if cfg.ui.show_mascot { "on" } else { "off" });
                 }
                 None => {
@@ -173,7 +179,7 @@ async fn main() -> Result<()> {
                     Some(effort) => cfg.reasoning_effort = effort,
                     None => {
                         return Err(anyhow::anyhow!(
-                            "Invalid --effort value `{e}`. Use: default, off, low, medium, high, max."
+                            "Invalid --effort value `{e}`. Use: default, none, minimal, low, medium, high, xhigh, max."
                         ));
                     }
                 }
@@ -197,31 +203,42 @@ async fn main() -> Result<()> {
                 }
                 (trimmed, None)
             } else {
-                match tui::prompt_bar::read_inline_action(
-                    &profile.short_distro(),
-                    &cfg.model,
-                    None,
-                    cfg.ui.show_mascot,
-                )
-                .await
-                {
-                    Ok(PromptBarAction::Query(res)) => (res.query, Some(res.origin_y)),
-                    Ok(PromptBarAction::OpenSettings) => {
-                        return match tui::settings::run_settings_menu(&profile, &mut cfg).await {
-                            Ok(_) => Ok(()),
-                            Err(UiError::Cancelled) => std::process::exit(130),
-                            Err(UiError::Io(e)) => Err(anyhow::anyhow!(e)),
-                        };
+                let mut bar_origin_y: Option<u16> = None;
+                loop {
+                    match tui::prompt_bar::read_inline_action(
+                        &profile.short_distro(),
+                        &cfg.model,
+                        None,
+                        cfg.ui.show_mascot,
+                        &cfg.voice,
+                        bar_origin_y,
+                    )
+                    .await
+                    {
+                        Ok(PromptBarAction::Query(res)) => break (res.query, Some(res.origin_y)),
+                        Ok(PromptBarAction::OpenSettings(oy)) => {
+                            bar_origin_y = Some(oy);
+                            match tui::settings::run_settings_menu_inline(&profile, &mut cfg, oy)
+                                .await
+                            {
+                                Ok(_) => continue,
+                                Err(UiError::Cancelled) => std::process::exit(130),
+                                Err(UiError::Io(e)) => return Err(anyhow::anyhow!(e)),
+                            }
+                        }
+                        Ok(PromptBarAction::OpenModel(oy)) => {
+                            bar_origin_y = Some(oy);
+                            match tui::settings::run_model_switcher_inline(&profile, &mut cfg, oy)
+                                .await
+                            {
+                                Ok(_) => continue,
+                                Err(UiError::Cancelled) => std::process::exit(130),
+                                Err(UiError::Io(e)) => return Err(anyhow::anyhow!(e)),
+                            }
+                        }
+                        Err(UiError::Cancelled) => std::process::exit(130),
+                        Err(UiError::Io(e)) => return Err(anyhow::anyhow!(e)),
                     }
-                    Ok(PromptBarAction::OpenModel) => {
-                        return match tui::settings::run_model_switcher(&profile, &mut cfg).await {
-                            Ok(_) => Ok(()),
-                            Err(UiError::Cancelled) => std::process::exit(130),
-                            Err(UiError::Io(e)) => Err(anyhow::anyhow!(e)),
-                        };
-                    }
-                    Err(UiError::Cancelled) => std::process::exit(130),
-                    Err(UiError::Io(e)) => return Err(anyhow::anyhow!(e)),
                 }
             };
 

@@ -61,10 +61,12 @@ fn apply_reasoning_effort(body: &mut Value, effort: ReasoningEffort) {
         }
         other => {
             let budget = match other {
+                ReasoningEffort::Minimal => 1024,
                 ReasoningEffort::Low => 2048,
                 ReasoningEffort::Medium => 6144,
                 ReasoningEffort::High => 16384,
-                ReasoningEffort::Max => 24576,
+                ReasoningEffort::Xhigh => 24576,
+                ReasoningEffort::Max => 32768,
                 _ => unreachable!(),
             };
             body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });

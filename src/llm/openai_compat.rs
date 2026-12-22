@@ -77,28 +77,17 @@ pub async fn call(
 }
 
 pub fn apply_reasoning_effort(body: &mut Value, provider: ProviderKind, effort: ReasoningEffort) {
-    if effort == ReasoningEffort::Default {
+    let Some(val) = effort.api_value() else {
         return;
-    }
+    };
     if provider == ProviderKind::OpenRouter {
-        let val = match effort {
-            ReasoningEffort::Default => return,
-            ReasoningEffort::Off => "none",
-            ReasoningEffort::Low => "low",
-            ReasoningEffort::Medium => "medium",
-            ReasoningEffort::High => "high",
-            ReasoningEffort::Max => "xhigh",
-        };
         body["reasoning"] = json!({ "effort": val });
     } else {
-        let val = match effort {
-            ReasoningEffort::Default => return,
-            ReasoningEffort::Off => "none",
-            ReasoningEffort::Low => "low",
-            ReasoningEffort::Medium => "medium",
-            ReasoningEffort::High | ReasoningEffort::Max => "high",
+        let mapped = match effort {
+            ReasoningEffort::Max => "xhigh",
+            _ => val,
         };
-        body["reasoning_effort"] = json!(val);
+        body["reasoning_effort"] = json!(mapped);
     }
 }
 
@@ -368,9 +357,17 @@ mod tests {
 
     #[test]
     fn maps_reasoning_effort_for_openrouter_and_openai() {
-        let mut or_body = json!({"model": "test"});
-        apply_reasoning_effort(&mut or_body, ProviderKind::OpenRouter, ReasoningEffort::Max);
-        assert_eq!(or_body["reasoning"]["effort"], "xhigh");
+        let mut or_xhigh = json!({"model": "test"});
+        apply_reasoning_effort(&mut or_xhigh, ProviderKind::OpenRouter, ReasoningEffort::Xhigh);
+        assert_eq!(or_xhigh["reasoning"]["effort"], "xhigh");
+
+        let mut or_max = json!({"model": "test"});
+        apply_reasoning_effort(&mut or_max, ProviderKind::OpenRouter, ReasoningEffort::Max);
+        assert_eq!(or_max["reasoning"]["effort"], "max");
+
+        let mut or_min = json!({"model": "test"});
+        apply_reasoning_effort(&mut or_min, ProviderKind::OpenRouter, ReasoningEffort::Minimal);
+        assert_eq!(or_min["reasoning"]["effort"], "minimal");
 
         let mut or_def = json!({"model": "test"});
         apply_reasoning_effort(&mut or_def, ProviderKind::OpenRouter, ReasoningEffort::Default);
@@ -378,7 +375,7 @@ mod tests {
 
         let mut oai_body = json!({"model": "o4-mini"});
         apply_reasoning_effort(&mut oai_body, ProviderKind::OpenAi, ReasoningEffort::Max);
-        assert_eq!(oai_body["reasoning_effort"], "high");
+        assert_eq!(oai_body["reasoning_effort"], "xhigh");
 
         let mut oai_off = json!({"model": "gpt-4.1"});
         apply_reasoning_effort(&mut oai_off, ProviderKind::OpenAi, ReasoningEffort::Off);

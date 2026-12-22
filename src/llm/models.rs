@@ -1,8 +1,15 @@
-use crate::config::{ApiStyle, CustomModel, ProviderKind};
+use crate::config::{ApiStyle, CustomModel, ProviderKind, ReasoningEffort};
 use reqwest::Client;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelEffortSpec {
+    pub options: Vec<ReasoningEffort>,
+    pub default_effort: Option<ReasoningEffort>,
+    pub supported: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelOption {
@@ -10,6 +17,7 @@ pub struct ModelOption {
     pub display_name: Option<String>,
     pub hint: Option<String>,
     pub is_custom: bool,
+    pub effort_spec: Option<ModelEffortSpec>,
 }
 
 impl ModelOption {
@@ -21,28 +29,139 @@ impl ModelOption {
     }
 }
 
-/// Fetches live models from the chosen provider API with a snappy 6s timeout.
-/// Always merges saved `custom_models` first, then curated `recommended` presets, then
-/// remaining live models sorted alphabetically. Returns `(models, fetched_live)`.
-pub async fn fetch_provider_models(
+pub fn sanitize_api_key(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_graphic()).collect()
+}
+
+pub fn fallback_effort_spec(provider: ProviderKind) -> ModelEffortSpec {
+    let options = match provider {
+        ProviderKind::Google | ProviderKind::Anthropic => vec![
+            ReasoningEffort::Default,
+            ReasoningEffort::Off,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Max,
+        ],
+        ProviderKind::OpenRouter | ProviderKind::OpenAi => vec![
+            ReasoningEffort::Default,
+            ReasoningEffort::Off,
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+        ],
+        _ => vec![
+            ReasoningEffort::Default,
+            ReasoningEffort::Off,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+        ],
+    };
+    ModelEffortSpec {
+        options,
+        default_effort: None,
+        supported: true,
+    }
+}
+
+fn build_models_client() -> Result<Client, String> {
+    Client::builder()
+        .http1_only()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("http client: {e}"))
+}
+
+/// Fetches live models from the chosen provider API, returning `(models, fetched_live, error_hint)`.
+/// Merges saved `custom_models` first, then live models from the provider sorted alphabetically.
+pub async fn fetch_provider_models_detailed(
     provider: ProviderKind,
     base_url: &str,
     api_key: Option<&str>,
     custom_models: &[CustomModel],
-) -> (Vec<ModelOption>, bool) {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(6))
-        .build()
-        .ok();
-
-    let live = match client {
-        Some(http) => fetch_live_raw(&http, provider, base_url, api_key).await,
-        None => None,
+) -> (Vec<ModelOption>, bool, Option<String>) {
+    let http = match build_models_client() {
+        Ok(c) => c,
+        Err(e) => {
+            let merged = merge_model_lists(provider, custom_models, Vec::new());
+            return (merged, false, Some(e));
+        }
     };
 
-    let fetched_live = live.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
-    let merged = merge_model_lists(provider, custom_models, live.unwrap_or_default());
-    (merged, fetched_live)
+    let mut last_err = None;
+    let mut live_opt = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        match fetch_live_raw(&http, provider, base_url, api_key).await {
+            Ok(list) if !list.is_empty() => {
+                live_opt = Some(list);
+                last_err = None;
+                break;
+            }
+            Ok(_) => {
+                last_err = Some("empty model list".to_string());
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    // OpenRouter's /models endpoint works publicly even if the auth header failed or was rejected.
+    if live_opt.is_none() && provider == ProviderKind::OpenRouter && api_key.is_some() {
+        if let Ok(list) = fetch_live_raw(&http, provider, base_url, None).await {
+            if !list.is_empty() {
+                live_opt = Some(list);
+                last_err = None;
+            }
+        }
+    }
+
+    let fetched_live = live_opt.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
+    let merged = merge_model_lists(provider, custom_models, live_opt.unwrap_or_default());
+    (merged, fetched_live, if fetched_live { None } else { last_err })
+}
+
+/// Fetches the live reasoning-effort specification for `model_id`, falling back cleanly per provider.
+pub async fn fetch_model_effort_spec(
+    provider: ProviderKind,
+    base_url: &str,
+    api_key: Option<&str>,
+    model_id: &str,
+) -> ModelEffortSpec {
+    let Ok(http) = build_models_client() else {
+        return fallback_effort_spec(provider);
+    };
+    let live = match fetch_live_raw(&http, provider, base_url, api_key).await {
+        Ok(list) if !list.is_empty() => list,
+        _ if provider == ProviderKind::OpenRouter && api_key.is_some() => {
+            fetch_live_raw(&http, provider, base_url, None)
+                .await
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    live.into_iter()
+        .find(|m| m.id == model_id)
+        .and_then(|m| m.effort_spec)
+        .unwrap_or_else(|| fallback_effort_spec(provider))
+}
+
+fn format_reqwest_err(e: reqwest::Error) -> String {
+    if e.is_timeout() {
+        "timeout".to_string()
+    } else if e.is_connect() {
+        "connection failed".to_string()
+    } else {
+        "network error".to_string()
+    }
 }
 
 async fn fetch_live_raw(
@@ -50,38 +169,38 @@ async fn fetch_live_raw(
     provider: ProviderKind,
     base_url: &str,
     api_key: Option<&str>,
-) -> Option<Vec<ModelOption>> {
+) -> Result<Vec<ModelOption>, String> {
     let base = base_url.trim_end_matches('/');
 
     if provider == ProviderKind::Ollama {
         let root = base.strip_suffix("/v1").unwrap_or(base);
         let url = format!("{root}/api/tags");
-        let resp = http.get(url).send().await.ok()?;
+        let resp = http.get(url).send().await.map_err(format_reqwest_err)?;
         if !resp.status().is_success() {
-            return None;
+            return Err(format!("HTTP {}", resp.status().as_u16()));
         }
-        let json: Value = resp.json().await.ok()?;
-        return Some(parse_ollama_models(&json));
+        let json: Value = resp.json().await.map_err(|_| "invalid json".to_string())?;
+        return Ok(parse_ollama_models(&json));
     }
 
     match provider.preset().api_style {
         ApiStyle::GeminiNative => {
-            let key = api_key?.trim();
+            let key = api_key.map(sanitize_api_key).unwrap_or_default();
             if key.is_empty() {
-                return None;
+                return Err("missing api key".to_string());
             }
             let url = format!("{base}/models?key={key}&pageSize=200");
-            let resp = http.get(url).send().await.ok()?;
+            let resp = http.get(url).send().await.map_err(format_reqwest_err)?;
             if !resp.status().is_success() {
-                return None;
+                return Err(format!("HTTP {}", resp.status().as_u16()));
             }
-            let json: Value = resp.json().await.ok()?;
-            Some(parse_gemini_models(&json))
+            let json: Value = resp.json().await.map_err(|_| "invalid json".to_string())?;
+            Ok(parse_gemini_models(&json))
         }
         ApiStyle::AnthropicNative => {
-            let key = api_key?.trim();
+            let key = api_key.map(sanitize_api_key).unwrap_or_default();
             if key.is_empty() {
-                return None;
+                return Err("missing api key".to_string());
             }
             let url = format!("{base}/models?limit=100");
             let resp = http
@@ -90,17 +209,17 @@ async fn fetch_live_raw(
                 .header("anthropic-version", "2023-06-01")
                 .send()
                 .await
-                .ok()?;
+                .map_err(format_reqwest_err)?;
             if !resp.status().is_success() {
-                return None;
+                return Err(format!("HTTP {}", resp.status().as_u16()));
             }
-            let json: Value = resp.json().await.ok()?;
-            Some(parse_anthropic_models(&json))
+            let json: Value = resp.json().await.map_err(|_| "invalid json".to_string())?;
+            Ok(parse_anthropic_models(&json))
         }
         ApiStyle::OpenAiCompat => {
             let url = format!("{base}/models");
             let mut req = http.get(url);
-            if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(key) = api_key.map(sanitize_api_key).filter(|s| !s.is_empty()) {
                 req = req.bearer_auth(key);
             }
             if provider == ProviderKind::OpenRouter {
@@ -108,12 +227,12 @@ async fn fetch_live_raw(
                     .header("HTTP-Referer", "https://github.com/maxy618/kiko")
                     .header("X-Title", "kiko");
             }
-            let resp = req.send().await.ok()?;
+            let resp = req.send().await.map_err(format_reqwest_err)?;
             if !resp.status().is_success() {
-                return None;
+                return Err(format!("HTTP {}", resp.status().as_u16()));
             }
-            let json: Value = resp.json().await.ok()?;
-            Some(parse_openai_models(&json))
+            let json: Value = resp.json().await.map_err(|_| "invalid json".to_string())?;
+            Ok(parse_openai_models(&json))
         }
     }
 }
@@ -143,44 +262,12 @@ pub fn merge_model_lists(
                 },
                 hint: Some("custom".to_string()),
                 is_custom: true,
+                effort_spec: None,
             });
         }
     }
 
-    // Index live metadata so recommended presets inherit context-length hints when present
-    let live_map: HashMap<String, ModelOption> = live
-        .iter()
-        .cloned()
-        .map(|m| (m.id.clone(), m))
-        .collect();
-
-    // 2. Curated recommended presets
-    for &preset_id in provider.preset().default_models {
-        if !seen.insert(preset_id.to_string()) {
-            continue;
-        }
-        if let Some(live_meta) = live_map.get(preset_id) {
-            let hint = match &live_meta.hint {
-                Some(h) if !h.is_empty() => format!("recommended · {h}"),
-                _ => "recommended".to_string(),
-            };
-            out.push(ModelOption {
-                id: preset_id.to_string(),
-                display_name: live_meta.display_name.clone(),
-                hint: Some(hint),
-                is_custom: false,
-            });
-        } else {
-            out.push(ModelOption {
-                id: preset_id.to_string(),
-                display_name: None,
-                hint: Some("recommended".to_string()),
-                is_custom: false,
-            });
-        }
-    }
-
-    // 3. Remaining live models sorted alphabetically
+    // 2. Live models from provider sorted alphabetically (zero hardcoded presets)
     let mut rest: Vec<ModelOption> = live
         .into_iter()
         .filter(|m| seen.insert(m.id.clone()))
@@ -189,6 +276,91 @@ pub fn merge_model_lists(
     out.extend(rest);
 
     out
+}
+
+fn effort_rank(e: ReasoningEffort) -> u8 {
+    match e {
+        ReasoningEffort::Default => 0,
+        ReasoningEffort::Off => 1,
+        ReasoningEffort::Minimal => 2,
+        ReasoningEffort::Low => 3,
+        ReasoningEffort::Medium => 4,
+        ReasoningEffort::High => 5,
+        ReasoningEffort::Xhigh => 6,
+        ReasoningEffort::Max => 7,
+    }
+}
+
+pub fn parse_effort_spec(item: &Value) -> Option<ModelEffortSpec> {
+    let reasoning = item.get("reasoning");
+    let default_effort = reasoning
+        .and_then(|r| r.get("default_effort"))
+        .and_then(|v| v.as_str())
+        .and_then(ReasoningEffort::from_cli_str);
+
+    if let Some(arr) = reasoning
+        .and_then(|r| r.get("supported_efforts"))
+        .and_then(|v| v.as_array())
+    {
+        let mut parsed: Vec<ReasoningEffort> = arr
+            .iter()
+            .filter_map(|v| v.as_str().and_then(ReasoningEffort::from_cli_str))
+            .filter(|e| *e != ReasoningEffort::Default)
+            .collect();
+        if !parsed.is_empty() {
+            parsed.sort_by_key(|&e| effort_rank(e));
+            parsed.dedup();
+            let mut options = Vec::with_capacity(parsed.len() + 1);
+            options.push(ReasoningEffort::Default);
+            options.extend(parsed);
+            return Some(ModelEffortSpec {
+                options,
+                default_effort,
+                supported: true,
+            });
+        }
+    }
+
+    let sup_params = item.get("supported_parameters").and_then(|v| v.as_array());
+    let has_reasoning_param = sup_params
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .any(|s| s == "reasoning" || s == "reasoning_effort")
+        })
+        .unwrap_or(false);
+
+    if reasoning.is_some_and(Value::is_object) || has_reasoning_param {
+        let mandatory = reasoning
+            .and_then(|r| r.get("mandatory"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut options = vec![ReasoningEffort::Default];
+        if !mandatory {
+            options.push(ReasoningEffort::Off);
+        }
+        options.extend([
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+        ]);
+        return Some(ModelEffortSpec {
+            options,
+            default_effort,
+            supported: true,
+        });
+    }
+
+    if sup_params.is_some_and(|arr| !arr.is_empty()) {
+        return Some(ModelEffortSpec {
+            options: vec![ReasoningEffort::Default],
+            default_effort: None,
+            supported: false,
+        });
+    }
+
+    None
 }
 
 pub fn parse_openai_models(json: &Value) -> Vec<ModelOption> {
@@ -211,11 +383,13 @@ pub fn parse_openai_models(json: &Value) -> Vec<ModelOption> {
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && *s != id)
                         .map(String::from);
+                    let effort_spec = parse_effort_spec(item);
                     Some(ModelOption {
                         id,
                         display_name: name,
                         hint: ctx_hint,
                         is_custom: false,
+                        effort_spec,
                     })
                 })
                 .collect()
@@ -256,6 +430,7 @@ pub fn parse_gemini_models(json: &Value) -> Vec<ModelOption> {
                         display_name,
                         hint,
                         is_custom: false,
+                        effort_spec: None,
                     })
                 })
                 .collect()
@@ -284,6 +459,7 @@ pub fn parse_anthropic_models(json: &Value) -> Vec<ModelOption> {
                         display_name,
                         hint: None,
                         is_custom: false,
+                        effort_spec: None,
                     })
                 })
                 .collect()
@@ -310,6 +486,7 @@ pub fn parse_ollama_models(json: &Value) -> Vec<ModelOption> {
                         display_name: None,
                         hint,
                         is_custom: false,
+                        effort_spec: None,
                     })
                 })
                 .collect()
@@ -367,25 +544,102 @@ mod tests {
     }
 
     #[test]
-    fn merge_orders_custom_then_recommended_then_sorted_live() {
+    fn merge_orders_custom_then_sorted_live_without_presets() {
         let custom = vec![CustomModel {
             name: "My Local".into(),
             id: "my/custom-model".into(),
             provider: Some(ProviderKind::OpenRouter),
         }];
         let live = vec![
-            ModelOption { id: "z-model".into(), display_name: None, hint: Some("64k".into()), is_custom: false },
-            ModelOption { id: "a-model".into(), display_name: None, hint: Some("32k".into()), is_custom: false },
-            ModelOption { id: "nvidia/nemotron-3.5-super-vl:free".into(), display_name: None, hint: Some("1M".into()), is_custom: false },
+            ModelOption { id: "z-model".into(), display_name: None, hint: Some("64k".into()), is_custom: false, effort_spec: None },
+            ModelOption { id: "a-model".into(), display_name: None, hint: Some("32k".into()), is_custom: false, effort_spec: None },
+            ModelOption { id: "nvidia/nemotron-3.5-super-vl:free".into(), display_name: None, hint: Some("1M".into()), is_custom: false, effort_spec: None },
         ];
         let merged = merge_model_lists(ProviderKind::OpenRouter, &custom, live);
+        assert_eq!(merged.len(), 4);
         assert_eq!(merged[0].id, "my/custom-model");
         assert!(merged[0].is_custom);
-        assert_eq!(merged[1].id, "nvidia/nemotron-3.5-super-vl:free");
-        assert!(merged[1].hint.as_deref().unwrap().contains("recommended"));
-        // Rest are alphabetically sorted after presets
-        let a_pos = merged.iter().position(|m| m.id == "a-model").unwrap();
-        let z_pos = merged.iter().position(|m| m.id == "z-model").unwrap();
-        assert!(a_pos < z_pos);
+        assert_eq!(merged[1].id, "a-model");
+        assert_eq!(merged[2].id, "nvidia/nemotron-3.5-super-vl:free");
+        assert_eq!(merged[2].hint.as_deref(), Some("1M"));
+        assert_eq!(merged[3].id, "z-model");
+        assert!(merged.iter().all(|m| {
+            m.hint
+                .as_deref()
+                .map(|h| !h.contains("recommended"))
+                .unwrap_or(true)
+        }));
+
+        let offline = merge_model_lists(ProviderKind::OpenRouter, &custom, Vec::new());
+        assert_eq!(offline.len(), 1);
+        assert_eq!(offline[0].id, "my/custom-model");
+    }
+
+    #[test]
+    fn parses_effort_specs_and_sanitizes_api_keys() {
+        assert_eq!(sanitize_api_key("  sk-or-v1\r\n-abc "), "sk-or-v1-abc");
+
+        // Explicit supported_efforts (GPT-5.6 style)
+        let explicit = parse_effort_spec(&json!({
+            "reasoning": {
+                "mandatory": false,
+                "supported_efforts": ["max", "xhigh", "high", "medium", "low", "none"],
+                "default_effort": "medium"
+            }
+        }))
+        .unwrap();
+        assert!(explicit.supported);
+        assert_eq!(explicit.default_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            explicit.options,
+            vec![
+                ReasoningEffort::Default,
+                ReasoningEffort::Off,
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
+                ReasoningEffort::Max,
+            ]
+        );
+
+        // Mandatory reasoning without max or none
+        let mand = parse_effort_spec(&json!({
+            "reasoning": {
+                "mandatory": true,
+                "supported_efforts": ["xhigh", "high", "medium", "low"],
+                "default_effort": "medium"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            mand.options,
+            vec![
+                ReasoningEffort::Default,
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
+            ]
+        );
+
+        // Nemotron-style: reasoning object without explicit supported_efforts -> includes xhigh, NO max!
+        let nemo = parse_effort_spec(&json!({
+            "reasoning": { "mandatory": false },
+            "supported_parameters": ["reasoning", "tools"]
+        }))
+        .unwrap();
+        assert!(nemo.supported);
+        assert!(!nemo.options.contains(&ReasoningEffort::Max));
+        assert!(nemo.options.contains(&ReasoningEffort::Xhigh));
+        assert!(nemo.options.contains(&ReasoningEffort::Off));
+
+        // Non-reasoning model
+        let plain = parse_effort_spec(&json!({
+            "supported_parameters": ["temperature", "top_p"]
+        }))
+        .unwrap();
+        assert!(!plain.supported);
+        assert_eq!(plain.options, vec![ReasoningEffort::Default]);
     }
 }

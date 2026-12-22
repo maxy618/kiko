@@ -4,7 +4,12 @@ pub mod settings;
 pub mod setup;
 
 use crate::agent::guard::ImpactLevel;
+use crate::config::{format_captured_key, hotkey_badge, matches_hotkey, VoiceConfig, VoiceModelSize};
 use crate::llm::models::ModelOption;
+use crate::voice::{
+    ensure_voice_ready, is_voice_ready, render_equalizer_bars, transcribe_wav, AudioRecorder,
+    DownloadProgress,
+};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     poll, read, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
@@ -29,6 +34,7 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::panic;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::interval;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -352,6 +358,27 @@ enum ActivePanel {
         hint: String,
         allow_back: bool,
     },
+    VoiceDictation {
+        stage: VoiceUiStage,
+    },
+    KeyCapture {
+        status: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum VoiceUiStage {
+    Downloading {
+        label: String,
+        pct: u8,
+        detail: String,
+    },
+    Recording {
+        elapsed_secs: u64,
+        bars: [u8; 12],
+    },
+    Transcribing,
+    Notice(String),
 }
 
 pub struct KikoUi {
@@ -364,6 +391,7 @@ pub struct KikoUi {
     distro_tag: String,
     model_tag: String,
     session_title: Option<String>,
+    scramble_title: bool,
     show_mascot: bool,
     mood: MascotMood,
     tick: usize,
@@ -374,6 +402,7 @@ pub struct KikoUi {
     pub todo_title: Option<String>,
     pub todos: Vec<TodoItem>,
     pub expanded_thinking: bool,
+    voice_cfg: VoiceConfig,
     panel: ActivePanel,
     restored: bool,
 }
@@ -425,6 +454,7 @@ impl KikoUi {
             session_title: query_text
                 .filter(|q| !q.trim().is_empty())
                 .map(|q| compact_fallback_title(&q, 28)),
+            scramble_title: false,
             show_mascot,
             mood: MascotMood::Idle,
             tick: 0,
@@ -435,6 +465,7 @@ impl KikoUi {
             todo_title: None,
             todos: Vec::new(),
             expanded_thinking: false,
+            voice_cfg: VoiceConfig::default(),
             panel: ActivePanel::None,
             restored: true,
         };
@@ -442,14 +473,26 @@ impl KikoUi {
         Ok(ui)
     }
 
+    pub fn set_voice_config(&mut self, cfg: VoiceConfig) {
+        self.voice_cfg = cfg;
+    }
+
     pub fn set_model_tag(&mut self, tag: String) {
         self.model_tag = tag;
+    }
+
+    pub fn set_title_pending(&mut self, pending: bool) {
+        self.scramble_title = pending;
+        if pending {
+            self.session_title = None;
+        }
     }
 
     pub fn set_session_title(&mut self, title: String) {
         let cleaned = fit_single_line(&title, 36);
         if !cleaned.is_empty() {
             self.session_title = Some(cleaned);
+            self.scramble_title = false;
             let _ = self.render();
         }
     }
@@ -1039,6 +1082,8 @@ impl KikoUi {
 
             let mut finished_all: Option<Option<Vec<PollAnswer>>> = None;
             let mut reset_age = false;
+            let mut trigger_voice = false;
+            let v_hotkey = self.voice_cfg.hotkey.clone();
             if let ActivePanel::Poll {
                 questions,
                 current,
@@ -1056,16 +1101,20 @@ impl KikoUi {
                 if total == 0 {
                     commit = Some(PollAnswer::Custom(String::new()));
                 } else if *typing_custom {
-                    match key.code {
-                        KeyCode::Esc => *typing_custom = false,
-                        KeyCode::Enter => {
-                            let val = custom_input.text().trim().to_string();
-                            if !val.is_empty() {
-                                commit = Some(PollAnswer::Custom(val));
+                    if matches_hotkey(&v_hotkey, &key) {
+                        trigger_voice = true;
+                    } else {
+                        match key.code {
+                            KeyCode::Esc => *typing_custom = false,
+                            KeyCode::Enter => {
+                                let val = custom_input.text().trim().to_string();
+                                if !val.is_empty() {
+                                    commit = Some(PollAnswer::Custom(val));
+                                }
                             }
-                        }
-                        _ => {
-                            custom_input.handle_key(&key);
+                            _ => {
+                                custom_input.handle_key(&key);
+                            }
                         }
                     }
                 } else {
@@ -1122,6 +1171,20 @@ impl KikoUi {
                 }
             }
 
+            if trigger_voice {
+                if let Some(txt) = self.run_voice_dictation_overlay().await? {
+                    if let ActivePanel::Poll { custom_input, .. } = &mut self.panel {
+                        custom_input.insert_transcript(&txt);
+                    }
+                }
+            }
+            if trigger_voice {
+                if let Some(txt) = self.run_voice_dictation_overlay().await? {
+                    if let ActivePanel::Poll { custom_input, .. } = &mut self.panel {
+                        custom_input.insert_transcript(&txt);
+                    }
+                }
+            }
             if reset_age {
                 self.selection_age = 0;
             }
@@ -1377,6 +1440,8 @@ impl KikoUi {
             }
 
             let mut result: Option<ConfirmAction> = None;
+            let mut trigger_voice = false;
+            let v_hotkey = self.voice_cfg.hotkey.clone();
             if let ActivePanel::Confirm {
                 command,
                 selected,
@@ -1386,21 +1451,25 @@ impl KikoUi {
             } = &mut self.panel
             {
                 if *editing {
-                    match key.code {
-                        KeyCode::Esc => *editing = false,
-                        KeyCode::Tab => {
-                            if edit_input.is_empty() {
-                                edit_input.set_text(command);
+                    if matches_hotkey(&v_hotkey, &key) {
+                        trigger_voice = true;
+                    } else {
+                        match key.code {
+                            KeyCode::Esc => *editing = false,
+                            KeyCode::Tab => {
+                                if edit_input.is_empty() {
+                                    edit_input.set_text(command);
+                                }
                             }
-                        }
-                        KeyCode::Enter => {
-                            let trimmed = edit_input.text().trim().to_string();
-                            if !trimmed.is_empty() {
-                                result = Some(ConfirmAction::Edit(trimmed));
+                            KeyCode::Enter => {
+                                let trimmed = edit_input.text().trim().to_string();
+                                if !trimmed.is_empty() {
+                                    result = Some(ConfirmAction::Edit(trimmed));
+                                }
                             }
-                        }
-                        _ => {
-                            edit_input.handle_key(&key);
+                            _ => {
+                                edit_input.handle_key(&key);
+                            }
                         }
                     }
                 } else {
@@ -1427,6 +1496,13 @@ impl KikoUi {
                 }
             }
 
+            if trigger_voice {
+                if let Some(txt) = self.run_voice_dictation_overlay().await? {
+                    if let ActivePanel::Confirm { edit_input, .. } = &mut self.panel {
+                        edit_input.insert_transcript(&txt);
+                    }
+                }
+            }
             if let Some(action) = result {
                 self.panel = ActivePanel::None;
                 self.render()?;
@@ -1499,42 +1575,55 @@ impl KikoUi {
             }
 
             let mut done: Option<Option<String>> = None;
+            let mut trigger_voice = false;
+            let v_hotkey = self.voice_cfg.hotkey.clone();
             if let ActivePanel::FollowUp {
                 summary_scroll,
                 input,
                 ..
             } = &mut self.panel
             {
-                match key.code {
-                    KeyCode::Up => {
-                        *summary_scroll = summary_scroll.saturating_sub(1);
-                    }
-                    KeyCode::Down => {
-                        *summary_scroll = summary_scroll.saturating_add(1);
-                    }
-                    KeyCode::PageUp => {
-                        *summary_scroll = summary_scroll.saturating_sub(4);
-                    }
-                    KeyCode::PageDown => {
-                        *summary_scroll = summary_scroll.saturating_add(4);
-                    }
-                    KeyCode::Esc if input.is_empty() => {
-                        done = Some(None);
-                    }
-                    KeyCode::Enter => {
-                        let trimmed = input.text().trim().to_string();
-                        if trimmed.is_empty() {
-                            done = Some(None);
-                        } else {
-                            done = Some(Some(trimmed));
+                if matches_hotkey(&v_hotkey, &key) {
+                    trigger_voice = true;
+                } else {
+                    match key.code {
+                        KeyCode::Up => {
+                            *summary_scroll = summary_scroll.saturating_sub(1);
                         }
-                    }
-                    _ => {
-                        input.handle_key(&key);
+                        KeyCode::Down => {
+                            *summary_scroll = summary_scroll.saturating_add(1);
+                        }
+                        KeyCode::PageUp => {
+                            *summary_scroll = summary_scroll.saturating_sub(4);
+                        }
+                        KeyCode::PageDown => {
+                            *summary_scroll = summary_scroll.saturating_add(4);
+                        }
+                        KeyCode::Esc if input.is_empty() => {
+                            done = Some(None);
+                        }
+                        KeyCode::Enter => {
+                            let trimmed = input.text().trim().to_string();
+                            if trimmed.is_empty() {
+                                done = Some(None);
+                            } else {
+                                done = Some(Some(trimmed));
+                            }
+                        }
+                        _ => {
+                            input.handle_key(&key);
+                        }
                     }
                 }
             }
 
+            if trigger_voice {
+                if let Some(txt) = self.run_voice_dictation_overlay().await? {
+                    if let ActivePanel::FollowUp { input, .. } = &mut self.panel {
+                        input.insert_transcript(&txt);
+                    }
+                }
+            }
             if let Some(res) = done {
                 self.panel = ActivePanel::None;
                 self.render()?;
@@ -1621,6 +1710,290 @@ impl KikoUi {
         }
     }
 
+    /// Captures a custom key combination (`Ctrl+<key>`, `Alt+<key>`, or `F1-F12`).
+    pub async fn capture_hotkey_overlay(&mut self) -> UiResult<Option<String>> {
+        let saved_panel = self.panel.clone();
+        let saved_mood = self.mood;
+        self.mood = MascotMood::Asking;
+        self.panel = ActivePanel::KeyCapture { status: None };
+        self.render()?;
+
+        loop {
+            let Some(ev) = poll_event_wait(TICK_MS) else {
+                self.tick = self.tick.wrapping_add(1);
+                let _ = self.render();
+                continue;
+            };
+            let Event::Key(key) = ev else {
+                if matches!(ev, Event::Resize(_, _)) {
+                    let _ = self.render();
+                }
+                continue;
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if is_ctrl(&key, 'c') {
+                self.cancel_and_restore();
+                return Err(UiError::Cancelled);
+            }
+            if key.code == KeyCode::Esc {
+                self.panel = saved_panel;
+                self.mood = saved_mood;
+                self.render()?;
+                return Ok(None);
+            }
+            if let Some(spec) = format_captured_key(&key) {
+                self.panel = saved_panel;
+                self.mood = saved_mood;
+                self.render()?;
+                return Ok(Some(spec));
+            }
+            self.panel = ActivePanel::KeyCapture {
+                status: Some("use Ctrl+<letter>, Alt+<letter>, or F1-F12".to_string()),
+            };
+            self.render()?;
+        }
+    }
+
+    /// Downloads the Whisper engine + selected model with a live in-frame progress bar.
+    pub async fn download_voice_model_overlay(&mut self, size: VoiceModelSize) -> UiResult<bool> {
+        let saved_panel = self.panel.clone();
+        let saved_mood = self.mood;
+        let progress = DownloadProgress::new(size.display_name());
+        let p_clone = Arc::clone(&progress);
+        let task = tokio::spawn(async move { ensure_voice_ready(size, p_clone).await });
+        self.mood = MascotMood::Working;
+
+        loop {
+            let (stage, dl, tot, pct) = progress.snapshot();
+            let dl_mb = dl as f64 / (1024.0 * 1024.0);
+            let tot_mb = tot as f64 / (1024.0 * 1024.0);
+            let detail = if tot > 0 {
+                format!("{dl_mb:.0}/{tot_mb:.0} MB")
+            } else {
+                format!("{dl_mb:.1} MB")
+            };
+            self.panel = ActivePanel::VoiceDictation {
+                stage: VoiceUiStage::Downloading {
+                    label: stage,
+                    pct,
+                    detail,
+                },
+            };
+            self.render()?;
+
+            if task.is_finished() {
+                let ok = match task.await {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(e)) => {
+                        self.show_voice_notice(format!("download failed: {e}")).await?;
+                        false
+                    }
+                    Err(_) => false,
+                };
+                self.panel = saved_panel;
+                self.mood = saved_mood;
+                self.render()?;
+                return Ok(ok);
+            }
+
+            if let Some(ev) = poll_event_wait(TICK_MS) {
+                if let Event::Key(key) = ev {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    if is_ctrl(&key, 'c') {
+                        task.abort();
+                        self.cancel_and_restore();
+                        return Err(UiError::Cancelled);
+                    }
+                    if key.code == KeyCode::Esc {
+                        task.abort();
+                        self.panel = saved_panel;
+                        self.mood = saved_mood;
+                        self.render()?;
+                        return Ok(false);
+                    }
+                }
+            }
+            self.tick = self.tick.wrapping_add(1);
+        }
+    }
+
+    async fn show_voice_notice(&mut self, msg: String) -> UiResult<()> {
+        self.mood = MascotMood::Error;
+        self.panel = ActivePanel::VoiceDictation {
+            stage: VoiceUiStage::Notice(msg),
+        };
+        self.render()?;
+        let until = Instant::now() + Duration::from_millis(1600);
+        while Instant::now() < until {
+            if let Some(ev) = poll_event_wait(TICK_MS) {
+                if let Event::Key(key) = ev {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    if is_ctrl(&key, 'c') {
+                        self.cancel_and_restore();
+                        return Err(UiError::Cancelled);
+                    }
+                    break;
+                }
+            }
+            self.tick = self.tick.wrapping_add(1);
+            let _ = self.render();
+        }
+        Ok(())
+    }
+
+    /// Reusable in-frame voice dictation overlay used by FollowUp, Confirm Edit, and Poll Custom inputs.
+    pub async fn run_voice_dictation_overlay(&mut self) -> UiResult<Option<String>> {
+        let saved_panel = self.panel.clone();
+        let saved_mood = self.mood;
+        let model_size = self.voice_cfg.model;
+        let v_hotkey = self.voice_cfg.hotkey.clone();
+
+        if !is_voice_ready(model_size) {
+            let ok = self.download_voice_model_overlay(model_size).await?;
+            if !ok {
+                self.panel = saved_panel;
+                self.mood = saved_mood;
+                self.render()?;
+                return Ok(None);
+            }
+        }
+
+        let recorder = match AudioRecorder::start() {
+            Ok(r) => r,
+            Err(e) => {
+                self.show_voice_notice(e.to_string()).await?;
+                self.panel = saved_panel;
+                self.mood = saved_mood;
+                self.render()?;
+                return Ok(None);
+            }
+        };
+
+        let started = Instant::now();
+        self.mood = MascotMood::Listening;
+        let mut active_rec = Some(recorder);
+
+        let wav_path = loop {
+            let bars = active_rec
+                .as_ref()
+                .map(AudioRecorder::equalizer_bars)
+                .unwrap_or([0u8; 12]);
+            self.panel = ActivePanel::VoiceDictation {
+                stage: VoiceUiStage::Recording {
+                    elapsed_secs: started.elapsed().as_secs(),
+                    bars,
+                },
+            };
+            self.render()?;
+
+            if let Some(ev) = poll_event_wait(TICK_MS) {
+                if let Event::Key(key) = ev {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    if is_ctrl(&key, 'c') {
+                        if let Some(r) = active_rec.take() {
+                            r.cancel();
+                        }
+                        self.cancel_and_restore();
+                        return Err(UiError::Cancelled);
+                    }
+                    if key.code == KeyCode::Esc {
+                        if let Some(r) = active_rec.take() {
+                            r.cancel();
+                        }
+                        self.panel = saved_panel;
+                        self.mood = saved_mood;
+                        self.render()?;
+                        return Ok(None);
+                    }
+                    if key.code == KeyCode::Enter || matches_hotkey(&v_hotkey, &key) {
+                        if let Some(r) = active_rec.take() {
+                            match r.stop_and_write_wav() {
+                                Ok((p, _)) => break p,
+                                Err(e) => {
+                                    self.show_voice_notice(e.to_string()).await?;
+                                    self.panel = saved_panel;
+                                    self.mood = saved_mood;
+                                    self.render()?;
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.tick = self.tick.wrapping_add(1);
+        };
+
+        let eng = if crate::voice::engine_path().is_file() {
+            Some(crate::voice::engine_path())
+        } else {
+            None
+        };
+        let mdl = crate::voice::model_path(model_size);
+        let task =
+            tokio::spawn(async move { transcribe_wav(eng.as_deref(), &mdl, &wav_path).await });
+        self.mood = MascotMood::Thinking;
+        self.panel = ActivePanel::VoiceDictation {
+            stage: VoiceUiStage::Transcribing,
+        };
+        self.render()?;
+
+        loop {
+            if task.is_finished() {
+                let out = match task.await {
+                    Ok(Ok(txt)) => {
+                        if txt.is_empty() {
+                            self.show_voice_notice("no speech detected".to_string())
+                                .await?;
+                            None
+                        } else {
+                            Some(txt)
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        self.show_voice_notice(format!("voice: {e}")).await?;
+                        None
+                    }
+                    Err(_) => None,
+                };
+                self.panel = saved_panel;
+                self.mood = saved_mood;
+                self.render()?;
+                return Ok(out);
+            }
+
+            if let Some(ev) = poll_event_wait(TICK_MS) {
+                if let Event::Key(key) = ev {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    if is_ctrl(&key, 'c') {
+                        task.abort();
+                        self.cancel_and_restore();
+                        return Err(UiError::Cancelled);
+                    }
+                    if key.code == KeyCode::Esc {
+                        task.abort();
+                        self.panel = saved_panel;
+                        self.mood = saved_mood;
+                        self.render()?;
+                        return Ok(None);
+                    }
+                }
+            }
+            self.tick = self.tick.wrapping_add(1);
+            let _ = self.render();
+        }
+    }
+
     pub fn run_native_command(&mut self, cmd: &str) -> UiResult<i32> {
         let anchor_y = self.anchor_y;
         let _ = self.terminal.take();
@@ -1669,6 +2042,7 @@ impl KikoUi {
         let distro = self.distro_tag.clone();
         let model = self.model_tag.clone();
         let session_title = self.session_title.clone();
+        let scramble_title = self.scramble_title;
         let show_mascot = self.show_mascot;
         let mood = self.mood;
         let tick = self.tick;
@@ -1678,6 +2052,7 @@ impl KikoUi {
         let steps = self.steps.clone();
         let todos = self.todos.clone();
         let expanded = self.expanded_thinking;
+        let voice_badge = hotkey_badge(&self.voice_cfg.hotkey);
         let panel = self.panel.clone();
 
         term.draw(|frame| {
@@ -1766,11 +2141,19 @@ impl KikoUi {
                 if let Some(t) = &session_title {
                     let t_avail = header_w.saturating_sub(h_used + right_reserve + 3);
                     if t_avail >= 4 {
-                        let t_fit = fit_single_line(t, t_avail);
-                        let t_w = t_fit.width();
+                        let t_shown = render_scrolling_header_text(t, t_avail, tick);
+                        let t_w = t_shown.width();
                         h_spans.push(Span::styled(" › ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
-                        h_spans.push(Span::styled(t_fit, Style::default().fg(TEXT_MUTED)));
+                        h_spans.push(Span::styled(t_shown, Style::default().fg(TEXT_MUTED)));
                         h_used += 3 + t_w;
+                    }
+                } else if scramble_title {
+                    let t_avail = header_w.saturating_sub(h_used + right_reserve + 3);
+                    if t_avail >= 6 {
+                        let sw = t_avail.min(12);
+                        h_spans.push(Span::styled(" › ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
+                        h_spans.extend(render_scramble_title(tick, seed, sw));
+                        h_used += 3 + sw;
                     }
                 }
 
@@ -1842,6 +2225,8 @@ impl KikoUi {
                     | ActivePanel::Confirm { .. }
                     | ActivePanel::FollowUp { .. }
                     | ActivePanel::TextInput { .. }
+                    | ActivePanel::VoiceDictation { .. }
+                    | ActivePanel::KeyCapture { .. }
             );
             let spinner = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
 
@@ -2051,7 +2436,10 @@ impl KikoUi {
 
                     let ok_lbl = if *current + 1 < q_total { "next" } else { "ok" };
                     if *typing_custom {
-                        render_keycap_footer(&[("⏎", ok_lbl), ("esc", "back"), ("^c", "exit")], left_w)
+                        render_keycap_footer(
+                            &[("⏎", ok_lbl), (voice_badge.as_str(), "voice"), ("esc", "back"), ("^c", "exit")],
+                            left_w,
+                        )
                     } else {
                         let mut caps = vec![("↑↓", "pick"), ("⏎", ok_lbl)];
                         if *current > 0 || *allow_back {
@@ -2064,7 +2452,7 @@ impl KikoUi {
                     }
                 }
                 ActivePanel::ModelPicker(state) => {
-                    let live_tag = if state.fetched_live { "live" } else { "presets" };
+                    let live_tag = if state.fetched_live { "live" } else { "offline" };
                     let count_pill = format!(
                         " {}/{} {live_tag} ",
                         state.filtered_indices.len(),
@@ -2302,7 +2690,7 @@ impl KikoUi {
                             ));
                         }
                         render_keycap_footer(
-                            &[("⏎", "send"), ("tab", "cmd"), ("esc", "back"), ("^c", "exit")],
+                            &[("⏎", "send"), (voice_badge.as_str(), "voice"), ("tab", "cmd"), ("esc", "back"), ("^c", "exit")],
                             left_w,
                         )
                     } else {
@@ -2494,6 +2882,7 @@ impl KikoUi {
                     if is_scrollable {
                         caps.push(("↑↓", "scroll"));
                     }
+                    caps.push((voice_badge.as_str(), "voice"));
                     if has_trace {
                         caps.push(("^o", if expanded { "hide" } else { "trace" }));
                     }
@@ -2527,11 +2916,16 @@ impl KikoUi {
                             input.clone()
                         };
                         let pref = format!("{prompt_label} ");
+                        let ph = if *masked && title.to_lowercase().contains("password") {
+                            "enter password..."
+                        } else {
+                            "type here..."
+                        };
                         lines.push(render_scrolling_input_row(
                             &shown_input,
                             &pref,
                             ACCENT,
-                            "type here...",
+                            ph,
                             left_w,
                             tick,
                             SURFACE_ACTIVE,
@@ -2548,6 +2942,100 @@ impl KikoUi {
                     } else {
                         render_keycap_footer(&[("⏎", "ok"), ("^c", "exit")], left_w)
                     }
+                }
+                ActivePanel::VoiceDictation { stage } => {
+                    let rose = Color::Rgb(244, 114, 182);
+                    let rose_bg = Color::Rgb(46, 22, 36);
+                    let rose_pill_bg = Color::Rgb(78, 28, 52);
+                    match stage {
+                        VoiceUiStage::Downloading { label, pct, detail } => {
+                            let filled = (*pct as usize * 18) / 100;
+                            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(18 - filled));
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    format!(" ↓ {label} "),
+                                    Style::default().fg(Color::Rgb(255, 241, 242)).bg(rose_pill_bg).add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(" "),
+                                Span::styled(format!("{pct}%"), Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD)),
+                            ]));
+                            if lines.len() < body_h {
+                                lines.push(Line::default());
+                            }
+                            if lines.len() < body_h {
+                                lines.push(Line::from(vec![
+                                    Span::styled(bar, Style::default().fg(rose)),
+                                    Span::styled(format!("  {detail}"), Style::default().fg(TEXT_MUTED)),
+                                ]));
+                            }
+                            render_keycap_footer(&[("esc", "cancel"), ("^c", "exit")], left_w)
+                        }
+                        VoiceUiStage::Recording { elapsed_secs, bars } => {
+                            let dot = if (tick / 4) % 2 == 0 { "●" } else { "○" };
+                            let eq = render_equalizer_bars(bars, tick);
+                            let time_str = format!("{}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
+                            lines.push(pad_card_line(
+                                vec![
+                                    Span::styled("▌ ", Style::default().fg(rose).bg(rose_bg)),
+                                    Span::styled(
+                                        format!(" {dot} rec {time_str} "),
+                                        Style::default().fg(Color::Rgb(255, 241, 242)).bg(rose_pill_bg).add_modifier(Modifier::BOLD),
+                                    ),
+                                    Span::styled("  speak now", Style::default().fg(TEXT_MUTED).bg(rose_bg)),
+                                ],
+                                left_w,
+                                rose_bg,
+                            ));
+                            if lines.len() < body_h {
+                                lines.push(pad_card_line(
+                                    vec![
+                                        Span::styled("▌ ", Style::default().fg(rose).bg(rose_bg)),
+                                        Span::styled(eq, Style::default().fg(rose).bg(rose_bg).add_modifier(Modifier::BOLD)),
+                                    ],
+                                    left_w,
+                                    rose_bg,
+                                ));
+                            }
+                            render_keycap_footer(
+                                &[("⏎", "stop"), (voice_badge.as_str(), "stop"), ("esc", "cancel")],
+                                left_w,
+                            )
+                        }
+                        VoiceUiStage::Transcribing => {
+                            lines.push(Line::from(vec![
+                                Span::styled(format!("{spinner} "), Style::default().fg(ACCENT)),
+                                Span::styled("transcribing voice...", Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD)),
+                            ]));
+                            render_keycap_footer(&[("esc", "cancel"), ("^c", "exit")], left_w)
+                        }
+                        VoiceUiStage::Notice(msg) => {
+                            lines.push(Line::from(vec![
+                                Span::styled(" voice ", Style::default().fg(Color::Rgb(255, 241, 242)).bg(rose_pill_bg).add_modifier(Modifier::BOLD)),
+                                Span::raw(" "),
+                                Span::styled(fit_single_line(msg, left_w.saturating_sub(8)), Style::default().fg(TEXT_BRIGHT)),
+                            ]));
+                            render_keycap_footer(&[("⏎", "ok")], left_w)
+                        }
+                    }
+                }
+                ActivePanel::KeyCapture { status } => {
+                    lines.push(Line::from(Span::styled(
+                        "Press new voice hotkey",
+                        Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
+                    )));
+                    if lines.len() < body_h {
+                        lines.push(Line::default());
+                    }
+                    if lines.len() < body_h {
+                        let msg = status
+                            .as_deref()
+                            .unwrap_or("Ctrl+<letter>, Alt+<letter>, or F1-F12");
+                        lines.push(Line::from(Span::styled(
+                            fit_single_line(msg, left_w),
+                            Style::default().fg(if status.is_some() { AMBER } else { TEXT_MUTED }),
+                        )));
+                    }
+                    render_keycap_footer(&[("esc", "back"), ("^c", "exit")], left_w)
                 }
                 }
             };
@@ -2628,6 +3116,63 @@ fn render_hairline(width: usize) -> Line<'static> {
         "─".repeat(width),
         Style::default().fg(DIVIDER_COLOR),
     ))
+}
+
+/// Renders a sleek cycling random-character placeholder while waiting for the LLM's turn-1 title.
+fn render_scramble_title(tick: usize, seed: usize, width: usize) -> Vec<Span<'static>> {
+    const GLYPHS: &[char] = &[
+        'a', 'c', 'e', 'k', 'm', 'n', 'o', 'r', 's', 't', 'x', 'z', '0', '1', '7', '░', '▒', '·',
+    ];
+    let n = width.clamp(6, 12);
+    let step = tick / 2;
+    let crest = (step % (n + 4)) as isize;
+    (0..n)
+        .map(|i| {
+            let mut h = seed
+                .wrapping_add(step.wrapping_mul(31))
+                .wrapping_add(i.wrapping_mul(17));
+            h ^= h << 13;
+            h ^= h >> 7;
+            let ch = GLYPHS[h % GLYPHS.len()];
+            let dist = (i as isize - crest).abs();
+            let col = match dist {
+                0 => ACCENT_SOFT,
+                1 => TEXT_MUTED,
+                _ => TEXT_DIM,
+            };
+            Span::styled(ch.to_string(), Style::default().fg(col))
+        })
+        .collect()
+}
+
+/// Renders a header title, seamlessly looping when longer than `max_w`.
+fn render_scrolling_header_text(text: &str, max_w: usize, tick: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    if text.width() <= max_w {
+        return text.to_string();
+    }
+    let track: Vec<char> = format!("{text}   ·   ").chars().collect();
+    let len = track.len();
+    let offset = (tick / 2) % len;
+    let mut win = String::with_capacity(max_w + 4);
+    let mut used = 0usize;
+    let mut idx = offset;
+    for _ in 0..len {
+        let ch = track[idx];
+        let cw = ch.width().unwrap_or(1);
+        if used + cw > max_w {
+            break;
+        }
+        win.push(ch);
+        used += cw;
+        idx = (idx + 1) % len;
+    }
+    if used < max_w {
+        win.push_str(&" ".repeat(max_w - used));
+    }
+    win
 }
 
 /// Renders the model name inside a fixed-width pill box, continuously scrolling long names.
@@ -3595,8 +4140,8 @@ mod tests {
     #[test]
     fn model_picker_starts_on_first_model_and_up_reaches_add_custom() {
         let models = vec![
-            ModelOption { id: "google/gemini-3.8-flash".into(), display_name: Some("Gemini 3.8 Flash".into()), hint: Some("recommended".into()), is_custom: false },
-            ModelOption { id: "anthropic/claude-sonnet-4.6".into(), display_name: Some("Claude Sonnet 4.6".into()), hint: Some("200k".into()), is_custom: false },
+            ModelOption { id: "google/gemini-3.8-flash".into(), display_name: Some("Gemini 3.8 Flash".into()), hint: Some("1M".into()), is_custom: false, effort_spec: None },
+            ModelOption { id: "anthropic/claude-sonnet-4.6".into(), display_name: Some("Claude Sonnet 4.6".into()), hint: Some("200k".into()), is_custom: false, effort_spec: None },
         ];
         let mut st = ModelPickerState::new(models, "google/gemini-3.8-flash".into(), true);
         assert_eq!(st.cursor, 1);
@@ -3821,5 +4366,31 @@ mod tests {
         assert_eq!(h4, 16);
         assert_eq!(a4, 2);
         assert!(a4 + h4 <= 30);
+    }
+
+    #[test]
+    fn scramble_title_has_exact_width_and_animates() {
+        let s0: String = render_scramble_title(0, 42, 10)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        let s1: String = render_scramble_title(4, 42, 10)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(s0.chars().count(), 10);
+        assert_eq!(s1.chars().count(), 10);
+        assert_ne!(s0, s1);
+    }
+
+    #[test]
+    fn scrolling_session_title_loops_when_overflowing() {
+        assert_eq!(render_scrolling_header_text("cpu check", 20, 0), "cpu check");
+        let long = "inspect and extract mods archive safely";
+        let f0 = render_scrolling_header_text(long, 16, 0);
+        let f1 = render_scrolling_header_text(long, 16, 6);
+        assert_eq!(f0.width(), 16);
+        assert_eq!(f1.width(), 16);
+        assert_ne!(f0, f1);
     }
 }

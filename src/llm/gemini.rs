@@ -47,10 +47,11 @@ fn apply_reasoning_effort(body: &mut Value, effort: ReasoningEffort) {
     let budget = match effort {
         ReasoningEffort::Default => return,
         ReasoningEffort::Off => 0,
+        ReasoningEffort::Minimal => 512,
         ReasoningEffort::Low => 1024,
         ReasoningEffort::Medium => 8192,
         ReasoningEffort::High => 24576,
-        ReasoningEffort::Max => 32768,
+        ReasoningEffort::Xhigh | ReasoningEffort::Max => 32768,
     };
     body["generationConfig"]["thinkingConfig"] = json!({ "thinkingBudget": budget });
 }

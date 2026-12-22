@@ -1,6 +1,6 @@
 use super::settings::{change_provider_interactive, change_search_interactive, pick_model_interactive};
 use super::{KikoUi, UiResult};
-use crate::config::{Config, ProviderKind, ReasoningEffort, SearchConfig, UiConfig};
+use crate::config::{Config, ProviderKind, ReasoningEffort, SearchConfig, UiConfig, VoiceConfig};
 use crate::sysprobe::SystemProfile;
 
 pub async fn run_setup_wizard(profile: &SystemProfile) -> UiResult<Config> {
@@ -12,6 +12,7 @@ pub async fn run_setup_wizard(profile: &SystemProfile) -> UiResult<Config> {
         base_url: None,
         custom_models: Vec::new(),
         search: SearchConfig::default(),
+        voice: VoiceConfig::default(),
         ui: UiConfig::default(),
     };
 

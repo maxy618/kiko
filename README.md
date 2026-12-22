@@ -4,8 +4,8 @@
 
 Linux terminal assistant written in Rust. Reads your distro, kernel, GPU, and package managers from `/etc` and `/proc`, checks your system before changing anything, and asks before running commands.
 
-- `3.8 MB` stripped binary (`libc` + `libgcc_s` only, no runtime)
-- `~1,366` tokens total prompt and tool schemas (`~603` system + `~763` tools)
+- `3.9 MB` stripped binary (`libc` + `libgcc_s` only, no runtime)
+- `~1,513` tokens total prompt and tool schemas (`~737` system + `~776` tools)
 - No daemon, no telemetry
 
 ## Install
@@ -13,6 +13,8 @@ Linux terminal assistant written in Rust. Reads your distro, kernel, GPU, and pa
 ```sh
 curl -fsSL https://raw.githubusercontent.com/maxy618/kiko/main/install.sh | sh
 ```
+
+The installer places `kiko` in `~/.local/bin`, adds it to your shell `PATH` (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, or `~/.profile`), and launches `kiko setup` on first install. Pass `--no-modify-path`, `--no-setup`, or `--from-source` to customize.
 
 Or build from source:
 
@@ -49,7 +51,7 @@ Settings and model picker:
 kiko                         # open prompt bar
 kiko settings                # change model, effort, provider, search, mascot
 kiko model                   # open model picker
-kiko --effort medium         # override effort (default, off, low, medium, high, max)
+kiko --effort xhigh           # override effort (default, none, minimal, low, medium, high, xhigh, max)
 kiko -m provider/model       # override model for one run
 kiko --no-mascot             # hide animation
 kiko info                    # show host profile, prompt size, log dir
@@ -57,7 +59,7 @@ kiko config                  # show active config (API key masked)
 kiko update                  # check GitHub releases and update
 ```
 
-Shortcuts inside the prompt bar: `Ctrl+P` or `/settings` opens settings, `/model` opens the model picker. Long or multiline pastes collapse to a character-count badge while sending the full text.
+Shortcuts inside the prompt bar: `Ctrl+P` or `/settings` opens settings, `/model` opens the model picker, and `Done` returns to the prompt bar. `Ctrl+U` starts local voice dictation in any input field (rebindable in `kiko settings` under `Voice`). Long or multiline pastes collapse to a character-count badge while sending the full text.
 
 Shortcuts inside a session:
 - `Ctrl+O` toggles the step trace.
@@ -71,9 +73,12 @@ Shortcuts inside a session:
 - Plans multi-step tasks with a numbered checklist while handling quick checks directly.
 - Inspects files, archives, and paths before modifying them, and flags mismatches before running commands.
 - Asks arrow-key polls when multiple install methods or fixes exist, and waits for confirmation on state changes.
-- Captures non-interactive output inside the card so tools like `unzip` do not flood your terminal. Drops to a raw TTY only for `sudo` and interactive programs.
+- Generates a short session title on the first model response without extra API calls.
+- Prompts for `sudo` passwords inside the card, caches credentials via `sudo -v` for the active session, and captures non-interactive command output so tools like `unzip` or package managers do not corrupt your terminal. Drops to a raw TTY for editors, `ssh`, and interactive programs.
+- Runs optional local CPU voice dictation with `whisperfile` (`small` 56 MB, `medium` 181 MB default, `large` 547 MB multilingual Whisper models) downloaded on demand to `~/.local/share/kiko/voice/`. Records via `pw-record`, `parecord`, or `arecord` and skips empty silence.
 - Retries network failures, `429`, and `5xx` responses with exponential backoff.
-- Sets per-provider reasoning effort (`default`, `off`, `low`, `medium`, `high`, `max`) and drops the parameter if a model rejects it.
+- Queries live models directly from your provider (no hardcoded presets) with search and custom model entry at the top. On Termux/Android, `install.sh` builds natively against bionic DNS.
+- Fetches supported reasoning effort levels per model from the provider (`default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and drops the parameter if a model rejects it.
 - Trims large shell and web outputs by keyword relevance to fit free-tier context limits.
 - Searches DuckDuckGo, Flathub, and ArchWiki out of the box (optional Tavily, Brave, or SearXNG).
 - Rotates session logs in `~/.local/state/kiko/logs` (50 files, 14 days, 5 MB cap).

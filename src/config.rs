@@ -36,7 +36,6 @@ pub struct ProviderPreset {
     pub short_desc: &'static str,
     pub api_style: ApiStyle,
     pub default_base_url: &'static str,
-    pub default_models: &'static [&'static str],
     pub env_var: &'static str,
     pub needs_key: bool,
     pub key_hint: &'static str,
@@ -49,7 +48,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "free tier in AI Studio · fast & native tools",
         api_style: ApiStyle::GeminiNative,
         default_base_url: "https://generativelanguage.googleapis.com/v1beta",
-        default_models: &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"],
         env_var: "GEMINI_API_KEY",
         needs_key: true,
         key_hint: "aistudio.google.com/apikey",
@@ -60,12 +58,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "one key for all models · optional :online search",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://openrouter.ai/api/v1",
-        default_models: &[
-            "nvidia/nemotron-3.5-super-vl:free",
-            "google/gemini-2.5-flash",
-            "anthropic/claude-sonnet-4",
-            "openai/gpt-4.1-mini",
-        ],
         env_var: "OPENROUTER_API_KEY",
         needs_key: true,
         key_hint: "openrouter.ai/keys",
@@ -76,11 +68,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "fast inference for terminal use",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.groq.com/openai/v1",
-        default_models: &[
-            "llama-3.3-70b-versatile",
-            "qwen/qwen3-32b",
-            "meta-llama/llama-4-scout-17b-16e-instruct",
-        ],
         env_var: "GROQ_API_KEY",
         needs_key: true,
         key_hint: "console.groq.com/keys",
@@ -91,7 +78,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "GPT-4.1 / o4-mini standard API",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.openai.com/v1",
-        default_models: &["gpt-4.1-mini", "gpt-4.1", "o4-mini"],
         env_var: "OPENAI_API_KEY",
         needs_key: true,
         key_hint: "platform.openai.com/api-keys",
@@ -102,7 +88,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "Claude · best-in-class Linux & tool reasoning",
         api_style: ApiStyle::AnthropicNative,
         default_base_url: "https://api.anthropic.com/v1",
-        default_models: &["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"],
         env_var: "ANTHROPIC_API_KEY",
         needs_key: true,
         key_hint: "console.anthropic.com/settings/keys",
@@ -113,7 +98,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "very cheap & strong reasoning",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.deepseek.com/v1",
-        default_models: &["deepseek-chat", "deepseek-reasoner"],
         env_var: "DEEPSEEK_API_KEY",
         needs_key: true,
         key_hint: "platform.deepseek.com/api_keys",
@@ -124,7 +108,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "fast European models + free experiment tier",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.mistral.ai/v1",
-        default_models: &["mistral-small-latest", "mistral-large-latest"],
         env_var: "MISTRAL_API_KEY",
         needs_key: true,
         key_hint: "console.mistral.ai/api-keys",
@@ -135,7 +118,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "Grok models via OpenAI-compatible API",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.x.ai/v1",
-        default_models: &["grok-3-mini", "grok-3"],
         env_var: "XAI_API_KEY",
         needs_key: true,
         key_hint: "console.x.ai",
@@ -146,7 +128,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "fast wafer-scale open models",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.cerebras.ai/v1",
-        default_models: &["llama-3.3-70b", "qwen-3-32b"],
         env_var: "CEREBRAS_API_KEY",
         needs_key: true,
         key_hint: "cloud.cerebras.ai",
@@ -157,10 +138,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "open-weight models at scale",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.together.xyz/v1",
-        default_models: &[
-            "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-            "Qwen/Qwen2.5-72B-Instruct-Turbo",
-        ],
         env_var: "TOGETHER_API_KEY",
         needs_key: true,
         key_hint: "api.together.ai/settings/api-keys",
@@ -171,7 +148,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "100% local & private · no API key needed",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "http://localhost:11434/v1",
-        default_models: &["qwen2.5:7b", "llama3.2:latest", "qwen3:8b"],
         env_var: "OLLAMA_API_KEY",
         needs_key: false,
         key_hint: "local server (ollama serve)",
@@ -182,7 +158,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "local OpenAI-compatible server on :1234",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "http://localhost:1234/v1",
-        default_models: &["local-model"],
         env_var: "LMSTUDIO_API_KEY",
         needs_key: false,
         key_hint: "local server (LM Studio)",
@@ -193,7 +168,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         short_desc: "any custom base URL + model + optional key",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "http://localhost:8000/v1",
-        default_models: &["default"],
         env_var: "KIKO_API_KEY",
         needs_key: false,
         key_hint: "any OpenAI /v1 endpoint",
@@ -291,31 +265,40 @@ pub struct CustomModel {
 pub enum ReasoningEffort {
     #[default]
     Default,
+    #[serde(alias = "none")]
     Off,
+    Minimal,
     Low,
     Medium,
     High,
+    Xhigh,
     Max,
 }
 
 impl ReasoningEffort {
-    pub const ALL: &'static [ReasoningEffort] = &[
-        ReasoningEffort::Default,
-        ReasoningEffort::Off,
-        ReasoningEffort::Low,
-        ReasoningEffort::Medium,
-        ReasoningEffort::High,
-        ReasoningEffort::Max,
-    ];
-
     pub fn display_name(self) -> &'static str {
         match self {
             ReasoningEffort::Default => "default",
-            ReasoningEffort::Off => "off",
+            ReasoningEffort::Off => "none",
+            ReasoningEffort::Minimal => "minimal",
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
+            ReasoningEffort::Xhigh => "xhigh",
             ReasoningEffort::Max => "max",
+        }
+    }
+
+    pub fn api_value(self) -> Option<&'static str> {
+        match self {
+            ReasoningEffort::Default => None,
+            ReasoningEffort::Off => Some("none"),
+            ReasoningEffort::Minimal => Some("minimal"),
+            ReasoningEffort::Low => Some("low"),
+            ReasoningEffort::Medium => Some("medium"),
+            ReasoningEffort::High => Some("high"),
+            ReasoningEffort::Xhigh => Some("xhigh"),
+            ReasoningEffort::Max => Some("max"),
         }
     }
 
@@ -323,9 +306,11 @@ impl ReasoningEffort {
         match self {
             ReasoningEffort::Default => "provider decides",
             ReasoningEffort::Off => "disable thinking",
+            ReasoningEffort::Minimal => "minimal reasoning",
             ReasoningEffort::Low => "fast · light reasoning",
             ReasoningEffort::Medium => "balanced depth",
             ReasoningEffort::High => "deep reasoning",
+            ReasoningEffort::Xhigh => "extra-high reasoning",
             ReasoningEffort::Max => "maximum reasoning budget",
         }
     }
@@ -334,13 +319,172 @@ impl ReasoningEffort {
         match s.trim().to_lowercase().as_str() {
             "default" | "auto" => Some(ReasoningEffort::Default),
             "off" | "none" | "disabled" => Some(ReasoningEffort::Off),
-            "low" | "minimal" => Some(ReasoningEffort::Low),
+            "minimal" | "min" => Some(ReasoningEffort::Minimal),
+            "low" => Some(ReasoningEffort::Low),
             "medium" | "med" => Some(ReasoningEffort::Medium),
             "high" => Some(ReasoningEffort::High),
-            "max" | "xhigh" => Some(ReasoningEffort::Max),
+            "xhigh" | "x-high" => Some(ReasoningEffort::Xhigh),
+            "max" => Some(ReasoningEffort::Max),
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceModelSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl VoiceModelSize {
+    pub const ALL: &'static [VoiceModelSize] = &[
+        VoiceModelSize::Small,
+        VoiceModelSize::Medium,
+        VoiceModelSize::Large,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            VoiceModelSize::Small => "small",
+            VoiceModelSize::Medium => "medium",
+            VoiceModelSize::Large => "large",
+        }
+    }
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            VoiceModelSize::Small => "ggml-base-q5_1.bin",
+            VoiceModelSize::Medium => "ggml-small-q5_1.bin",
+            VoiceModelSize::Large => "ggml-large-v3-turbo-q5_0.bin",
+        }
+    }
+
+    pub fn approx_mb(self) -> u32 {
+        match self {
+            VoiceModelSize::Small => 56,
+            VoiceModelSize::Medium => 181,
+            VoiceModelSize::Large => 547,
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            VoiceModelSize::Small => "56 MB · fastest",
+            VoiceModelSize::Medium => "181 MB · balanced (default)",
+            VoiceModelSize::Large => "547 MB · best accuracy",
+        }
+    }
+
+    pub fn download_url(self) -> String {
+        format!(
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
+            self.filename()
+        )
+    }
+}
+
+fn default_voice_hotkey() -> String {
+    "ctrl+u".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceConfig {
+    #[serde(default)]
+    pub model: VoiceModelSize,
+    #[serde(default = "default_voice_hotkey")]
+    pub hotkey: String,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            model: VoiceModelSize::Medium,
+            hotkey: default_voice_hotkey(),
+        }
+    }
+}
+
+pub const PRESET_VOICE_HOTKEYS: &[(&str, &str)] = &[
+    ("ctrl+u", "Ctrl+U (default)"),
+    ("ctrl+r", "Ctrl+R"),
+    ("ctrl+g", "Ctrl+G"),
+    ("ctrl+y", "Ctrl+Y"),
+    ("alt+v", "Alt+V"),
+    ("f2", "F2"),
+    ("f4", "F4"),
+];
+
+pub fn hotkey_badge(spec: &str) -> String {
+    let s = spec.trim().to_lowercase();
+    if let Some(ch) = s.strip_prefix("ctrl+") {
+        return format!("^{ch}");
+    }
+    if let Some(ch) = s.strip_prefix("alt+") {
+        return format!("⌥{ch}");
+    }
+    s
+}
+
+pub fn hotkey_display(spec: &str) -> String {
+    let s = spec.trim().to_lowercase();
+    if let Some(ch) = s.strip_prefix("ctrl+") {
+        return format!("Ctrl+{}", ch.to_uppercase());
+    }
+    if let Some(ch) = s.strip_prefix("alt+") {
+        return format!("Alt+{}", ch.to_uppercase());
+    }
+    if s.starts_with('f') && s[1..].chars().all(|c| c.is_ascii_digit()) {
+        return s.to_uppercase();
+    }
+    spec.trim().to_string()
+}
+
+pub fn format_captured_key(key: &crossterm::event::KeyEvent) -> Option<String> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    match key.code {
+        KeyCode::F(n) if (1..=12).contains(&n) => Some(format!("f{n}")),
+        KeyCode::Char(c) if c.is_ascii_alphabetic() => {
+            let lc = c.to_ascii_lowercase();
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && !matches!(lc, 'c' | 'o' | 'e' | 'p' | 'a' | 'w')
+            {
+                Some(format!("ctrl+{lc}"))
+            } else if key.modifiers.contains(KeyModifiers::ALT) {
+                Some(format!("alt+{lc}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn matches_hotkey(spec: &str, key: &crossterm::event::KeyEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let s = spec.trim().to_lowercase();
+    if let Some(rest) = s.strip_prefix("ctrl+") {
+        if let Some(target) = rest.chars().next() {
+            if rest.chars().count() == 1 {
+                return key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&target));
+            }
+        }
+    } else if let Some(rest) = s.strip_prefix("alt+") {
+        if let Some(target) = rest.chars().next() {
+            if rest.chars().count() == 1 {
+                return key.modifiers.contains(KeyModifiers::ALT)
+                    && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&target));
+            }
+        }
+    } else if let Some(num_str) = s.strip_prefix('f') {
+        if let Ok(n) = num_str.parse::<u8>() {
+            return key.code == KeyCode::F(n);
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +501,8 @@ pub struct Config {
     pub custom_models: Vec<CustomModel>,
     #[serde(default)]
     pub search: SearchConfig,
+    #[serde(default)]
+    pub voice: VoiceConfig,
     #[serde(default)]
     pub ui: UiConfig,
 }
@@ -480,6 +626,7 @@ mod tests {
                 searxng_url: None,
                 use_provider_native_search: true,
             },
+            voice: VoiceConfig::default(),
             ui: UiConfig::default(),
         };
         let encoded = toml::to_string_pretty(&cfg).unwrap();
@@ -497,9 +644,38 @@ mod tests {
         let legacy = "provider = \"open_router\"\nmodel = \"test/model\"\n";
         let decoded: Config = toml::from_str(legacy).unwrap();
         assert_eq!(decoded.reasoning_effort, ReasoningEffort::Default);
-        assert_eq!(ReasoningEffort::from_cli_str("xhigh"), Some(ReasoningEffort::Max));
+        assert_eq!(ReasoningEffort::from_cli_str("xhigh"), Some(ReasoningEffort::Xhigh));
+        assert_eq!(ReasoningEffort::from_cli_str("max"), Some(ReasoningEffort::Max));
+        assert_eq!(ReasoningEffort::from_cli_str("minimal"), Some(ReasoningEffort::Minimal));
         assert_eq!(ReasoningEffort::from_cli_str("none"), Some(ReasoningEffort::Off));
+        assert_eq!(ReasoningEffort::from_cli_str("off"), Some(ReasoningEffort::Off));
         assert_eq!(ReasoningEffort::from_cli_str("invalid"), None);
+    }
+
+    #[test]
+    fn voice_config_defaults_and_hotkey_matching() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let legacy = "provider = \"open_router\"\nmodel = \"test/model\"\n";
+        let decoded: Config = toml::from_str(legacy).unwrap();
+        assert_eq!(decoded.voice.model, VoiceModelSize::Medium);
+        assert_eq!(decoded.voice.hotkey, "ctrl+u");
+        assert_eq!(hotkey_badge("ctrl+u"), "^u");
+        assert_eq!(hotkey_display("ctrl+u"), "Ctrl+U");
+        assert_eq!(hotkey_badge("alt+v"), "⌥v");
+        assert_eq!(hotkey_display("f2"), "F2");
+
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+        let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+        assert!(matches_hotkey("ctrl+u", &ctrl_u));
+        assert!(!matches_hotkey("ctrl+r", &ctrl_u));
+        assert!(matches_hotkey("f2", &f2));
+        assert!(matches_hotkey("alt+v", &alt_v));
+        assert_eq!(format_captured_key(&ctrl_u).as_deref(), Some("ctrl+u"));
+        assert_eq!(format_captured_key(&ctrl_c), None); // reserved!
+        assert_eq!(format_captured_key(&f2).as_deref(), Some("f2"));
+        assert_eq!(format_captured_key(&alt_v).as_deref(), Some("alt+v"));
     }
 
     #[test]
@@ -512,6 +688,7 @@ mod tests {
             base_url: None,
             custom_models: vec![],
             search: SearchConfig::default(),
+            voice: VoiceConfig::default(),
             ui: UiConfig::default(),
         };
         cfg.add_custom_model("Fast Claude".into(), "anthropic/claude-haiku-4.5".into(), ProviderKind::OpenRouter);
@@ -525,9 +702,9 @@ mod tests {
     }
 
     #[test]
-    fn all_presets_have_models() {
+    fn all_presets_have_metadata() {
         for p in PROVIDER_PRESETS {
-            assert!(!p.default_models.is_empty(), "{} missing models", p.display_name);
+            assert!(!p.display_name.trim().is_empty(), "preset missing display_name");
             assert!(!p.default_base_url.is_empty());
         }
     }

@@ -1,4 +1,9 @@
 use super::{UiError, UiResult, RAW_MODE_ACTIVE};
+use crate::config::{hotkey_badge, matches_hotkey, VoiceConfig};
+use crate::voice::{
+    ensure_voice_ready, is_voice_ready, render_equalizer_bars, transcribe_wav, AudioRecorder,
+    DownloadProgress,
+};
 use crossterm::cursor::{position as cursor_position, Hide, MoveTo, Show};
 use crossterm::event::{
     poll, read, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
@@ -9,8 +14,10 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, size as term_size, Clear, ClearType,
 };
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone)]
@@ -22,8 +29,8 @@ pub struct PromptBarResult {
 #[derive(Debug, Clone)]
 pub enum PromptBarAction {
     Query(PromptBarResult),
-    OpenSettings,
-    OpenModel,
+    OpenSettings(u16),
+    OpenModel(u16),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +146,19 @@ impl PromptLineState {
     pub fn delete(&mut self) {
         if self.cursor < self.tokens.len() {
             self.tokens.remove(self.cursor);
+        }
+    }
+
+    pub fn insert_transcript(&mut self, text: &str) {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if self.cursor > 0 && !self.tokens[self.cursor - 1].is_ws() {
+            self.insert(' ');
+        }
+        for c in clean.chars() {
+            self.insert(c);
         }
     }
 
@@ -359,9 +379,21 @@ pub async fn read_inline_query(
     prefill: Option<&str>,
     show_mascot: bool,
 ) -> UiResult<PromptBarResult> {
-    match read_inline_action(distro_tag, model_tag, prefill, show_mascot).await? {
+    let default_voice = VoiceConfig::default();
+    match read_inline_action(
+        distro_tag,
+        model_tag,
+        prefill,
+        show_mascot,
+        &default_voice,
+        None,
+    )
+    .await?
+    {
         PromptBarAction::Query(res) => Ok(res),
-        PromptBarAction::OpenSettings | PromptBarAction::OpenModel => Err(UiError::Cancelled),
+        PromptBarAction::OpenSettings(_) | PromptBarAction::OpenModel(_) => {
+            Err(UiError::Cancelled)
+        }
     }
 }
 
@@ -375,17 +407,26 @@ pub enum IdlePose {
     LookAround,
     Wink,
     Hop,
+    Chill,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalkerMode {
-    Stroll { goal_x: isize },
-    Rest { ticks_left: usize, pose: IdlePose },
+    Stroll {
+        goal_x: isize,
+        step_period: usize,
+        walked_steps: usize,
+    },
+    Rest {
+        ticks_left: usize,
+        pose: IdlePose,
+        double_hop: bool,
+    },
 }
 
 /// Calm, lifelike buddy state below the prompt bar.
-/// Strolls leisurely across the ground, pauses peacefully to watch the cursor, glance around,
-/// wink, or do a cute little micro-hop above a subtle ground shadow.
+/// Roams across the full terminal width (even when stretched), pauses peacefully to watch the
+/// cursor, glance around, wink, chill, or do playful single/double micro-hops.
 #[derive(Debug, Clone)]
 pub struct WalkerState {
     pub x: isize,
@@ -402,15 +443,20 @@ impl WalkerState {
         let mut s = Self {
             x,
             mode: WalkerMode::Rest {
-                ticks_left: 16,
+                ticks_left: 14,
                 pose: IdlePose::WatchCursor,
+                double_hop: false,
             },
             hopping: false,
             pose_elapsed: 0,
             rng: seed | 1,
         };
-        // Start with a short calm stroll so the scene feels alive right away without rushing
-        s.pick_next_goal(total_cols);
+        let calm_ticks = 10 + (s.next_rand() % 9) as usize;
+        s.mode = WalkerMode::Rest {
+            ticks_left: calm_ticks,
+            pose: IdlePose::WatchCursor,
+            double_hop: false,
+        };
         s
     }
 
@@ -423,37 +469,76 @@ impl WalkerState {
         x
     }
 
-    fn pick_next_pose(&mut self) -> IdlePose {
+    fn pick_next_pose(&mut self) -> (IdlePose, bool) {
         match self.next_rand() % 100 {
-            0..=39 => IdlePose::WatchCursor,
-            40..=64 => IdlePose::LookAround,
-            65..=84 => IdlePose::Wink,
-            _ => IdlePose::Hop,
+            0..=29 => (IdlePose::WatchCursor, false),
+            30..=54 => (IdlePose::Hop, self.next_rand() % 100 < 40),
+            55..=74 => (IdlePose::LookAround, false),
+            75..=89 => (IdlePose::Wink, false),
+            _ => (IdlePose::Chill, false),
         }
     }
 
     fn pick_next_goal(&mut self, total_cols: usize) {
         let max_x = (total_cols as isize - 10).max(1);
         if max_x <= 2 {
+            let (pose, double_hop) = self.pick_next_pose();
             self.mode = WalkerMode::Rest {
-                ticks_left: 32,
-                pose: self.pick_next_pose(),
+                ticks_left: 28,
+                pose,
+                double_hop,
             };
             self.pose_elapsed = 0;
             self.hopping = false;
             return;
         }
-        let span = max_x as u64;
-        let min_dist = (max_x / 5).clamp(8, 18);
-        let mut chosen = 1 + (self.next_rand() % span) as isize;
+        let edge_band = (max_x / 8).clamp(3, 12);
+        let min_dist = (max_x / 6).clamp(6, 22);
+        let mut chosen = self.x;
         for _ in 0..8 {
+            let bucket = self.next_rand() % 4;
+            let cand = match bucket {
+                // Far left edge
+                0 => 1 + (self.next_rand() % edge_band as u64) as isize,
+                // Far right edge
+                1 => {
+                    let start = (max_x - edge_band).max(1);
+                    let width = (max_x - start + 1).max(1) as u64;
+                    start + (self.next_rand() % width) as isize
+                }
+                // Full middle span
+                2 => 1 + (self.next_rand() % max_x as u64) as isize,
+                // Short local wander
+                _ => {
+                    let delta = 6 + (self.next_rand() % 19) as isize;
+                    if self.next_rand() % 2 == 0 {
+                        self.x + delta
+                    } else {
+                        self.x - delta
+                    }
+                }
+            }
+            .clamp(1, max_x);
+            chosen = cand;
             if (chosen - self.x).abs() >= min_dist {
                 break;
             }
-            chosen = 1 + (self.next_rand() % span) as isize;
         }
+        let step_period = if total_cols >= 120 {
+            if (chosen - self.x).abs() > 35 {
+                1
+            } else {
+                2
+            }
+        } else if self.next_rand() % 2 == 0 {
+            2
+        } else {
+            3
+        };
         self.mode = WalkerMode::Stroll {
-            goal_x: chosen.clamp(1, max_x),
+            goal_x: chosen,
+            step_period,
+            walked_steps: 0,
         };
         self.pose_elapsed = 0;
         self.hopping = false;
@@ -462,7 +547,7 @@ impl WalkerState {
     pub fn clamp_to_width(&mut self, total_cols: usize) {
         let max_x = (total_cols as isize - 10).max(1);
         self.x = self.x.clamp(1, max_x);
-        if let WalkerMode::Stroll { goal_x } = &mut self.mode {
+        if let WalkerMode::Stroll { goal_x, .. } = &mut self.mode {
             *goal_x = (*goal_x).clamp(1, max_x);
         }
     }
@@ -470,38 +555,89 @@ impl WalkerState {
     pub fn step(&mut self, total_cols: usize, tick: usize) {
         self.clamp_to_width(total_cols);
         match self.mode {
-            WalkerMode::Stroll { goal_x } => {
+            WalkerMode::Stroll {
+                goal_x,
+                step_period,
+                walked_steps,
+            } => {
                 self.hopping = false;
-                if self.x != goal_x {
-                    // Relaxed, unhurried stroll: 1 col every 2 ticks (~150ms/col)
-                    if tick % 2 == 0 {
+                let dist = (goal_x - self.x).abs();
+                if dist > 0 {
+                    // Ease speed smoothly on wide terminals: brisk far away, relaxed near arrival.
+                    let period = if total_cols >= 120 {
+                        if dist > 35 {
+                            1
+                        } else if dist <= 15 {
+                            2
+                        } else {
+                            step_period
+                        }
+                    } else {
+                        step_period.max(1)
+                    };
+                    if tick % period == 0 {
                         let delta = goal_x - self.x;
                         self.x += delta.clamp(-1, 1);
+                        let next_walked = walked_steps + 1;
+                        if next_walked >= 6 && dist > 4 && self.next_rand() % 100 < 2 {
+                            let rest_ticks = 14 + (self.next_rand() % 15) as usize;
+                            let pose = match self.next_rand() % 3 {
+                                0 => IdlePose::LookAround,
+                                1 => IdlePose::Hop,
+                                _ => IdlePose::WatchCursor,
+                            };
+                            self.mode = WalkerMode::Rest {
+                                ticks_left: rest_ticks,
+                                pose,
+                                double_hop: false,
+                            };
+                            self.pose_elapsed = 0;
+                        } else {
+                            self.mode = WalkerMode::Stroll {
+                                goal_x,
+                                step_period,
+                                walked_steps: next_walked,
+                            };
+                        }
                     }
                 } else {
-                    let rest_ticks = 28 + (self.next_rand() % 25) as usize; // ~2.1–3.9s calm pause
-                    let pose = self.pick_next_pose();
+                    let rest_ticks = 18 + (self.next_rand() % 35) as usize; // ~1.4–3.9s calm pause
+                    let (pose, double_hop) = self.pick_next_pose();
                     self.mode = WalkerMode::Rest {
                         ticks_left: rest_ticks,
                         pose,
+                        double_hop,
                     };
                     self.pose_elapsed = 0;
                 }
             }
-            WalkerMode::Rest { ticks_left, pose } => {
+            WalkerMode::Rest {
+                ticks_left,
+                pose,
+                double_hop,
+            } => {
                 self.pose_elapsed += 1;
-                self.hopping = pose == IdlePose::Hop && (4..=6).contains(&self.pose_elapsed);
+                self.hopping = if pose == IdlePose::Hop {
+                    if double_hop {
+                        (3..=6).contains(&self.pose_elapsed) || (10..=13).contains(&self.pose_elapsed)
+                    } else {
+                        (3..=7).contains(&self.pose_elapsed)
+                    }
+                } else {
+                    false
+                };
                 if ticks_left == 0 {
                     self.hopping = false;
-                    // 65% stroll somewhere new, 35% stay resting peacefully with a fresh pose
-                    if self.next_rand() % 100 < 65 {
+                    // 72% stroll somewhere new, 28% stay resting peacefully with a fresh pose
+                    if self.next_rand() % 100 < 72 {
                         self.pick_next_goal(total_cols);
                     } else {
-                        let next_ticks = 28 + (self.next_rand() % 25) as usize;
-                        let next_pose = self.pick_next_pose();
+                        let next_ticks = 18 + (self.next_rand() % 35) as usize;
+                        let (next_pose, next_dh) = self.pick_next_pose();
                         self.mode = WalkerMode::Rest {
                             ticks_left: next_ticks,
                             pose: next_pose,
+                            double_hop: next_dh,
                         };
                         self.pose_elapsed = 0;
                     }
@@ -509,6 +645,7 @@ impl WalkerState {
                     self.mode = WalkerMode::Rest {
                         ticks_left: ticks_left - 1,
                         pose,
+                        double_hop,
                     };
                 }
             }
@@ -516,7 +653,7 @@ impl WalkerState {
     }
 }
 
-/// Eyes track the cursor, glance around, wink, or smile happily during a micro-hop.
+/// Eyes track the cursor, glance around, wink, chill, or smile happily during a micro-hop.
 pub fn walker_expression(
     walker: &WalkerState,
     cursor_col: usize,
@@ -541,25 +678,31 @@ pub fn walker_expression(
 
     match walker.mode {
         WalkerMode::Stroll { .. } => {
+            // Symmetric vertical-tuck patter keeping outer foot edges aligned.
             let feet = match (tick / 3) % 4 {
-                0 => " ▀ ▝▀", // left foot steps in (chunky 1-col block, zero peg-leg)
-                1 => "▀▘ ▝▀", // both feet planted
-                2 => "▀▘ ▀ ", // right foot steps in (exact mirror of phase 0)
-                _ => "▀▘ ▝▀", // both feet planted
+                0 => "▘  ▝▀",
+                1 => "▀▘ ▝▀",
+                2 => "▀▘  ▝",
+                _ => "▀▘ ▝▀",
             };
             (cursor_eyes(tick), feet)
         }
         WalkerMode::Rest { pose, .. } => {
             let eyes = match pose {
-                IdlePose::Wink if (6..=11).contains(&walker.pose_elapsed) => {
-                    if tick % 2 == 0 { "•‿-" } else { "•‿-" }
+                IdlePose::Wink if (6..=11).contains(&walker.pose_elapsed) => "•‿-",
+                IdlePose::Chill => {
+                    if (walker.pose_elapsed / 12) % 2 == 0 {
+                        "◡_◡"
+                    } else {
+                        "·‿·"
+                    }
                 }
                 IdlePose::LookAround => match (walker.pose_elapsed / 10) % 3 {
                     0 => "◔_◔",
                     1 => "◓_◓",
                     _ => "◕_◕",
                 },
-                IdlePose::Hop if (7..=12).contains(&walker.pose_elapsed) => "^‿^",
+                IdlePose::Hop if (8..=13).contains(&walker.pose_elapsed) => "^‿^",
                 _ => cursor_eyes(tick),
             };
             (eyes, "▀▘ ▝▀")
@@ -567,21 +710,47 @@ pub fn walker_expression(
     }
 }
 
-/// Same in-place prompt bar, also supporting `Ctrl+P` / `/settings`, `/model`, and a cozy
-/// 5-row moonlit scene below the bar where the buddy strolls, rests, winks, hops, and watches the cursor.
+enum BarVoiceState {
+    Idle,
+    Downloading {
+        progress: Arc<DownloadProgress>,
+        task: tokio::task::JoinHandle<anyhow::Result<(Option<PathBuf>, PathBuf)>>,
+    },
+    Recording {
+        recorder: AudioRecorder,
+        started_at: Instant,
+    },
+    Transcribing {
+        task: tokio::task::JoinHandle<anyhow::Result<String>>,
+    },
+}
+
+/// Same in-place prompt bar, also supporting `Ctrl+P` / `/settings`, `/model`, configurable voice
+/// dictation (`Ctrl+U` default), and a cozy 5-row moonlit scene below the bar.
 pub async fn read_inline_action(
     distro_tag: &str,
     model_tag: &str,
     prefill: Option<&str>,
     show_mascot: bool,
+    voice_cfg: &VoiceConfig,
+    fixed_origin_y: Option<u16>,
 ) -> UiResult<PromptBarAction> {
     let mut guard = RawGuard::enable()?;
 
     // Query cursor position BEFORE any loop so CPR replies are clean.
-    let (_, cur_y) = cursor_position().unwrap_or((0, 0));
-    let mut origin_y = cur_y.saturating_sub(1);
     let (init_w, init_h) = term_size().unwrap_or((80, 24));
-    if can_show_walker(show_mascot, init_w, init_h) && origin_y + 5 >= init_h {
+    let mut origin_y = match fixed_origin_y {
+        Some(y) => y.min(init_h.saturating_sub(if can_show_walker(show_mascot, init_w, init_h) {
+            6
+        } else {
+            1
+        })),
+        None => {
+            let (_, cur_y) = cursor_position().unwrap_or((0, 0));
+            cur_y.saturating_sub(1)
+        }
+    };
+    if fixed_origin_y.is_none() && can_show_walker(show_mascot, init_w, init_h) && origin_y + 5 >= init_h {
         let need = (origin_y + 6).saturating_sub(init_h) as usize;
         let mut stdout = io::stdout();
         let _ = write!(stdout, "{}", "\n".repeat(need));
@@ -591,100 +760,344 @@ pub async fn read_inline_action(
 
     let mut state = PromptLineState::new(prefill);
     let mut tick: usize = 0;
+    let mut last_anim = Instant::now();
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x9E37_79B9_7F4A_7C15);
     let mut walker = WalkerState::new(seed, (init_w as isize / 3).max(4), init_w as usize);
+    let mut voice_state = BarVoiceState::Idle;
+    let mut status_notice: Option<(String, Instant)> = None;
+    let voice_badge = hotkey_badge(&voice_cfg.hotkey);
 
-    let cur_col = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
-    if can_show_walker(show_mascot, init_w, init_h) {
-        render_walker_scene(origin_y, &walker, cur_col, init_w, tick, seed as usize);
-    }
+    let draw = |origin_y: u16,
+                state: &PromptLineState,
+                voice_state: &BarVoiceState,
+                notice: Option<&str>,
+                walker: &WalkerState,
+                w: u16,
+                h: u16,
+                tick: usize| {
+        let ccol = match voice_state {
+            BarVoiceState::Idle => render_bar(
+                origin_y,
+                distro_tag,
+                model_tag,
+                state,
+                tick,
+                false,
+                &voice_badge,
+                notice,
+            ),
+            BarVoiceState::Downloading { progress, .. } => {
+                let (stage, dl, tot, pct) = progress.snapshot();
+                render_voice_download_bar(origin_y, &stage, dl, tot, pct, w as usize)
+            }
+            BarVoiceState::Recording {
+                recorder,
+                started_at,
+            } => {
+                let bars = recorder.equalizer_bars();
+                render_voice_recording_bar(
+                    origin_y,
+                    started_at.elapsed().as_secs(),
+                    &bars,
+                    tick,
+                    w as usize,
+                )
+            }
+            BarVoiceState::Transcribing { .. } => {
+                render_voice_transcribing_bar(origin_y, tick, w as usize)
+            }
+        };
+        if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
+            let listening = matches!(voice_state, BarVoiceState::Recording { .. });
+            let loud = match voice_state {
+                BarVoiceState::Recording { recorder, .. } => {
+                    recorder.equalizer_bars().iter().copied().max().unwrap_or(0) >= 4
+                }
+                _ => false,
+            };
+            render_walker_scene_ex(
+                origin_y,
+                walker,
+                ccol,
+                w,
+                tick,
+                seed as usize,
+                listening,
+                loud,
+            );
+        }
+    };
 
-    // Use synchronous poll/read (no EventStream background thread!) so crossterm never
-    // steals the subsequent CPR reply when KikoUi::attach() opens Viewport::Fixed right after.
+    draw(origin_y, &state, &voice_state, None, &walker, init_w, init_h, tick);
+
+    // Synchronous poll/read (no EventStream background thread) so CPR replies stay clean.
     loop {
-        match poll(Duration::from_millis(75)) {
+        if let Some((_, expires)) = &status_notice {
+            if Instant::now() >= *expires {
+                status_notice = None;
+            }
+        }
+
+        // Poll async voice tasks (download / transcription)
+        let mut transition: Option<BarVoiceState> = None;
+        match &mut voice_state {
+            BarVoiceState::Downloading { task, .. } if task.is_finished() => {
+                if let Ok(res) = task.await {
+                    match res {
+                        Ok(_) => match AudioRecorder::start() {
+                            Ok(rec) => {
+                                transition = Some(BarVoiceState::Recording {
+                                    recorder: rec,
+                                    started_at: Instant::now(),
+                                });
+                            }
+                            Err(e) => {
+                                status_notice = Some((e.to_string(), Instant::now() + Duration::from_secs(3)));
+                                transition = Some(BarVoiceState::Idle);
+                            }
+                        },
+                        Err(e) => {
+                            status_notice = Some((format!("voice: {e}"), Instant::now() + Duration::from_secs(3)));
+                            transition = Some(BarVoiceState::Idle);
+                        }
+                    }
+                } else {
+                    transition = Some(BarVoiceState::Idle);
+                }
+            }
+            BarVoiceState::Transcribing { task } if task.is_finished() => {
+                match task.await {
+                    Ok(Ok(text)) => {
+                        if text.is_empty() {
+                            status_notice = Some(("no speech detected".to_string(), Instant::now() + Duration::from_secs(2)));
+                        } else {
+                            state.insert_transcript(&text);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        status_notice = Some((format!("voice: {e}"), Instant::now() + Duration::from_secs(3)));
+                    }
+                    Err(_) => {}
+                }
+                transition = Some(BarVoiceState::Idle);
+            }
+            _ => {}
+        }
+        if let Some(next) = transition {
+            voice_state = next;
+        }
+
+        let wait_ms = Duration::from_millis(75)
+            .saturating_sub(last_anim.elapsed())
+            .max(Duration::from_millis(10));
+        let got_ev = poll(wait_ms);
+        match got_ev {
             Ok(true) => {
                 let Ok(ev) = read() else { continue };
                 let Event::Key(key) = ev else {
                     match ev {
-                        Event::Paste(text) => {
+                        Event::Paste(text) if matches!(voice_state, BarVoiceState::Idle) => {
                             state.insert_paste(text);
-                            tick = tick.wrapping_add(1);
-                            let (w, h) = term_size().unwrap_or((80, 24));
-                            let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
-                            if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
-                                walker.step(w as usize, tick);
-                                render_walker_scene(origin_y, &walker, ccol, w, tick, seed as usize);
-                            }
                         }
                         Event::Resize(w, h) => {
                             let reserve = if can_show_walker(show_mascot, w, h) { 6 } else { 1 };
                             origin_y = origin_y.min(h.saturating_sub(reserve));
                             clear_from(origin_y);
-                            let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
-                            if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
-                                walker.clamp_to_width(w as usize);
-                                render_walker_scene(origin_y, &walker, ccol, w, tick, seed as usize);
-                            }
+                            walker.clamp_to_width(w as usize);
                         }
                         _ => {}
                     }
+                    let (w, h) = term_size().unwrap_or((80, 24));
+                    if last_anim.elapsed() >= Duration::from_millis(75) {
+                        tick = tick.wrapping_add(1);
+                        last_anim = Instant::now();
+                        if !matches!(voice_state, BarVoiceState::Recording { .. }) {
+                            walker.step(w as usize, tick);
+                        }
+                    }
+                    draw(
+                        origin_y,
+                        &state,
+                        &voice_state,
+                        status_notice.as_ref().map(|(s, _)| s.as_str()),
+                        &walker,
+                        w,
+                        h,
+                        tick,
+                    );
                     continue;
                 };
                 if key.kind == KeyEventKind::Release {
                     continue;
                 }
 
-                if is_ctrl(&key, 'c') || (key.code == KeyCode::Esc && state.is_empty()) {
+                if is_ctrl(&key, 'c') {
+                    match std::mem::replace(&mut voice_state, BarVoiceState::Idle) {
+                        BarVoiceState::Recording { recorder, .. } => recorder.cancel(),
+                        BarVoiceState::Downloading { task, .. } => task.abort(),
+                        BarVoiceState::Transcribing { task } => task.abort(),
+                        BarVoiceState::Idle => {}
+                    }
                     clear_from(origin_y);
                     guard.restore();
                     return Err(UiError::Cancelled);
                 }
-                if is_ctrl(&key, 'p') {
-                    clear_from(origin_y);
-                    guard.restore();
-                    return Ok(PromptBarAction::OpenSettings);
-                }
 
-                match key.code {
-                    KeyCode::Enter => {
-                        let query = state.text().trim().to_string();
-                        if !query.is_empty() {
-                            clear_from(origin_y);
-                            guard.restore();
-                            if query.eq_ignore_ascii_case("/settings") || query.eq_ignore_ascii_case("/config") {
-                                return Ok(PromptBarAction::OpenSettings);
+                // Voice state machine key handling
+                let is_voice_key = matches_hotkey(&voice_cfg.hotkey, &key);
+                match &mut voice_state {
+                    BarVoiceState::Downloading { .. } | BarVoiceState::Transcribing { .. } => {
+                        if key.code == KeyCode::Esc {
+                            match std::mem::replace(&mut voice_state, BarVoiceState::Idle) {
+                                BarVoiceState::Downloading { task, .. } => task.abort(),
+                                BarVoiceState::Transcribing { task } => task.abort(),
+                                _ => {}
                             }
-                            if query.eq_ignore_ascii_case("/model") || query.eq_ignore_ascii_case("/models") {
-                                return Ok(PromptBarAction::OpenModel);
-                            }
-                            return Ok(PromptBarAction::Query(PromptBarResult { query, origin_y }));
                         }
                     }
-                    _ => {
-                        state.handle_key(&key);
+                    BarVoiceState::Recording { .. } => {
+                        if key.code == KeyCode::Esc {
+                            if let BarVoiceState::Recording { recorder, .. } =
+                                std::mem::replace(&mut voice_state, BarVoiceState::Idle)
+                            {
+                                recorder.cancel();
+                            }
+                        } else if key.code == KeyCode::Enter || is_voice_key {
+                            if let BarVoiceState::Recording { recorder, .. } =
+                                std::mem::replace(&mut voice_state, BarVoiceState::Idle)
+                            {
+                                match recorder.stop_and_write_wav() {
+                                    Ok((wav, _dur)) => {
+                                        let eng = if crate::voice::engine_path().is_file() {
+                                            Some(crate::voice::engine_path())
+                                        } else {
+                                            None
+                                        };
+                                        let mdl = crate::voice::model_path(voice_cfg.model);
+                                        let task = tokio::spawn(async move {
+                                            transcribe_wav(eng.as_deref(), &mdl, &wav).await
+                                        });
+                                        voice_state = BarVoiceState::Transcribing { task };
+                                    }
+                                    Err(e) => {
+                                        status_notice = Some((
+                                            e.to_string(),
+                                            Instant::now() + Duration::from_secs(2),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    BarVoiceState::Idle => {
+                        if key.code == KeyCode::Esc && state.is_empty() {
+                            clear_from(origin_y);
+                            guard.restore();
+                            return Err(UiError::Cancelled);
+                        }
+                        if is_ctrl(&key, 'p') {
+                            clear_from(origin_y);
+                            guard.restore();
+                            return Ok(PromptBarAction::OpenSettings(origin_y));
+                        }
+                        if is_voice_key {
+                            status_notice = None;
+                            if is_voice_ready(voice_cfg.model) {
+                                match AudioRecorder::start() {
+                                    Ok(rec) => {
+                                        voice_state = BarVoiceState::Recording {
+                                            recorder: rec,
+                                            started_at: Instant::now(),
+                                        };
+                                    }
+                                    Err(e) => {
+                                        status_notice = Some((
+                                            e.to_string(),
+                                            Instant::now() + Duration::from_secs(3),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let progress = DownloadProgress::new(voice_cfg.model.display_name());
+                                let p_clone = Arc::clone(&progress);
+                                let size = voice_cfg.model;
+                                let task = tokio::spawn(async move {
+                                    ensure_voice_ready(size, p_clone).await
+                                });
+                                voice_state = BarVoiceState::Downloading { progress, task };
+                            }
+                        } else {
+                            match key.code {
+                                KeyCode::Enter => {
+                                    let query = state.text().trim().to_string();
+                                    if !query.is_empty() {
+                                        clear_from(origin_y);
+                                        guard.restore();
+                                        if query.eq_ignore_ascii_case("/settings")
+                                            || query.eq_ignore_ascii_case("/config")
+                                        {
+                                            return Ok(PromptBarAction::OpenSettings(origin_y));
+                                        }
+                                        if query.eq_ignore_ascii_case("/model")
+                                            || query.eq_ignore_ascii_case("/models")
+                                        {
+                                            return Ok(PromptBarAction::OpenModel(origin_y));
+                                        }
+                                        return Ok(PromptBarAction::Query(PromptBarResult {
+                                            query,
+                                            origin_y,
+                                        }));
+                                    }
+                                }
+                                _ => {
+                                    state.handle_key(&key);
+                                }
+                            }
+                        }
                     }
                 }
 
-                tick = tick.wrapping_add(1);
                 let (w, h) = term_size().unwrap_or((80, 24));
-                let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
-                if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
-                    walker.step(w as usize, tick);
-                    render_walker_scene(origin_y, &walker, ccol, w, tick, seed as usize);
+                if last_anim.elapsed() >= Duration::from_millis(75) {
+                    tick = tick.wrapping_add(1);
+                    last_anim = Instant::now();
+                    if !matches!(voice_state, BarVoiceState::Recording { .. }) {
+                        walker.step(w as usize, tick);
+                    }
                 }
+                draw(
+                    origin_y,
+                    &state,
+                    &voice_state,
+                    status_notice.as_ref().map(|(s, _)| s.as_str()),
+                    &walker,
+                    w,
+                    h,
+                    tick,
+                );
             }
             Ok(false) => {
-                tick = tick.wrapping_add(1);
                 let (w, h) = term_size().unwrap_or((80, 24));
-                let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
-                if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
-                    walker.step(w as usize, tick);
-                    render_walker_scene(origin_y, &walker, ccol, w, tick, seed as usize);
+                if last_anim.elapsed() >= Duration::from_millis(75) {
+                    tick = tick.wrapping_add(1);
+                    last_anim = Instant::now();
+                    if !matches!(voice_state, BarVoiceState::Recording { .. }) {
+                        walker.step(w as usize, tick);
+                    }
                 }
+                draw(
+                    origin_y,
+                    &state,
+                    &voice_state,
+                    status_notice.as_ref().map(|(s, _)| s.as_str()),
+                    &walker,
+                    w,
+                    h,
+                    tick,
+                );
             }
             Err(e) => {
                 guard.restore();
@@ -789,29 +1202,68 @@ fn write_scene_row(
     }
 }
 
-fn render_walker_scene(
+fn render_walker_scene_ex(
     origin_y: u16,
     walker: &WalkerState,
     cursor_col: usize,
     term_w: u16,
     tick: usize,
     seed: usize,
+    listening: bool,
+    loud: bool,
 ) {
     let w = term_w as usize;
     let max_pad = term_w.saturating_sub(10) as usize;
     let pad = (walker.x.max(0) as usize).min(max_pad);
-    let (eyes, feet) = walker_expression(walker, cursor_col, tick);
+    let (eyes, feet) = if listening {
+        let e = if loud {
+            "^‿^"
+        } else if tick % 24 == 20 {
+            "·‿·"
+        } else {
+            "◉‿◉"
+        };
+        let f = match (tick / 5) % 4 {
+            0 => "▀▘ ▝▀",
+            1 => "▘  ▝▀",
+            2 => "▀▘ ▝▀",
+            _ => "▀▘  ▝",
+        };
+        (e, f)
+    } else {
+        walker_expression(walker, cursor_col, tick)
+    };
 
-    let cap_sprite = "  \x1b[38;2;167;139;250m▄▄▄▄▄\x1b[0m";
-    let face_sprite = format!(
-        " \x1b[38;2;167;139;250m▐\x1b[1;38;2;192;132;252;48;2;28;31;46m {eyes} \x1b[0m\x1b[38;2;167;139;250m▌\x1b[0m"
-    );
+    let cap_sprite = if listening {
+        match (tick / 4) % 4 {
+            0 => "\x1b[38;2;244;114;182m♪\x1b[0m \x1b[38;2;167;139;250m▄▄▄▄▄\x1b[0m \x1b[38;2;244;114;182m~\x1b[0m",
+            2 => "\x1b[38;2;244;114;182m~\x1b[0m \x1b[38;2;167;139;250m▄▄▄▄▄\x1b[0m \x1b[38;2;244;114;182m♪\x1b[0m",
+            _ => "  \x1b[38;2;167;139;250m▄▄▄▄▄\x1b[0m  ",
+        }
+    } else {
+        "  \x1b[38;2;167;139;250m▄▄▄▄▄\x1b[0m"
+    };
+    let face_col = if listening { "244;114;182" } else { "192;132;252" };
+    let face_sprite = if listening {
+        let (wl, wr) = match (tick / 3) % 3 {
+            0 => ("(", ")"),
+            1 => ("‹", "›"),
+            _ => (" ", " "),
+        };
+        format!(
+            "\x1b[38;2;244;114;182m{wl}\x1b[0m\x1b[38;2;167;139;250m▐\x1b[1;38;2;{face_col};48;2;28;31;46m {eyes} \x1b[0m\x1b[38;2;167;139;250m▌\x1b[0m\x1b[38;2;244;114;182m{wr}\x1b[0m"
+        )
+    } else {
+        format!(
+            " \x1b[38;2;167;139;250m▐\x1b[1;38;2;{face_col};48;2;28;31;46m {eyes} \x1b[0m\x1b[38;2;167;139;250m▌\x1b[0m"
+        )
+    };
     let feet_sprite = format!("  \x1b[38;2;129;140;248m{feet}\x1b[0m");
     let shadow_sprite = "  \x1b[38;2;58;64;92m·····\x1b[0m";
 
     let mut stdout = io::stdout();
     let _ = write!(stdout, "\x1b[?2026h");
-    if walker.hopping {
+    if !listening && walker.hopping {
         // Shifted 1 row UP during the cute micro-hop, with subtle ground shadow below!
         write_scene_row(&mut stdout, origin_y + 1, 1, w, tick, seed, Some((pad, cap_sprite)));
         write_scene_row(&mut stdout, origin_y + 2, 2, w, tick, seed, Some((pad, &face_sprite)));
@@ -844,6 +1296,87 @@ fn render_walker_scene(
     let _ = stdout.flush();
 }
 
+fn render_voice_download_bar(
+    origin_y: u16,
+    stage: &str,
+    dl: u64,
+    tot: u64,
+    pct: u8,
+    total_cols: usize,
+) -> usize {
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::CurrentLine));
+    let filled = (pct as usize * 10) / 100;
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+    let dl_mb = dl as f64 / (1024.0 * 1024.0);
+    let tot_mb = tot as f64 / (1024.0 * 1024.0);
+    let size_txt = if tot > 0 {
+        format!("{dl_mb:.0}/{tot_mb:.0} MB")
+    } else {
+        format!("{dl_mb:.1} MB")
+    };
+    let line = format!(
+        "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m \x1b[1;38;2;244;114;182m↓ {stage}\x1b[0m \x1b[38;2;196;181;253m{bar}\x1b[0m \x1b[38;2;226;232;240m{pct}%\x1b[0m \x1b[2m{size_txt}\x1b[0m"
+    );
+    let _ = write!(stdout, "{line}");
+    let esc_badge = " esc ";
+    if total_cols >= 62 {
+        let approx_used = 10 + stage.len() + 18 + size_txt.len();
+        if total_cols > approx_used + esc_badge.len() + 1 {
+            let _ = write!(
+                stdout,
+                "{}\x1b[38;2;148;163;184;48;2;34;37;54m{esc_badge}\x1b[0m",
+                " ".repeat(total_cols - approx_used - esc_badge.len())
+            );
+        }
+    }
+    let _ = stdout.flush();
+    18
+}
+
+fn render_voice_recording_bar(
+    origin_y: u16,
+    elapsed_secs: u64,
+    bars: &[u8; 12],
+    tick: usize,
+    total_cols: usize,
+) -> usize {
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::CurrentLine));
+    let dot = if (tick / 4) % 2 == 0 { "●" } else { "○" };
+    let eq = render_equalizer_bars(bars, tick);
+    let time_str = format!("{}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
+    let _ = write!(
+        stdout,
+        "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m \x1b[1;38;2;244;114;182;48;2;64;26;46m {dot} {time_str} \x1b[0m \x1b[1;38;2;244;114;182m{eq}\x1b[0m \x1b[38;2;148;163;184mlistening...\x1b[0m"
+    );
+    let right_plain = 16; // " ⏎ stop " + " " + " esc "
+    let left_plain = 6 + 1 + 8 + 1 + 12 + 1 + 12;
+    if total_cols >= left_plain + right_plain + 2 {
+        let gap = total_cols - left_plain - right_plain;
+        let _ = write!(
+            stdout,
+            "{}\x1b[38;2;203;213;225;48;2;34;37;54m ⏎ stop \x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m esc \x1b[0m",
+            " ".repeat(gap)
+        );
+    }
+    let _ = stdout.flush();
+    left_plain.min(total_cols)
+}
+
+fn render_voice_transcribing_bar(origin_y: u16, tick: usize, total_cols: usize) -> usize {
+    const SPIN: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let sp = SPIN[tick % SPIN.len()];
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::CurrentLine));
+    let _ = write!(
+        stdout,
+        "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m \x1b[1;38;2;192;132;252m{sp}\x1b[0m \x1b[38;2;226;232;240mtranscribing...\x1b[0m"
+    );
+    let _ = stdout.flush();
+    total_cols / 3
+}
+
 fn render_bar(
     origin_y: u16,
     _distro_tag: &str,
@@ -851,6 +1384,8 @@ fn render_bar(
     state: &PromptLineState,
     tick: usize,
     finalized: bool,
+    voice_badge: &str,
+    notice: Option<&str>,
 ) -> usize {
     let (term_w, _) = term_size().unwrap_or((80, 24));
     let total_cols = term_w as usize;
@@ -859,12 +1394,12 @@ fn render_bar(
     // " kiko " (6) + " » " (3) = 9, or just "» " (2) on ultra-narrow screens
     let prefix_plain_len = if show_chip { 9 } else { 2 };
 
-    // Right keycaps when editing, model pill when finalized
+    let v_pill = format!(" {voice_badge} ");
     let right_plain_len = if finalized {
         model_tag.chars().count() + 2
     } else {
-        // " ^p " (4) + " " (1) + " ⏎ " (3) + " " (1) + " ^c " (4)
-        13
+        // " ^u " + " " + " ^p " (4) + " " (1) + " ⏎ " (3) + " " (1) + " ^c " (4)
+        v_pill.width() + 1 + 13
     };
     let show_right = total_cols >= prefix_plain_len + right_plain_len + 18;
     let right_reserved = if show_right { right_plain_len + 1 } else { 0 };
@@ -899,7 +1434,7 @@ fn render_bar(
         cursor_col = prefix_plain_len + input_used_cols;
         let _ = write!(stdout, "\x1b[1;38;2;248;250;252m{shown}\x1b[0m");
     } else if state.is_empty() {
-        let placeholder = "ask anything...";
+        let placeholder = notice.unwrap_or("ask anything...");
         let ph_shown: String = placeholder
             .chars()
             .take(avail_input.saturating_sub(1).max(1))
@@ -907,7 +1442,8 @@ fn render_bar(
         let ph_w: usize = ph_shown.chars().map(|c| c.width().unwrap_or(1)).sum();
         input_used_cols = 1 + ph_w;
         cursor_col = prefix_plain_len;
-        let _ = write!(stdout, "{cursor_glyph}\x1b[38;2;100;116;139m{ph_shown}\x1b[0m");
+        let ph_col = if notice.is_some() { "244;114;182" } else { "100;116;139" };
+        let _ = write!(stdout, "{cursor_glyph}\x1b[38;2;{ph_col}m{ph_shown}\x1b[0m");
     } else {
         let (before, after, scrolled_left) = state.visible_segments(avail_input.max(2));
         let ind_w = usize::from(scrolled_left);
@@ -935,7 +1471,7 @@ fn render_bar(
             } else {
                 let _ = write!(
                     stdout,
-                    "\x1b[38;2;148;163;184;48;2;34;37;54m ^p \x1b[0m \x1b[38;2;203;213;225;48;2;34;37;54m ⏎ \x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m ^c \x1b[0m"
+                    "\x1b[38;2;244;114;182;48;2;34;37;54m{v_pill}\x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m ^p \x1b[0m \x1b[38;2;203;213;225;48;2;34;37;54m ⏎ \x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m ^c \x1b[0m"
                 );
             }
         }
@@ -1066,7 +1602,11 @@ mod tests {
         // Expressions: hop, wink, and cursor gaze
         let hopping = WalkerState {
             x: 20,
-            mode: WalkerMode::Rest { ticks_left: 20, pose: IdlePose::Hop },
+            mode: WalkerMode::Rest {
+                ticks_left: 20,
+                pose: IdlePose::Hop,
+                double_hop: false,
+            },
             hopping: true,
             pose_elapsed: 5,
             rng: 1,
@@ -1075,7 +1615,11 @@ mod tests {
 
         let winking = WalkerState {
             x: 20,
-            mode: WalkerMode::Rest { ticks_left: 20, pose: IdlePose::Wink },
+            mode: WalkerMode::Rest {
+                ticks_left: 20,
+                pose: IdlePose::Wink,
+                double_hop: false,
+            },
             hopping: false,
             pose_elapsed: 8,
             rng: 1,
@@ -1084,7 +1628,11 @@ mod tests {
 
         let watching = WalkerState {
             x: 10,
-            mode: WalkerMode::Stroll { goal_x: 2 },
+            mode: WalkerMode::Stroll {
+                goal_x: 2,
+                step_period: 2,
+                walked_steps: 0,
+            },
             hopping: false,
             pose_elapsed: 0,
             rng: 1,
@@ -1093,15 +1641,25 @@ mod tests {
         assert_eq!(walker_expression(&watching, 2, 0).0, "◄_◄");
         assert_eq!(walker_expression(&watching, 14, 0).0, "◓_◓");
 
-        // Symmetric 4-phase stride: left lift, planted, right lift, planted (never asymmetric `▘▀`)
+        // Symmetric vertical-tuck 4-phase stride
         let stride: Vec<&str> = [0, 3, 6, 9]
             .iter()
             .map(|&t| walker_expression(&watching, 14, t).1)
             .collect();
-        assert_eq!(stride, vec![" ▀ ▝▀", "▀▘ ▝▀", "▀▘ ▀ ", "▀▘ ▝▀"]);
-        for t in 0..24 {
-            assert!(!walker_expression(&watching, 14, t).1.contains("▘▀"));
+        assert_eq!(stride, vec!["▘  ▝▀", "▀▘ ▝▀", "▀▘  ▝", "▀▘ ▝▀"]);
+
+        // Wide-terminal (160 cols) roaming reaches near both left and right edges.
+        let mut wide = WalkerState::new(0xDEAD_BEEF_1234, 80, 160);
+        let mut min_x = wide.x;
+        let mut max_x = wide.x;
+        for t in 1..=2000 {
+            wide.step(160, t);
+            assert!((1..=150).contains(&wide.x), "wide out of bounds: {}", wide.x);
+            min_x = min_x.min(wide.x);
+            max_x = max_x.max(wide.x);
         }
+        assert!(min_x <= 25, "did not roam near left edge: min_x={min_x}");
+        assert!(max_x >= 125, "did not roam near right edge: max_x={max_x}");
     }
 
     #[test]

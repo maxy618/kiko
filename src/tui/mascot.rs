@@ -4,6 +4,7 @@ use unicode_width::UnicodeWidthChar;
 
 pub const MASCOT_STAGE_WIDTH: u16 = 16;
 pub const MASCOT_HEIGHT: u16 = 4;
+const BUDDY_CENTER_SPAN: usize = 15;
 
 const FACE_BG: Color = Color::Rgb(28, 31, 46);
 const BODY_COLOR: Color = Color::Rgb(167, 139, 250);
@@ -131,6 +132,8 @@ pub const CONFIRM_QUIPS: &[&str] = &[
     "greenlight?",
 ];
 
+pub const LISTENING_QUIPS: &[&str] = &["listening", "hearing u", "all ears"];
+
 pub const SUCCESS_QUIPS: &[&str] = &["nailed it", "all set", "smooth", "crisp", "done"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +143,7 @@ pub enum MascotMood {
     Planning,
     Searching,
     Working,
+    Listening,
     Asking,
     Confirm,
     Success,
@@ -154,6 +158,7 @@ impl MascotMood {
             MascotMood::Planning => Color::Rgb(165, 180, 252),
             MascotMood::Searching => Color::Rgb(56, 189, 248),
             MascotMood::Working => Color::Rgb(56, 189, 248),
+            MascotMood::Listening => Color::Rgb(244, 114, 182),
             MascotMood::Asking => Color::Rgb(192, 132, 252),
             MascotMood::Confirm => Color::Rgb(245, 158, 11),
             MascotMood::Success => Color::Rgb(74, 222, 128),
@@ -177,6 +182,11 @@ impl MascotMood {
                 Color::Rgb(56, 120, 168),
                 Color::Rgb(56, 189, 248),
                 Color::Rgb(240, 249, 255),
+            ),
+            MascotMood::Listening => (
+                Color::Rgb(157, 78, 128),
+                Color::Rgb(244, 114, 182),
+                Color::Rgb(255, 241, 242),
             ),
             MascotMood::Confirm => (
                 Color::Rgb(161, 106, 26),
@@ -209,7 +219,7 @@ impl MascotMood {
                 35 | 36 | 37 => "-‿-",
                 _ => "•‿•",
             },
-            MascotMood::Thinking => match (tick / 4) % 6 {
+            MascotMood::Thinking => match (tick / 7) % 6 {
                 0 => "◔_◔",
                 1 => "◕_◕",
                 2 => "◔_◔",
@@ -217,7 +227,7 @@ impl MascotMood {
                 4 => "·_·",
                 _ => "•_•",
             },
-            MascotMood::Planning => match (tick / 4) % 6 {
+            MascotMood::Planning => match (tick / 7) % 6 {
                 0 => "◒_◒",
                 1 => "◐_◐",
                 2 => "◓_◓",
@@ -225,7 +235,7 @@ impl MascotMood {
                 4 => "•_•",
                 _ => "·_·",
             },
-            MascotMood::Searching => match (tick / 3) % 6 {
+            MascotMood::Searching => match (tick / 5) % 6 {
                 0 => "◄_◄",
                 1 => "◄_•",
                 2 => "•_•",
@@ -241,6 +251,11 @@ impl MascotMood {
                 4 => "█▀▀",
                 8 => "·_·",
                 _ => "■_■",
+            },
+            MascotMood::Listening => match tick % 24 {
+                18 | 19 => "·‿·",
+                0..=5 | 12..=15 => "◉‿◉",
+                _ => "◔‿◔",
             },
             MascotMood::Asking => match tick % 38 {
                 0..=8 => "^‿^",
@@ -264,9 +279,9 @@ impl MascotMood {
     }
 }
 
-/// Picks the current dynamic word (rotating ~every 2.4s at 13 FPS) and whether to animate trailing dots.
+/// Picks the current dynamic word (~every 3.15s at 13 FPS for active moods; frozen once for Asking/Confirm/Success).
 pub fn active_phrase(mood: MascotMood, tick: usize, seed: usize) -> (&'static str, bool) {
-    let slot = tick / 32;
+    let slot = tick / 42;
     match mood {
         MascotMood::Idle => ("ready", false),
         MascotMood::Thinking => (
@@ -288,40 +303,30 @@ pub fn active_phrase(mood: MascotMood, tick: usize, seed: usize) -> (&'static st
             WORKING_VERBS[(seed + slot) % WORKING_VERBS.len()],
             true,
         ),
-        MascotMood::Asking => (ASKING_QUIPS[(seed + slot) % ASKING_QUIPS.len()], false),
-        MascotMood::Confirm => (CONFIRM_QUIPS[(seed + slot) % CONFIRM_QUIPS.len()], false),
+        MascotMood::Listening => (
+            LISTENING_QUIPS[(seed + slot) % LISTENING_QUIPS.len()],
+            true,
+        ),
+        MascotMood::Asking => (ASKING_QUIPS[seed % ASKING_QUIPS.len()], false),
+        MascotMood::Confirm => (CONFIRM_QUIPS[seed % CONFIRM_QUIPS.len()], false),
         MascotMood::Success => (SUCCESS_QUIPS[seed % SUCCESS_QUIPS.len()], false),
         MascotMood::Error => ("hit a snag", false),
     }
 }
 
-/// Renders the active phrase with a smooth letter-by-letter shimmer wave sweeping across it.
-pub fn render_shimmer_spans(
+/// Renders a phrase with a smooth letter-by-letter shimmer wave sweeping across it.
+fn render_shimmer_text(
     mood: MascotMood,
+    text: &str,
     tick: usize,
-    seed: usize,
     max_cols: usize,
 ) -> Vec<Span<'static>> {
     if max_cols == 0 {
         return Vec::new();
     }
-    let (word, animate_dots) = active_phrase(mood, tick, seed);
-    let suffix = if animate_dots {
-        match (tick / 4) % 4 {
-            0 => "",
-            1 => ".",
-            2 => "..",
-            _ => "...",
-        }
-    } else {
-        ""
-    };
-
-    let full = format!("{word}{suffix}");
-    let chars: Vec<char> = full.chars().collect();
-    let mut clipped = Vec::with_capacity(chars.len());
+    let mut clipped = Vec::with_capacity(text.len());
     let mut used = 0usize;
-    for ch in chars {
+    for ch in text.chars() {
         let w = ch.width().unwrap_or(1);
         if used + w > max_cols {
             break;
@@ -335,8 +340,8 @@ pub fn render_shimmer_spans(
     }
 
     let (base_col, mid_col, peak_col) = mood.palette();
-    let wave_len = clipped.len() + 6;
-    let center = (tick % wave_len) as isize;
+    let wave_len = clipped.len() + 8;
+    let center = ((tick / 2) % wave_len) as isize;
 
     clipped
         .into_iter()
@@ -354,7 +359,34 @@ pub fn render_shimmer_spans(
         .collect()
 }
 
-/// Centered cyber-buddy (16 cols x 4 rows) with smooth blinking, foot tap, and shimmering synonym.
+/// Renders the active phrase with a smooth letter-by-letter shimmer wave sweeping across it.
+pub fn render_shimmer_spans(
+    mood: MascotMood,
+    tick: usize,
+    seed: usize,
+    max_cols: usize,
+) -> Vec<Span<'static>> {
+    if max_cols == 0 {
+        return Vec::new();
+    }
+    let (word, animate_dots) = active_phrase(mood, tick, seed);
+    let suffix = if animate_dots {
+        match (tick / 9) % 4 {
+            0 => "",
+            1 => ".",
+            2 => "..",
+            _ => "...",
+        }
+    } else {
+        ""
+    };
+
+    let full = format!("{word}{suffix}");
+    render_shimmer_text(mood, &full, tick, max_cols)
+}
+
+/// Centered cyber-buddy (16 cols x 4 rows): blinking buddy body, smooth symmetric feet,
+/// and centered caption below (even-length words lean half a cell left).
 pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Line<'static>> {
     let body = Style::default().fg(BODY_COLOR);
     let face = Style::default()
@@ -365,20 +397,25 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
 
     let expr = mood.face_str(tick);
 
-    // Subtle 2-step vertical/foot dance for lively feel at ~13 FPS.
-    // Body width is 9 cols (`▐  •‿•  ▌`), so 3 spaces left + 4 spaces top/feet centers nicely in 16 cols.
+    // Symmetric vertical-tuck patter keeping outer foot edges aligned across all moods.
     let feet_glyph = match mood {
         MascotMood::Planning => match (tick / 6) % 4 {
             0 => "▀▘ ▝▀",
-            1 => " ▀ ▝▀",
+            1 => "▘  ▝▀",
             2 => "▀▘ ▝▀",
-            _ => "▀▘ ▀ ",
+            _ => "▀▘  ▝",
         },
         MascotMood::Working | MascotMood::Searching => match (tick / 4) % 4 {
-            0 => " ▀ ▝▀",
+            0 => "▘  ▝▀",
             1 => "▀▘ ▝▀",
-            2 => "▀▘ ▀ ",
+            2 => "▀▘  ▝",
             _ => "▀▘ ▝▀",
+        },
+        MascotMood::Listening => match (tick / 5) % 4 {
+            0 => "▀▘ ▝▀",
+            1 => "▘  ▝▀",
+            2 => "▀▘ ▝▀",
+            _ => "▀▘  ▝",
         },
         MascotMood::Asking => match (tick / 6) % 2 {
             0 => "▀▘ ▝▀",
@@ -391,9 +428,8 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
         _ => "▀▘ ▝▀",
     };
 
-    // Subtle ambient glint beside the top cap during active states (strictly within 16 cols)
     let glint = Style::default().fg(mood.accent());
-    let r0 = match mood {
+    let r_cap = match mood {
         MascotMood::Thinking | MascotMood::Planning | MascotMood::Searching | MascotMood::Working => {
             match (tick / 5) % 6 {
                 1 => Line::from(vec![
@@ -422,28 +458,68 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
             ]),
             _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
         },
+        MascotMood::Listening => match (tick / 4) % 4 {
+            0 => Line::from(vec![
+                Span::raw("   "),
+                Span::styled("♪", glint),
+                Span::raw(" "),
+                Span::styled("▄▄▄▄▄", body),
+                Span::raw(" "),
+                Span::styled("~", glint),
+            ]),
+            2 => Line::from(vec![
+                Span::raw("   "),
+                Span::styled("~", glint),
+                Span::raw(" "),
+                Span::styled("▄▄▄▄▄", body),
+                Span::raw(" "),
+                Span::styled("♪", glint),
+            ]),
+            _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
+        },
         _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
     };
-    let r1 = Line::from(vec![
-        Span::raw("    "),
-        Span::styled("▐", body),
-        Span::styled(format!(" {expr} "), face),
-        Span::styled("▌", body),
-    ]);
-    let r2 = Line::from(vec![Span::raw("     "), Span::styled(feet_glyph, feet)]);
+    let r_face = if mood == MascotMood::Listening {
+        let wave = match (tick / 3) % 3 {
+            0 => ("( ", " )"),
+            1 => ("((", "))"),
+            _ => ("  ", "  "),
+        };
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(wave.0, glint),
+            Span::styled("▐", body),
+            Span::styled(format!(" {expr} "), face),
+            Span::styled("▌", body),
+            Span::styled(wave.1, glint),
+        ])
+    } else {
+        Line::from(vec![
+            Span::raw("    "),
+            Span::styled("▐", body),
+            Span::styled(format!(" {expr} "), face),
+            Span::styled("▌", body),
+        ])
+    };
+    let r_feet = Line::from(vec![Span::raw("     "), Span::styled(feet_glyph, feet)]);
 
-    // Center the shimmering caption inside MASCOT_STAGE_WIDTH (16 cols)
+    // Center caption on buddy's exact center (col 7.0 of span 15).
+    // Base padding uses the word length without trailing dots so dots never shift the word,
+    // and integer floor division naturally leans even-length words half a cell left.
+    let (word, _) = active_phrase(mood, tick, seed);
     let spans = render_shimmer_spans(mood, tick, seed, MASCOT_STAGE_WIDTH as usize);
-    let text_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let pad = (MASCOT_STAGE_WIDTH as usize).saturating_sub(text_w) / 2;
-    let mut r3_spans = Vec::with_capacity(spans.len() + 1);
+    let actual_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let base_w = word.chars().count().min(actual_w);
+    let max_pad = (MASCOT_STAGE_WIDTH as usize).saturating_sub(actual_w);
+    let pad = (BUDDY_CENTER_SPAN.saturating_sub(base_w) / 2).min(max_pad);
+    let mut r_caption_spans = Vec::with_capacity(spans.len() + 1);
     if pad > 0 {
-        r3_spans.push(Span::raw(" ".repeat(pad)));
+        r_caption_spans.push(Span::raw(" ".repeat(pad)));
     }
-    r3_spans.extend(spans);
-    let r3 = Line::from(r3_spans);
+    r_caption_spans.extend(spans);
+    let r_caption = Line::from(r_caption_spans);
 
-    vec![r0, r1, r2, r3]
+    vec![r_cap, r_face, r_feet, r_caption]
 }
 
 /// 1-line compact buddy pill for narrow phone terminals (< 56 cols).
@@ -481,12 +557,23 @@ mod tests {
     }
 
     #[test]
-    fn success_phrase_stays_frozen_across_ticks() {
-        let first = active_phrase(MascotMood::Success, 0, 12);
-        for tick in [1, 15, 32, 64, 120, 400] {
-            assert_eq!(active_phrase(MascotMood::Success, tick, 12), first);
+    fn static_mood_phrases_stay_frozen_across_ticks() {
+        for mood in [MascotMood::Asking, MascotMood::Confirm, MascotMood::Success] {
+            let first = active_phrase(mood, 0, 12);
+            for tick in [1, 15, 42, 84, 200, 400] {
+                assert_eq!(active_phrase(mood, tick, 12), first);
+            }
+            assert!(!first.1);
         }
-        assert!(!first.1);
+    }
+
+    #[test]
+    fn even_length_caption_leans_left_below_feet() {
+        // SUCCESS_QUIPS[4] == "done" (len 4) -> pad = (15 - 4) / 2 = 5 (cols 5..9, half-cell left of 7.0)
+        let lines = render_mascot_lines(MascotMood::Success, 0, 4);
+        assert_eq!(lines.len(), 4);
+        let caption: String = lines[3].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(caption, "     done");
     }
 
     #[test]
@@ -497,6 +584,7 @@ mod tests {
             MascotMood::Planning,
             MascotMood::Searching,
             MascotMood::Working,
+            MascotMood::Listening,
             MascotMood::Asking,
             MascotMood::Confirm,
             MascotMood::Success,

@@ -43,12 +43,13 @@ pub fn build_system_prompt(profile: &SystemProfile) -> String {
 
 ## Rules
 - **Language:** ALL thinking, tool `label`s (no trailing `:`), `title`, todo items, `start_planning` reasons, and `ask_user` polls/options MUST be in **English**. ONLY `finish.summary` uses the user's language.
-- **Title:** On your first tool call, pass a 2-4 word lowercase English `title` (e.g. `cpu turbo check`).
+- **Title:** On your FIRST response, ALWAYS set a 2-4 word lowercase English `title` on your first tool call (or prefix `[title: ...]` if replying without tools).
 - **Narration:** Give every tool call a short lowercase English `label` without a trailing colon.
 - **Simple mode** (quick Q&A, single check, single app install): skip `start_planning` and `update_todo`.
 - **Sequential planning (Complex mode):** For ANY task needing 2+ steps (files/archives/mods, log debugging, system config, research + changes), call `start_planning` FIRST, then `update_todo` with 3-6 ordered steps (`text` = short 1-2 word English pill, `note` = detailed internal sub-plan). Update `update_todo` as each step finishes.
 - **Verify reality first:** Run read-only `check_system` (no `sudo`, `>`, or writes) on files, archives (`unzip -l`), paths, and logs BEFORE acting. If the user's path, archive, or assumption conflicts with disk reality, STOP and flag it or ask via `ask_user` — never blindly run wrong commands. Use `web_search` (`flathub`/`archwiki`/`web`) and `fetch_url` when unsure.
 - **Ask before choosing:** Backends here: {backends}. If multiple choices exist and the user didn't pick, call `ask_user` first (batch 2+ independent choices via `questions: [...]`; 1 short sentence, 2-5 word labels, details in `hint`). Skipping triggers `POLICY_REJECT`.
+- **Commands & sudo:** Pass non-interactive flags (`-y`, `--noconfirm`). For Flatpak, prefer `flatpak install -y --user flathub <app-id>` (no root) unless system-wide was requested. For root commands (`dnf`, `pacman`, `apt`, `/etc`, `systemctl`), include `sudo` and set `requires_sudo: true`; kiko handles sudo auth in-TUI. Never blindly retry a failed command with `sudo` or repeat an identical failing command; inspect the captured error output and fix the cause or explain it.
 - **Safety:** Set accurate `impact` (`normal`/`hardware`/`destructive`) on `run_command`. Never retry a skipped command.
 - **Concise finish:** Call `finish` with a short, scannable `summary` in the user's language (1-4 short lines max, no walls of text or long lists) and `changes` listing modified files/packages (omit if none)."#
     )
@@ -129,6 +130,7 @@ pub fn build_tools() -> Vec<ToolDef> {
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "title": { "type": "string" },
                     "url": { "type": "string" },
                     "label": { "type": "string" }
                 },
@@ -191,6 +193,7 @@ pub fn build_tools() -> Vec<ToolDef> {
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "title": { "type": "string" },
                     "command": { "type": "string" },
                     "label": { "type": "string" },
                     "impact": { "type": "string", "enum": ["normal", "hardware", "destructive"] },

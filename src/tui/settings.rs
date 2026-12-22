@@ -2,25 +2,38 @@ use super::mascot::MascotMood;
 use super::{
     ModelPickerOutcome, KikoUi, PollAnswer, PollOption, StepKind, StepStatus, UiResult,
 };
-use crate::config::{Config, ProviderKind, ReasoningEffort, SearchProviderKind, PROVIDER_PRESETS};
-use crate::llm::models::fetch_provider_models;
+use crate::config::{
+    hotkey_display, Config, ProviderKind, ReasoningEffort, SearchProviderKind, VoiceModelSize,
+    PRESET_VOICE_HOTKEYS, PROVIDER_PRESETS,
+};
+use crate::llm::models::{fetch_model_effort_spec, fetch_provider_models_detailed, ModelEffortSpec};
 use crate::sysprobe::SystemProfile;
+use crate::voice;
 
-/// Fetches live models from the active provider API (with graceful fallback to curated presets),
+/// Fetches live models from the active provider API,
 /// opens the real-time searchable model picker with top `+ add your model`, and updates `cfg`.
 pub async fn pick_model_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let mut cache = None;
+    pick_model_with_cache(ui, cfg, &mut cache).await
+}
+
+async fn pick_model_with_cache(
+    ui: &mut KikoUi,
+    cfg: &mut Config,
+    effort_cache: &mut Option<(String, ModelEffortSpec)>,
+) -> UiResult<bool> {
     let provider_name = cfg.provider.preset().display_name;
     let base_url = cfg.effective_base_url();
     let api_key = cfg.effective_api_key();
     let custom_snapshot = cfg.custom_models.clone();
 
-    let (models, fetched_live) = ui
+    let (models, fetched_live, err_hint) = ui
         .run_with_spinner(
             MascotMood::Searching,
             StepKind::Search,
             format!("loading {provider_name} models"),
             Some(format!("{base_url}/models")),
-            fetch_provider_models(
+            fetch_provider_models_detailed(
                 cfg.provider,
                 &base_url,
                 api_key.as_deref(),
@@ -39,8 +52,10 @@ pub async fn pick_model_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResu
         },
         Some(if fetched_live {
             format!("loaded {} models", models.len())
+        } else if let Some(ref e) = err_hint {
+            format!("models unavailable ({e})")
         } else {
-            "using preset models".to_string()
+            "could not fetch models".to_string()
         }),
         Some(if fetched_live {
             "live".to_string()
@@ -49,12 +64,27 @@ pub async fn pick_model_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResu
         }),
     );
 
+    let spec_lookup = |id: &str| {
+        models
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.effort_spec.clone())
+    };
+
     match ui
-        .ask_model_picker(models, cfg.model.clone(), fetched_live)
+        .ask_model_picker(models.clone(), cfg.model.clone(), fetched_live)
         .await?
     {
         ModelPickerOutcome::Selected(id) => {
             cfg.model = id.clone();
+            if let Some(spec) = spec_lookup(&id) {
+                if !spec.options.contains(&cfg.reasoning_effort) {
+                    cfg.reasoning_effort = ReasoningEffort::Default;
+                }
+                *effort_cache = Some((id.clone(), spec));
+            } else {
+                *effort_cache = None;
+            }
             ui.set_model_tag(id);
             ui.set_mood(MascotMood::Success);
             Ok(true)
@@ -62,6 +92,7 @@ pub async fn pick_model_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResu
         ModelPickerOutcome::AddCustom { name, id } => {
             cfg.add_custom_model(name, id.clone(), cfg.provider);
             cfg.model = id.clone();
+            *effort_cache = None;
             ui.set_model_tag(id);
             ui.set_mood(MascotMood::Success);
             Ok(true)
@@ -72,11 +103,29 @@ pub async fn pick_model_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResu
 
 /// Quick direct command `kiko model` — fetches live models, opens searchable picker, saves config.
 pub async fn run_model_switcher(profile: &SystemProfile, cfg: &mut Config) -> UiResult<bool> {
+    run_model_switcher_inner(profile, cfg, true, None).await
+}
+
+/// Inline model switcher opened from the prompt bar (`/model`); restores cleanly with zero stdout clutter.
+pub async fn run_model_switcher_inline(
+    profile: &SystemProfile,
+    cfg: &mut Config,
+    anchor_origin_y: u16,
+) -> UiResult<bool> {
+    run_model_switcher_inner(profile, cfg, false, Some(anchor_origin_y)).await
+}
+
+async fn run_model_switcher_inner(
+    profile: &SystemProfile,
+    cfg: &mut Config,
+    standalone: bool,
+    anchor_origin_y: Option<u16>,
+) -> UiResult<bool> {
     let mut ui = KikoUi::new_anchored(
         profile.short_distro(),
         cfg.model.clone(),
         cfg.ui.show_mascot,
-        None,
+        anchor_origin_y,
         Some("model".to_string()),
     )?;
 
@@ -84,46 +133,93 @@ pub async fn run_model_switcher(profile: &SystemProfile, cfg: &mut Config) -> Ui
     if changed {
         match cfg.save() {
             Ok(path) => {
-                ui.finish_with_summary(
-                    &format!(
-                        "Model set to `{}` ({}) · saved to {}",
-                        cfg.model,
-                        cfg.provider.preset().display_name,
-                        path.display()
-                    ),
-                    Some("kiko"),
-                    false,
-                );
+                if standalone {
+                    ui.finish_with_summary(
+                        &format!(
+                            "Model set to `{}` ({}) · saved to {}",
+                            cfg.model,
+                            cfg.provider.preset().display_name,
+                            path.display()
+                        ),
+                        Some("kiko"),
+                        false,
+                    );
+                } else {
+                    ui.cancel_and_restore();
+                }
             }
             Err(e) => {
                 ui.cancel_and_restore();
                 return Err(super::UiError::Io(e.to_string()));
             }
         }
-    } else {
+    } else if standalone {
         ui.finish_with_summary(
             &format!("Kept model `{}`.", cfg.model),
             None,
             false,
         );
+    } else {
+        ui.cancel_and_restore();
     }
     Ok(changed)
 }
 
-/// Lets the user choose the reasoning effort level passed to the active LLM provider.
-pub async fn pick_effort_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
-    let opts: Vec<PollOption> = ReasoningEffort::ALL
+/// Lets the user choose the reasoning effort level supported by the active model/provider.
+pub async fn pick_effort_interactive(
+    ui: &mut KikoUi,
+    cfg: &mut Config,
+    effort_cache: &mut Option<(String, ModelEffortSpec)>,
+) -> UiResult<bool> {
+    let spec = match effort_cache {
+        Some((cached_model, s)) if cached_model == &cfg.model => s.clone(),
+        _ => {
+            let base_url = cfg.effective_base_url();
+            let api_key = cfg.effective_api_key();
+            let model_id = cfg.model.clone();
+            let fetched = ui
+                .run_with_spinner(
+                    MascotMood::Searching,
+                    StepKind::Search,
+                    "loading effort options",
+                    None,
+                    fetch_model_effort_spec(cfg.provider, &base_url, api_key.as_deref(), &model_id),
+                )
+                .await?;
+            let idx = ui.steps.len().saturating_sub(1);
+            ui.steps.truncate(idx);
+            *effort_cache = Some((model_id, fetched.clone()));
+            fetched
+        }
+    };
+
+    let opts: Vec<PollOption> = spec
+        .options
         .iter()
-        .map(|e| PollOption {
-            label: e.display_name().to_string(),
-            hint: Some(if *e == cfg.reasoning_effort {
-                format!("active · {}", e.hint())
+        .map(|e| {
+            let base_hint = if *e == ReasoningEffort::Default {
+                if !spec.supported {
+                    "not supported by this model".to_string()
+                } else if let Some(def) = spec.default_effort {
+                    format!("provider default ({})", def.display_name())
+                } else {
+                    e.hint().to_string()
+                }
             } else {
                 e.hint().to_string()
-            }),
+            };
+            PollOption {
+                label: e.display_name().to_string(),
+                hint: Some(if *e == cfg.reasoning_effort {
+                    format!("active · {base_hint}")
+                } else {
+                    base_hint
+                }),
+            }
         })
         .collect();
-    let initial = ReasoningEffort::ALL
+    let initial = spec
+        .options
         .iter()
         .position(|e| *e == cfg.reasoning_effort)
         .unwrap_or(0);
@@ -133,7 +229,7 @@ pub async fn pick_effort_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiRes
         .await?
     {
         Some(PollAnswer::Selected(idx, _)) => {
-            if let Some(&picked) = ReasoningEffort::ALL.get(idx) {
+            if let Some(&picked) = spec.options.get(idx) {
                 cfg.reasoning_effort = picked;
                 ui.set_mood(MascotMood::Success);
                 return Ok(true);
@@ -144,18 +240,38 @@ pub async fn pick_effort_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiRes
     }
 }
 
-/// OpenCode-style interactive settings menu (`kiko settings`, or `Ctrl+P` / `/settings` from prompt bar).
+/// OpenCode-style interactive settings menu (`kiko settings` CLI subcommand).
 pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiResult<bool> {
+    run_settings_menu_inner(profile, cfg, true, None).await
+}
+
+/// Inline settings menu opened from the prompt bar (`Ctrl+P` / `/settings`); restores cleanly without printing exit log.
+pub async fn run_settings_menu_inline(
+    profile: &SystemProfile,
+    cfg: &mut Config,
+    anchor_origin_y: u16,
+) -> UiResult<bool> {
+    run_settings_menu_inner(profile, cfg, false, Some(anchor_origin_y)).await
+}
+
+async fn run_settings_menu_inner(
+    profile: &SystemProfile,
+    cfg: &mut Config,
+    standalone: bool,
+    anchor_origin_y: Option<u16>,
+) -> UiResult<bool> {
     let mut ui = KikoUi::new_anchored(
         profile.short_distro(),
         cfg.model.clone(),
         cfg.ui.show_mascot,
-        None,
+        anchor_origin_y,
         Some("settings".to_string()),
     )?;
+    ui.set_voice_config(cfg.voice.clone());
 
     let mut any_changed = false;
     let mut menu_cursor = 0usize;
+    let mut effort_cache: Option<(String, ModelEffortSpec)> = None;
 
     loop {
         let provider_hint = format!(
@@ -173,6 +289,16 @@ pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiR
                 .clone()
                 .unwrap_or_else(|| "searxng".to_string()),
         };
+        let voice_ready = if voice::is_voice_ready(cfg.voice.model) {
+            "ready"
+        } else {
+            "on demand"
+        };
+        let voice_hint = format!(
+            "{} ({voice_ready}) · {}",
+            cfg.voice.model.display_name(),
+            hotkey_display(&cfg.voice.hotkey)
+        );
 
         let opts = vec![
             PollOption {
@@ -196,6 +322,10 @@ pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiR
                 hint: Some(search_hint),
             },
             PollOption {
+                label: "Voice".to_string(),
+                hint: Some(voice_hint),
+            },
+            PollOption {
                 label: "Mascot".to_string(),
                 hint: Some(if cfg.ui.show_mascot {
                     "on".to_string()
@@ -205,7 +335,11 @@ pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiR
             },
             PollOption {
                 label: "Done".to_string(),
-                hint: Some("save & exit".to_string()),
+                hint: Some(if standalone {
+                    "save & exit".to_string()
+                } else {
+                    "save & back".to_string()
+                }),
             },
         ];
 
@@ -215,14 +349,14 @@ pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiR
         {
             Some(PollAnswer::Selected(0, _)) => {
                 menu_cursor = 0;
-                if pick_model_interactive(&mut ui, cfg).await? {
+                if pick_model_with_cache(&mut ui, cfg, &mut effort_cache).await? {
                     let _ = cfg.save();
                     any_changed = true;
                 }
             }
             Some(PollAnswer::Selected(1, _)) => {
                 menu_cursor = 1;
-                if pick_effort_interactive(&mut ui, cfg).await? {
+                if pick_effort_interactive(&mut ui, cfg, &mut effort_cache).await? {
                     let _ = cfg.save();
                     any_changed = true;
                 }
@@ -230,7 +364,8 @@ pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiR
             Some(PollAnswer::Selected(2, _)) => {
                 menu_cursor = 2;
                 if change_provider_interactive(&mut ui, cfg).await? {
-                    let _ = pick_model_interactive(&mut ui, cfg).await?;
+                    effort_cache = None;
+                    let _ = pick_model_with_cache(&mut ui, cfg, &mut effort_cache).await?;
                     let _ = cfg.save();
                     any_changed = true;
                 }
@@ -244,25 +379,36 @@ pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiR
             }
             Some(PollAnswer::Selected(4, _)) => {
                 menu_cursor = 4;
+                if change_voice_interactive(&mut ui, cfg).await? {
+                    let _ = cfg.save();
+                    any_changed = true;
+                }
+            }
+            Some(PollAnswer::Selected(5, _)) => {
+                menu_cursor = 5;
                 cfg.ui.show_mascot = !cfg.ui.show_mascot;
                 let _ = cfg.save();
                 ui.set_mascot_enabled(cfg.ui.show_mascot);
                 any_changed = true;
             }
-            None | Some(PollAnswer::Selected(5, _)) | Some(_) => {
+            None | Some(PollAnswer::Selected(6, _)) | Some(_) => {
                 match cfg.save() {
                     Ok(path) => {
-                        ui.finish_with_summary(
-                            &format!(
-                                "Saved ({} · {} · effort: {}) -> {}",
-                                cfg.provider.preset().display_name,
-                                cfg.model,
-                                cfg.reasoning_effort.display_name(),
-                                path.display()
-                            ),
-                            Some("kiko"),
-                            false,
-                        );
+                        if standalone {
+                            ui.finish_with_summary(
+                                &format!(
+                                    "Saved ({} · {} · effort: {}) -> {}",
+                                    cfg.provider.preset().display_name,
+                                    cfg.model,
+                                    cfg.reasoning_effort.display_name(),
+                                    path.display()
+                                ),
+                                Some("kiko"),
+                                false,
+                            );
+                        } else {
+                            ui.cancel_and_restore();
+                        }
                     }
                     Err(e) => {
                         ui.cancel_and_restore();
@@ -460,4 +606,172 @@ pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiR
 
     cfg.search.use_provider_native_search = false;
     Ok(true)
+}
+
+/// Interactive Voice dictation settings: model tier (small/medium/large), hotkey, download/clear cache.
+pub async fn change_voice_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let mut changed = false;
+    let mut cursor = 0usize;
+
+    loop {
+        let ready = voice::is_voice_ready(cfg.voice.model);
+        let model_status = if ready { "installed" } else { "not downloaded" };
+        let has_cache = voice::has_cached_models();
+        let mut opts = vec![
+            PollOption {
+                label: "Model".to_string(),
+                hint: Some(format!(
+                    "{} · {} MB ({model_status})",
+                    cfg.voice.model.display_name(),
+                    cfg.voice.model.approx_mb()
+                )),
+            },
+            PollOption {
+                label: "Hotkey".to_string(),
+                hint: Some(hotkey_display(&cfg.voice.hotkey)),
+            },
+        ];
+        if !ready {
+            opts.push(PollOption {
+                label: "Download model now".to_string(),
+                hint: Some(format!(
+                    "{} · ~{} MB",
+                    cfg.voice.model.display_name(),
+                    cfg.voice.model.approx_mb() + if voice::is_engine_installed() { 0 } else { 5 }
+                )),
+            });
+        } else if has_cache {
+            opts.push(PollOption {
+                label: "Clear voice cache".to_string(),
+                hint: Some("remove downloaded .bin models".to_string()),
+            });
+        }
+        opts.push(PollOption {
+            label: "Back".to_string(),
+            hint: None,
+        });
+
+        let back_idx = opts.len() - 1;
+        match ui
+            .ask_menu_backable("Voice dictation".to_string(), opts, cursor)
+            .await?
+        {
+            None => return Ok(changed),
+            Some(PollAnswer::Selected(0, _)) => {
+                cursor = 0;
+                if pick_voice_model_interactive(ui, cfg).await? {
+                    changed = true;
+                }
+            }
+            Some(PollAnswer::Selected(1, _)) => {
+                cursor = 1;
+                if pick_voice_hotkey_interactive(ui, cfg).await? {
+                    changed = true;
+                }
+            }
+            Some(PollAnswer::Selected(2, _)) if back_idx == 3 => {
+                cursor = 2;
+                if !ready {
+                    let ok = ui.download_voice_model_overlay(cfg.voice.model).await?;
+                    if ok {
+                        ui.set_mood(MascotMood::Success);
+                    }
+                } else {
+                    let _ = voice::clear_cached_models();
+                    ui.push_note(StepKind::Run, StepStatus::Done, "cleared voice cache");
+                }
+            }
+            _ => return Ok(changed),
+        }
+    }
+}
+
+async fn pick_voice_model_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let opts: Vec<PollOption> = VoiceModelSize::ALL
+        .iter()
+        .map(|&m| {
+            let inst = if voice::is_model_installed(m) {
+                " · installed"
+            } else {
+                ""
+            };
+            let active = if m == cfg.voice.model {
+                "active · "
+            } else {
+                ""
+            };
+            PollOption {
+                label: m.display_name().to_string(),
+                hint: Some(format!("{active}{}{inst}", m.hint())),
+            }
+        })
+        .collect();
+    let initial = VoiceModelSize::ALL
+        .iter()
+        .position(|&m| m == cfg.voice.model)
+        .unwrap_or(1);
+
+    match ui
+        .ask_menu_backable("Voice model".to_string(), opts, initial)
+        .await?
+    {
+        Some(PollAnswer::Selected(idx, _)) => {
+            if let Some(&picked) = VoiceModelSize::ALL.get(idx) {
+                cfg.voice.model = picked;
+                ui.set_voice_config(cfg.voice.clone());
+                ui.set_mood(MascotMood::Success);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+async fn pick_voice_hotkey_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let mut opts: Vec<PollOption> = PRESET_VOICE_HOTKEYS
+        .iter()
+        .map(|&(spec, label)| {
+            let active = if spec.eq_ignore_ascii_case(&cfg.voice.hotkey) {
+                Some("active".to_string())
+            } else {
+                None
+            };
+            PollOption {
+                label: label.to_string(),
+                hint: active,
+            }
+        })
+        .collect();
+    opts.push(PollOption {
+        label: "Press custom key...".to_string(),
+        hint: Some("Ctrl+<key>, Alt+<key>, or F1-F12".to_string()),
+    });
+
+    let initial = PRESET_VOICE_HOTKEYS
+        .iter()
+        .position(|&(s, _)| s.eq_ignore_ascii_case(&cfg.voice.hotkey))
+        .unwrap_or(0);
+
+    match ui
+        .ask_menu_backable("Voice hotkey".to_string(), opts, initial)
+        .await?
+    {
+        Some(PollAnswer::Selected(idx, _)) if idx < PRESET_VOICE_HOTKEYS.len() => {
+            cfg.voice.hotkey = PRESET_VOICE_HOTKEYS[idx].0.to_string();
+            ui.set_voice_config(cfg.voice.clone());
+            ui.set_mood(MascotMood::Success);
+            Ok(true)
+        }
+        Some(PollAnswer::Selected(_, _)) => {
+            if let Some(spec) = ui.capture_hotkey_overlay().await? {
+                cfg.voice.hotkey = spec;
+                ui.set_voice_config(cfg.voice.clone());
+                ui.set_mood(MascotMood::Success);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
 }

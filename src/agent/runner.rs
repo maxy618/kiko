@@ -15,10 +15,112 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 const LOOP_GUARD_IDENTICAL_FAILS: usize = 5;
 const RUNAWAY_SAFETY_CEILING: usize = 200;
+
+#[derive(Default)]
+struct SudoSession {
+    keepalive: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for SudoSession {
+    fn drop(&mut self) {
+        if let Some(h) = self.keepalive.take() {
+            h.abort();
+        }
+    }
+}
+
+impl SudoSession {
+    fn start_keepalive(&mut self) {
+        if self.keepalive.is_some() {
+            return;
+        }
+        self.keepalive = Some(tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(55)).await;
+                let _ = Command::new("sudo")
+                    .args(["-n", "-v"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+        }));
+    }
+
+    async fn ensure_authenticated(&mut self, ui: &mut KikoUi) -> std::result::Result<bool, UiError> {
+        let already = Command::new("sudo")
+            .args(["-n", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if already {
+            self.start_keepalive();
+            return Ok(true);
+        }
+
+        for attempt in 0..3 {
+            let hint = if attempt == 0 {
+                "cached once for this session via sudo -v · never saved"
+            } else {
+                "wrong password — try again (esc to skip)"
+            };
+            let Some(mut pw) = ui
+                .prompt_text_backable(
+                    "sudo password".to_string(),
+                    "pass ›".to_string(),
+                    String::new(),
+                    true,
+                    hint.to_string(),
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+
+            let mut child = match Command::new("sudo")
+                .args(["-S", "-p", "", "-v"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    pw.clear();
+                    return Ok(false);
+                }
+            };
+
+            if let Some(mut stdin) = child.stdin.take() {
+                let mut buf = pw.clone();
+                buf.push('\n');
+                let _ = stdin.write_all(buf.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+                buf.clear();
+            }
+            pw.clear();
+
+            let ok = child.wait().await.map(|s| s.success()).unwrap_or(false);
+            if ok {
+                self.start_keepalive();
+                return Ok(true);
+            }
+        }
+
+        ui.push_note(StepKind::Guard, StepStatus::Warn, "sudo auth failed");
+        Ok(false)
+    }
+}
 
 struct FinalSummary {
     summary: String,
@@ -40,8 +142,9 @@ pub async fn run_agent(
     let mut guard = PolicyGuard::new(prompt.clone(), profile.install_backends());
     let mut messages = vec![Message::user(prompt.clone())];
     let mut session_log = SessionLog::start(&profile.short_distro(), &config.model, &prompt);
-    let mut session_title = compact_fallback_title(&prompt, 28);
+    let mut session_title = String::new();
     let mut title_set_by_llm = false;
+    let mut sudo_session = SudoSession::default();
     let mut active_prompt = prompt.clone();
     let mut all_changes: Vec<String> = Vec::new();
     let mut last_summary = String::new();
@@ -52,9 +155,11 @@ pub async fn run_agent(
         config.model.clone(),
         config.ui.show_mascot,
         anchor_origin_y,
-        Some(prompt),
+        None,
     )
     .map_err(|e| anyhow!(e))?;
+    ui.set_title_pending(true);
+    ui.set_voice_config(config.voice.clone());
 
     loop {
         let outcome = run_loop(
@@ -69,6 +174,7 @@ pub async fn run_agent(
             &mut session_log,
             &mut session_title,
             &mut title_set_by_llm,
+            &mut sudo_session,
         )
         .await;
 
@@ -118,8 +224,13 @@ pub async fn run_agent(
             Err(UiError::Cancelled) => {
                 session_log.log_event("status", "cancelled by user");
                 let done_steps = ui.done_step_count();
+                let display_title = if session_title.is_empty() {
+                    compact_fallback_title(&active_prompt, 28)
+                } else {
+                    session_title.clone()
+                };
                 ui.finish_session_log(&ExitLogData {
-                    title: &session_title,
+                    title: &display_title,
                     summary: &last_summary,
                     changes: &all_changes,
                     executed: session_log.executed_commands(),
@@ -152,12 +263,13 @@ async fn run_loop(
     session_log: &mut SessionLog,
     session_title: &mut String,
     title_set_by_llm: &mut bool,
+    sudo_session: &mut SudoSession,
 ) -> std::result::Result<FinalSummary, UiError> {
     let mut next_llm_mood = MascotMood::Thinking;
     let mut last_fail_sig: Option<String> = None;
     let mut consecutive_same_fail = 0usize;
 
-    for _step in 0..RUNAWAY_SAFETY_CEILING {
+    for step_idx in 0..RUNAWAY_SAFETY_CEILING {
         trim::compact_old_tool_messages(messages, 2, 450);
         let wait_label = if next_llm_mood == MascotMood::Planning {
             "planning..."
@@ -233,6 +345,10 @@ async fn run_loop(
         }
 
         if resp.tool_calls.is_empty() {
+            if step_idx == 0 && !*title_set_by_llm {
+                let fb = compact_fallback_title(user_prompt, 28);
+                apply_llm_title(&fb, ui, session_log, session_title, title_set_by_llm);
+            }
             let text = if clean_text.trim().is_empty() {
                 "Done.".to_string()
             } else {
@@ -579,6 +695,27 @@ async fn run_loop(
                                             ),
                                         ));
                                     } else {
+                                        if command_uses_sudo(&approved_cmd, requires_sudo)
+                                            && !sudo_session.ensure_authenticated(ui).await?
+                                        {
+                                            session_log.log_event(
+                                                "skip",
+                                                &format!("sudo auth cancelled :: {approved_cmd}"),
+                                            );
+                                            ui.push_note(
+                                                StepKind::Run,
+                                                StepStatus::Warn,
+                                                "skipped: sudo auth cancelled",
+                                            );
+                                            messages.push(Message::tool_result(
+                                                call.id,
+                                                call.name,
+                                                format!(
+                                                    "User cancelled sudo authentication for `{approved_cmd}`. Do NOT retry without asking."
+                                                ),
+                                            ));
+                                            continue;
+                                        }
                                         let (code, out) = ui
                                             .run_with_spinner(
                                                 MascotMood::Working,
@@ -705,6 +842,11 @@ async fn run_loop(
                 }
             }
         }
+
+        if step_idx == 0 && !*title_set_by_llm {
+            let fb = compact_fallback_title(user_prompt, 28);
+            apply_llm_title(&fb, ui, session_log, session_title, title_set_by_llm);
+        }
     }
 
     Ok(FinalSummary {
@@ -751,13 +893,20 @@ pub async fn run_demo(
         "demo".to_string(),
         show_mascot,
         anchor_origin_y,
-        Some(demo_prompt),
+        if showcase || complex {
+            None
+        } else {
+            Some(demo_prompt.clone())
+        },
     )
     .map_err(|e| anyhow!(e))?;
+    if showcase || complex {
+        ui.set_title_pending(true);
+    }
 
     let flow: std::result::Result<FinalSummary, UiError> = if complex {
         async {
-            // Phase 1: visible `planning...` state before checklist appears
+            // Phase 1: visible `planning...` state + scrambling title before checklist appears
             let _ = ui
                 .run_with_spinner(
                     MascotMood::Planning,
@@ -770,6 +919,7 @@ pub async fn run_demo(
             if ui.steps.last().map(|s| s.label.as_str()) == Some("planning...") {
                 ui.steps.pop();
             }
+            ui.set_session_title("disable turbo boost".to_string());
 
             let make_plan = |active: usize| -> Vec<TodoItem> {
                 ["Audit", "Search", "Method", "Service", "Verify"]
@@ -937,6 +1087,7 @@ pub async fn run_demo(
                 if ui.steps.last().map(|s| s.label.as_str()) == Some("thinking...") {
                     ui.steps.pop();
                 }
+                ui.set_session_title(compact_fallback_title(&demo_prompt, 28));
             }
 
             let check_cmd = "command -v telegram-desktop || flatpak list 2>/dev/null | grep -i telegram || echo 'not installed'";
@@ -1081,22 +1232,71 @@ pub async fn run_demo(
     }
 }
 
-/// Returns true only when a command genuinely needs a live interactive TTY (e.g. sudo password, ssh, editors).
-/// Non-interactive commands (unzip, tar, rm, cp, mkdir, flatpak -y, etc.) run captured inside the TUI card so
-/// verbose stdout never floods or corrupts the terminal layout.
-pub fn needs_interactive_tty(cmd: &str, requires_sudo: bool) -> bool {
+/// Returns true when a command invokes `sudo` (or the LLM set `requires_sudo`).
+pub fn command_uses_sudo(cmd: &str, requires_sudo: bool) -> bool {
     if requires_sudo {
         return true;
     }
     let lower = cmd.to_lowercase();
     let padded = format!(" {lower} ");
-    for pat in [
-        " sudo ", " doas ", " pkexec ", " su ", " passwd", " ssh ", " vim ", " nvim ",
-        " nano ", " vi ", " less ", " man ", " top ", " htop ", " btop ", " fzf ",
-        "| sudo ", "|sudo ", ";sudo ", "&&sudo ",
-    ] {
+    for pat in [" sudo ", "|sudo ", "| sudo ", ";sudo ", "&&sudo "] {
         if padded.contains(pat) {
             return true;
+        }
+    }
+    false
+}
+
+/// Returns true only when a command genuinely needs a live interactive TTY (editors, ssh, htop,
+/// or package managers missing non-interactive flags). Non-interactive `sudo` commands are
+/// authenticated in-TUI via `SudoSession` and executed captured inside the card.
+pub fn needs_interactive_tty(cmd: &str, _requires_sudo: bool) -> bool {
+    let lower = cmd.to_lowercase();
+    let padded = format!(" {lower} ");
+    for seg in lower.split(&[';', '|', '\n'][..]) {
+        for sub in seg.split("&&") {
+            for part in sub.split("||") {
+                let mut tokens = part.split_whitespace();
+                let bin = loop {
+                    let Some(tok) = tokens.next() else {
+                        break "";
+                    };
+                    if tok == "sudo" || tok == "env" || (tok.contains('=') && !tok.starts_with('-')) {
+                        if tok == "sudo" {
+                            // skip short sudo flags like -E, -H, -n
+                            while let Some(peek) = tokens.clone().next() {
+                                if peek.starts_with('-') && peek != "--" {
+                                    tokens.next();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    break tok.rsplit('/').next().unwrap_or(tok);
+                };
+                if matches!(
+                    bin,
+                    "doas"
+                        | "pkexec"
+                        | "su"
+                        | "passwd"
+                        | "ssh"
+                        | "vim"
+                        | "nvim"
+                        | "nano"
+                        | "vi"
+                        | "less"
+                        | "man"
+                        | "top"
+                        | "htop"
+                        | "btop"
+                        | "fzf"
+                ) {
+                    return true;
+                }
+            }
         }
     }
     // Interactive package managers without non-interactive flags
@@ -1120,6 +1320,8 @@ async fn run_captured_command(cmd: &str) -> (i32, String) {
     let fut = Command::new("sh")
         .arg("-c")
         .arg(cmd)
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output();
@@ -1483,11 +1685,18 @@ mod tests {
         assert!(!needs_interactive_tty("rm -rf /tmp/kiko-sandbox/old", false));
         assert!(!needs_interactive_tty("flatpak install -y flathub org.telegram.desktop", false));
         assert!(!needs_interactive_tty("sudo_var=1 echo ok", false));
-        assert!(needs_interactive_tty("sudo dnf install -y htop", false));
-        assert!(needs_interactive_tty("echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo", false));
+        assert!(!command_uses_sudo("sudo_var=1 echo ok", false));
+        assert!(!needs_interactive_tty("sudo dnf install -y htop", false));
+        assert!(command_uses_sudo("sudo dnf install -y htop", false));
+        assert!(!needs_interactive_tty("sudo flatpak install -y flathub com.discordapp.Discord", true));
+        assert!(command_uses_sudo("sudo flatpak install -y flathub com.discordapp.Discord", true));
+        assert!(!needs_interactive_tty("echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo", false));
+        assert!(command_uses_sudo("echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo", false));
         assert!(needs_interactive_tty("pacman -S telegram-desktop", false));
         assert!(!needs_interactive_tty("pacman -S --noconfirm telegram-desktop", false));
         assert!(needs_interactive_tty("ssh user@host", false));
-        assert!(needs_interactive_tty("unzip -o foo.zip", true));
+        assert!(needs_interactive_tty("vim /etc/fstab", false));
+        assert!(!needs_interactive_tty("unzip -o foo.zip", true));
+        assert!(command_uses_sudo("unzip -o foo.zip", true));
     }
 }
