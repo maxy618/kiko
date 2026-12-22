@@ -5,7 +5,7 @@
 Linux terminal assistant written in Rust. Reads your distro, kernel, GPU, and package managers from `/etc` and `/proc`, checks your system before changing anything, and asks before running commands.
 
 - `3.9 MB` stripped binary (`libc` + `libgcc_s` only, no runtime)
-- `~1,513` tokens total prompt and tool schemas (`~737` system + `~776` tools)
+- `~1,508` tokens total prompt and tool schemas (`~732` system + `~776` tools)
 - No daemon, no telemetry
 
 ## Install

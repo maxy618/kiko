@@ -347,7 +347,6 @@ enum ActivePanel {
         summary: String,
         next_tip: Option<String>,
         is_error: bool,
-        summary_scroll: usize,
         input: PromptLineState,
     },
     TextInput {
@@ -1529,7 +1528,6 @@ impl KikoUi {
             summary,
             next_tip,
             is_error,
-            summary_scroll: 0,
             input: PromptLineState::default(),
         };
         self.render()?;
@@ -1577,28 +1575,11 @@ impl KikoUi {
             let mut done: Option<Option<String>> = None;
             let mut trigger_voice = false;
             let v_hotkey = self.voice_cfg.hotkey.clone();
-            if let ActivePanel::FollowUp {
-                summary_scroll,
-                input,
-                ..
-            } = &mut self.panel
-            {
+            if let ActivePanel::FollowUp { input, .. } = &mut self.panel {
                 if matches_hotkey(&v_hotkey, &key) {
                     trigger_voice = true;
                 } else {
                     match key.code {
-                        KeyCode::Up => {
-                            *summary_scroll = summary_scroll.saturating_sub(1);
-                        }
-                        KeyCode::Down => {
-                            *summary_scroll = summary_scroll.saturating_add(1);
-                        }
-                        KeyCode::PageUp => {
-                            *summary_scroll = summary_scroll.saturating_sub(4);
-                        }
-                        KeyCode::PageDown => {
-                            *summary_scroll = summary_scroll.saturating_add(4);
-                        }
                         KeyCode::Esc if input.is_empty() => {
                             done = Some(None);
                         }
@@ -2177,11 +2158,10 @@ impl KikoUi {
                     .direction(Direction::Horizontal)
                     .constraints([
                         Constraint::Min(36),
-                        Constraint::Length(1),
                         Constraint::Length(MASCOT_STAGE_WIDTH),
                     ])
                     .split(outer_rows[2]);
-                (cols[0], Some(cols[2]))
+                (cols[0], Some(cols[1]))
             } else {
                 (outer_rows[2], None)
             };
@@ -2745,11 +2725,9 @@ impl KikoUi {
                     summary,
                     next_tip,
                     is_error,
-                    summary_scroll,
                     input,
                 } => {
                     let max_summary_rows = body_h.saturating_sub(2).max(1);
-                    let mut is_scrollable = false;
                     let ph = if *is_error {
                         let (badge, headline, hint) = format_friendly_error(summary);
                         let err_bg = Color::Rgb(42, 24, 30);
@@ -2811,21 +2789,22 @@ impl KikoUi {
                         "try again or ask something else..."
                     } else {
                         let plain_sum = strip_markdown_plain(summary);
-                        let wrapped = wrap_words(&plain_sum, left_w.saturating_sub(2).max(10));
+                        let wrap_w = left_w.saturating_sub(2).max(10);
+                        let wrapped = wrap_words(&plain_sum, wrap_w);
                         let show_tip = next_tip
                             .as_deref()
                             .filter(|t| !t.trim().is_empty())
                             .filter(|_| wrapped.len() < max_summary_rows);
-                        let overflow = wrapped.len() > max_summary_rows;
-                        let reserve = usize::from(show_tip.is_some()) + usize::from(overflow);
+                        let reserve = usize::from(show_tip.is_some());
                         let take_n = max_summary_rows.saturating_sub(reserve).max(1);
-                        let max_scroll = wrapped.len().saturating_sub(take_n);
-                        let start = (*summary_scroll).min(max_scroll);
-                        let end = (start + take_n).min(wrapped.len());
-                        is_scrollable = overflow;
+                        let display_lines = if wrapped.len() > take_n {
+                            wrap_words(&truncate_summary_to_fit(summary, wrap_w, take_n), wrap_w)
+                        } else {
+                            wrapped
+                        };
 
-                        for (offset, wline) in wrapped[start..end].iter().enumerate() {
-                            if start == 0 && offset == 0 {
+                        for (offset, wline) in display_lines.iter().take(take_n).enumerate() {
+                            if offset == 0 {
                                 lines.push(Line::from(vec![
                                     Span::styled("✓ ", Style::default().fg(GREEN)),
                                     Span::styled(wline.clone(), Style::default().fg(TEXT_BRIGHT)),
@@ -2836,13 +2815,6 @@ impl KikoUi {
                                     Span::styled(wline.clone(), Style::default().fg(TEXT_MAIN)),
                                 ]));
                             }
-                        }
-                        if overflow {
-                            let ind = format!(" ↑↓ {}-{}/{} ", start + 1, end, wrapped.len());
-                            lines.push(Line::from(Span::styled(
-                                ind,
-                                Style::default().fg(TEXT_DIM).bg(SURFACE_KEYCAP),
-                            )));
                         }
                         if let Some(tip) = show_tip {
                             let clean_tip = tip.trim().replace('`', "");
@@ -2878,9 +2850,6 @@ impl KikoUi {
                         caps.push(("⏎", "done"));
                     } else {
                         caps.push(("⏎", "send"));
-                    }
-                    if is_scrollable {
-                        caps.push(("↑↓", "scroll"));
                     }
                     caps.push((voice_badge.as_str(), "voice"));
                     if has_trace {
@@ -3096,6 +3065,35 @@ impl KikoUi {
         }
         Ok(())
     }
+
+    /// Returns `(wrap_w, max_lines)` matching the visible FollowUp summary area.
+    pub fn followup_text_capacity(&self) -> (usize, usize) {
+        let (cols, rows) = term_size().unwrap_or(self.last_term_size);
+        let card_w = cols.min(MAX_CARD_WIDTH);
+        let card_h = INLINE_HEIGHT.min(rows.saturating_sub(2).max(8));
+        let inner_raw_w = card_w.saturating_sub(2);
+        let inner_raw_h = card_h.saturating_sub(2);
+        let pad_x = u16::from(inner_raw_w >= 20);
+        let inner_w = inner_raw_w.saturating_sub(pad_x * 2);
+        let inner_h = inner_raw_h;
+        let has_side_buddy = self.show_mascot
+            && card_w >= MIN_MASCOT_TERMINAL_WIDTH
+            && inner_h >= MASCOT_HEIGHT + 2;
+        let left_w = if has_side_buddy {
+            inner_w
+                .saturating_sub(MASCOT_STAGE_WIDTH)
+                .max(36)
+                .min(inner_w) as usize
+        } else {
+            inner_w as usize
+        };
+        let main_h = inner_h.saturating_sub(2) as usize;
+        let footer_and_todo_h = if self.todos.is_empty() { 2 } else { 4 };
+        let body_h = main_h.saturating_sub(footer_and_todo_h).max(3);
+        let max_lines = body_h.saturating_sub(2).max(1);
+        let wrap_w = left_w.saturating_sub(2).max(10);
+        (wrap_w, max_lines)
+    }
 }
 
 impl Drop for KikoUi {
@@ -3109,6 +3107,43 @@ impl Drop for KikoUi {
             self.restored = true;
         }
     }
+}
+
+/// Measures whether a stripped summary overflows `(wrap_w, max_lines)`.
+/// Returns `Some((overflow_lines, overflow_chars))` when it does not fit, else `None`.
+pub fn measure_summary_overflow(text: &str, wrap_w: usize, max_lines: usize) -> Option<(usize, usize)> {
+    let w = wrap_w.max(1);
+    let cap = max_lines.max(1);
+    let wrapped = wrap_words(&strip_markdown_plain(text), w);
+    if wrapped.len() <= cap {
+        return None;
+    }
+    let over_lines = wrapped.len() - cap;
+    let over_chars: usize = wrapped[cap..].iter().map(|l| l.chars().count()).sum();
+    Some((over_lines, over_chars))
+}
+
+/// Truncates a summary with a trailing `'…'` so it strictly fits within `(wrap_w, max_lines)`.
+pub fn truncate_summary_to_fit(text: &str, wrap_w: usize, max_lines: usize) -> String {
+    if measure_summary_overflow(text, wrap_w, max_lines).is_none() {
+        return text.to_string();
+    }
+    let w = wrap_w.max(1);
+    let cap = max_lines.max(1);
+    let wrapped = wrap_words(&strip_markdown_plain(text), w);
+    let mut kept = wrapped[..cap].to_vec();
+    if let Some(last) = kept.last_mut() {
+        let mut trimmed = last.trim_end().to_string();
+        while !trimmed.is_empty() && trimmed.width() + 1 > w {
+            trimmed.pop();
+            trimmed = trimmed.trim_end().to_string();
+        }
+        if !trimmed.ends_with('…') {
+            trimmed.push('…');
+        }
+        *last = trimmed;
+    }
+    kept.join("\n")
 }
 
 fn render_hairline(width: usize) -> Line<'static> {
@@ -4392,5 +4427,27 @@ mod tests {
         assert_eq!(f0.width(), 16);
         assert_eq!(f1.width(), 16);
         assert_ne!(f0, f1);
+    }
+
+    #[test]
+    fn summary_overflow_measurement_and_truncation_fit_strictly() {
+        let short = "All packages updated.";
+        assert_eq!(measure_summary_overflow(short, 30, 3), None);
+        assert_eq!(truncate_summary_to_fit(short, 30, 3), short);
+
+        let mixed = "line one alpha\nline two beta\nline three gamma\nчетвёртая строка\nпятая";
+        let expected_over = ("четвёртая строка".chars().count()) + ("пятая".chars().count());
+        assert_eq!(measure_summary_overflow(mixed, 20, 3), Some((2, expected_over)));
+
+        let clipped = truncate_summary_to_fit(mixed, 20, 3);
+        assert!(clipped.ends_with('…'));
+        assert_eq!(measure_summary_overflow(&clipped, 20, 3), None);
+
+        // Tight single-line wrap where last line fills width completely
+        let tight = "aaaaaaaaaa bbbbbbbbbb cccccccccc";
+        assert!(measure_summary_overflow(tight, 10, 2).is_some());
+        let clipped_tight = truncate_summary_to_fit(tight, 10, 2);
+        assert!(clipped_tight.ends_with('…'));
+        assert_eq!(measure_summary_overflow(&clipped_tight, 10, 2), None);
     }
 }

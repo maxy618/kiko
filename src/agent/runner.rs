@@ -8,8 +8,9 @@ use crate::search::{format_results_for_llm, WebSearcher};
 use crate::sysprobe::SystemProfile;
 use crate::tui::mascot::MascotMood;
 use crate::tui::{
-    compact_fallback_title, ConfirmAction, ExitLogData, KikoUi, PollAnswer, PollOption,
-    PollQuestion, StepKind, StepStatus, TodoItem, TodoStatus, UiError,
+    compact_fallback_title, measure_summary_overflow, truncate_summary_to_fit, ConfirmAction,
+    ExitLogData, KikoUi, PollAnswer, PollOption, PollQuestion, StepKind, StepStatus, TodoItem,
+    TodoStatus, UiError,
 };
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -250,6 +251,29 @@ pub async fn run_agent(
     }
 }
 
+fn overflow_feedback_message(
+    retry: u8,
+    over_lines: usize,
+    over_chars: usize,
+    max_lines: usize,
+    wrap_w: usize,
+    text: &str,
+    via_finish_tool: bool,
+) -> String {
+    let tail = if via_finish_tool {
+        format!(
+            "Rewrite it shorter so it fits completely within {max_lines} lines and call `finish` again."
+        )
+    } else {
+        format!(
+            "Rewrite it shorter right now so it fits completely within {max_lines} lines, keeping only the key facts."
+        )
+    };
+    format!(
+        "OUTPUT_TOO_LONG (retry {retry}/2): Your response did not fit in the terminal window — {over_lines} lines ({over_chars} chars) overflowed (max: {max_lines} lines x {wrap_w} chars).\nYour text:\n{text}\n{tail}"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
     ui: &mut KikoUi,
@@ -268,6 +292,7 @@ async fn run_loop(
     let mut next_llm_mood = MascotMood::Thinking;
     let mut last_fail_sig: Option<String> = None;
     let mut consecutive_same_fail = 0usize;
+    let mut overflow_retries: u8 = 0;
 
     for step_idx in 0..RUNAWAY_SAFETY_CEILING {
         trim::compact_old_tool_messages(messages, 2, 450);
@@ -354,8 +379,40 @@ async fn run_loop(
             } else {
                 clean_text.trim().to_string()
             };
+            let (wrap_w, max_lines) = ui.followup_text_capacity();
+            let final_text = if let Some((over_lines, over_chars)) =
+                measure_summary_overflow(&text, wrap_w, max_lines)
+            {
+                if overflow_retries < 2 {
+                    overflow_retries += 1;
+                    let note = format!(
+                        "output too long (+{over_lines} lines, retry {overflow_retries}/2)"
+                    );
+                    session_log.log_event("overflow", &note);
+                    ui.push_trace(StepKind::Think, StepStatus::Warn, note, None);
+                    messages.push(Message::assistant(text.clone(), Vec::new()));
+                    messages.push(Message::user(overflow_feedback_message(
+                        overflow_retries,
+                        over_lines,
+                        over_chars,
+                        max_lines,
+                        wrap_w,
+                        &text,
+                        false,
+                    )));
+                    continue;
+                }
+                let clipped = truncate_summary_to_fit(&text, wrap_w, max_lines);
+                session_log.log_event(
+                    "truncate",
+                    &format!("truncated after 2 retries (+{over_lines} lines, {over_chars} chars)"),
+                );
+                clipped
+            } else {
+                text
+            };
             return Ok(FinalSummary {
-                summary: text,
+                summary: final_text,
                 changes: Vec::new(),
                 next_tip: None,
                 is_error: false,
@@ -828,12 +885,53 @@ async fn run_loop(
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.trim().is_empty())
                         .map(String::from);
-                    return Ok(FinalSummary {
-                        summary,
-                        changes,
-                        next_tip,
-                        is_error: false,
-                    });
+                    let (wrap_w, max_lines) = ui.followup_text_capacity();
+                    if let Some((over_lines, over_chars)) =
+                        measure_summary_overflow(&summary, wrap_w, max_lines)
+                    {
+                        if overflow_retries < 2 {
+                            overflow_retries += 1;
+                            let note = format!(
+                                "output too long (+{over_lines} lines, retry {overflow_retries}/2)"
+                            );
+                            session_log.log_event("overflow", &note);
+                            ui.push_trace(StepKind::Think, StepStatus::Warn, note, None);
+                            messages.push(Message::tool_result(
+                                call.id,
+                                call.name,
+                                overflow_feedback_message(
+                                    overflow_retries,
+                                    over_lines,
+                                    over_chars,
+                                    max_lines,
+                                    wrap_w,
+                                    &summary,
+                                    true,
+                                ),
+                            ));
+                        } else {
+                            let clipped = truncate_summary_to_fit(&summary, wrap_w, max_lines);
+                            session_log.log_event(
+                                "truncate",
+                                &format!(
+                                    "truncated after 2 retries (+{over_lines} lines, {over_chars} chars)"
+                                ),
+                            );
+                            return Ok(FinalSummary {
+                                summary: clipped,
+                                changes,
+                                next_tip,
+                                is_error: false,
+                            });
+                        }
+                    } else {
+                        return Ok(FinalSummary {
+                            summary,
+                            changes,
+                            next_tip,
+                            is_error: false,
+                        });
+                    }
                 }
 
                 other => {
