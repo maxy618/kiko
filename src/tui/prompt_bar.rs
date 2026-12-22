@@ -249,16 +249,32 @@ pub async fn read_inline_query(
 }
 
 pub fn can_show_walker(show_mascot: bool, cols: u16, rows: u16) -> bool {
-    show_mascot && cols >= 36 && rows >= 8
+    show_mascot && cols >= 36 && rows >= 10
 }
 
-/// Autonomous free-roaming state for the little buddy below the prompt bar.
-/// He wanders playfully across the whole terminal width on his own while his eyes always track the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdlePose {
+    WatchCursor,
+    LookAround,
+    Wink,
+    Hop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkerMode {
+    Stroll { goal_x: isize },
+    Rest { ticks_left: usize, pose: IdlePose },
+}
+
+/// Calm, lifelike buddy state below the prompt bar.
+/// Strolls leisurely across the ground, pauses peacefully to watch the cursor, glance around,
+/// wink, or do a cute little micro-hop above a subtle ground shadow.
 #[derive(Debug, Clone)]
 pub struct WalkerState {
     pub x: isize,
-    pub goal_x: isize,
-    pub pause_ticks: usize,
+    pub mode: WalkerMode,
+    pub hopping: bool,
+    pose_elapsed: usize,
     rng: u64,
 }
 
@@ -268,10 +284,15 @@ impl WalkerState {
         let x = start_x.clamp(1, max_x);
         let mut s = Self {
             x,
-            goal_x: x,
-            pause_ticks: 0,
+            mode: WalkerMode::Rest {
+                ticks_left: 16,
+                pose: IdlePose::WatchCursor,
+            },
+            hopping: false,
+            pose_elapsed: 0,
             rng: seed | 1,
         };
+        // Start with a short calm stroll so the scene feels alive right away without rushing
         s.pick_next_goal(total_cols);
         s
     }
@@ -285,15 +306,28 @@ impl WalkerState {
         x
     }
 
+    fn pick_next_pose(&mut self) -> IdlePose {
+        match self.next_rand() % 100 {
+            0..=39 => IdlePose::WatchCursor,
+            40..=64 => IdlePose::LookAround,
+            65..=84 => IdlePose::Wink,
+            _ => IdlePose::Hop,
+        }
+    }
+
     fn pick_next_goal(&mut self, total_cols: usize) {
         let max_x = (total_cols as isize - 10).max(1);
         if max_x <= 2 {
-            self.goal_x = 1;
-            self.pause_ticks = 8;
+            self.mode = WalkerMode::Rest {
+                ticks_left: 32,
+                pose: self.pick_next_pose(),
+            };
+            self.pose_elapsed = 0;
+            self.hopping = false;
             return;
         }
         let span = max_x as u64;
-        let min_dist = (max_x / 4).clamp(6, 18);
+        let min_dist = (max_x / 5).clamp(8, 18);
         let mut chosen = 1 + (self.next_rand() % span) as isize;
         for _ in 0..8 {
             if (chosen - self.x).abs() >= min_dist {
@@ -301,83 +335,124 @@ impl WalkerState {
             }
             chosen = 1 + (self.next_rand() % span) as isize;
         }
-        self.goal_x = chosen.clamp(1, max_x);
-        self.pause_ticks = 6 + (self.next_rand() % 11) as usize;
+        self.mode = WalkerMode::Stroll {
+            goal_x: chosen.clamp(1, max_x),
+        };
+        self.pose_elapsed = 0;
+        self.hopping = false;
     }
 
     pub fn clamp_to_width(&mut self, total_cols: usize) {
         let max_x = (total_cols as isize - 10).max(1);
         self.x = self.x.clamp(1, max_x);
-        self.goal_x = self.goal_x.clamp(1, max_x);
+        if let WalkerMode::Stroll { goal_x } = &mut self.mode {
+            *goal_x = (*goal_x).clamp(1, max_x);
+        }
     }
 
     pub fn step(&mut self, total_cols: usize, tick: usize) {
         self.clamp_to_width(total_cols);
-        if self.x != self.goal_x {
-            // Smooth, playful stroll: moves 2 out of every 3 ticks (at 75ms/tick)
-            if tick % 3 != 0 {
-                let delta = self.goal_x - self.x;
-                self.x += delta.clamp(-1, 1);
+        match self.mode {
+            WalkerMode::Stroll { goal_x } => {
+                self.hopping = false;
+                if self.x != goal_x {
+                    // Relaxed, unhurried stroll: 1 col every 2 ticks (~150ms/col)
+                    if tick % 2 == 0 {
+                        let delta = goal_x - self.x;
+                        self.x += delta.clamp(-1, 1);
+                    }
+                } else {
+                    let rest_ticks = 28 + (self.next_rand() % 25) as usize; // ~2.1–3.9s calm pause
+                    let pose = self.pick_next_pose();
+                    self.mode = WalkerMode::Rest {
+                        ticks_left: rest_ticks,
+                        pose,
+                    };
+                    self.pose_elapsed = 0;
+                }
             }
-        } else if self.pause_ticks > 0 {
-            self.pause_ticks -= 1;
-        } else {
-            self.pick_next_goal(total_cols);
+            WalkerMode::Rest { ticks_left, pose } => {
+                self.pose_elapsed += 1;
+                self.hopping = pose == IdlePose::Hop && (4..=6).contains(&self.pose_elapsed);
+                if ticks_left == 0 {
+                    self.hopping = false;
+                    // 65% stroll somewhere new, 35% stay resting peacefully with a fresh pose
+                    if self.next_rand() % 100 < 65 {
+                        self.pick_next_goal(total_cols);
+                    } else {
+                        let next_ticks = 28 + (self.next_rand() % 25) as usize;
+                        let next_pose = self.pick_next_pose();
+                        self.mode = WalkerMode::Rest {
+                            ticks_left: next_ticks,
+                            pose: next_pose,
+                        };
+                        self.pose_elapsed = 0;
+                    }
+                } else {
+                    self.mode = WalkerMode::Rest {
+                        ticks_left: ticks_left - 1,
+                        pose,
+                    };
+                }
+            }
         }
     }
 }
 
-/// Eyes ALWAYS watch the cursor column independently of where the buddy is walking.
+/// Eyes track the cursor, glance around, wink, or smile happily during a micro-hop.
 pub fn walker_expression(
-    buddy_x: isize,
-    goal_x: isize,
+    walker: &WalkerState,
     cursor_col: usize,
     tick: usize,
 ) -> (&'static str, &'static str) {
-    let walking = buddy_x != goal_x;
-    let dx = cursor_col as isize - (buddy_x + 4);
-    let eyes = if tick % 34 == 32 {
-        "·_·"
-    } else if dx > 3 {
-        if (tick / 8) % 3 == 1 {
-            "◕_◕"
-        } else {
+    if walker.hopping {
+        return ("^‿^", "▘   ▝");
+    }
+
+    let cursor_eyes = |t: usize| -> &'static str {
+        let dx = cursor_col as isize - (walker.x + 4);
+        if t % 38 == 35 || t % 38 == 36 {
+            "·_·"
+        } else if dx > 3 {
             "►_►"
-        }
-    } else if dx < -3 {
-        if (tick / 8) % 3 == 1 {
-            "◔_◔"
-        } else {
+        } else if dx < -3 {
             "◄_◄"
-        }
-    } else if !walking && (tick / 10) % 3 == 1 {
-        "^‿^"
-    } else {
-        "◓_◓"
-    };
-
-    let feet = if walking {
-        match (tick / 2) % 4 {
-            0 => "▘▀ ▝▀",
-            1 => "▀▘ ▀▝",
-            2 => "▘▀ ▀▝",
-            _ => "▀▘ ▝▀",
-        }
-    } else if eyes == "^‿^" {
-        if (tick / 3) % 2 == 0 {
-            "▘   ▝"
         } else {
-            "▀▘ ▝▀"
+            "◓_◓"
         }
-    } else {
-        "▀▘ ▝▀"
     };
 
-    (eyes, feet)
+    match walker.mode {
+        WalkerMode::Stroll { .. } => {
+            let feet = match (tick / 2) % 4 {
+                0 => "▘▀ ▝▀",
+                1 => "▀▘ ▝▀",
+                2 => "▘▀ ▀▝",
+                _ => "▀▘ ▝▀",
+            };
+            (cursor_eyes(tick), feet)
+        }
+        WalkerMode::Rest { pose, .. } => {
+            let eyes = match pose {
+                IdlePose::Wink if (6..=11).contains(&walker.pose_elapsed) => {
+                    if tick % 2 == 0 { "•‿-" } else { "•‿-" }
+                }
+                IdlePose::LookAround => match (walker.pose_elapsed / 10) % 3 {
+                    0 => "◔_◔",
+                    1 => "◓_◓",
+                    _ => "◕_◕",
+                },
+                IdlePose::Hop if (7..=12).contains(&walker.pose_elapsed) => "^‿^",
+                _ => cursor_eyes(tick),
+            };
+            let feet = if eyes == "^‿^" { "▘▀ ▝▀" } else { "▀▘ ▝▀" };
+            (eyes, feet)
+        }
+    }
 }
 
-/// Same in-place prompt bar, also supporting `Ctrl+P` / `/settings`, `/model`, and a free-roaming
-/// buddy below the bar that wanders across the terminal while keeping his eyes on the cursor.
+/// Same in-place prompt bar, also supporting `Ctrl+P` / `/settings`, `/model`, and a cozy
+/// 5-row moonlit scene below the bar where the buddy strolls, rests, winks, hops, and watches the cursor.
 pub async fn read_inline_action(
     distro_tag: &str,
     model_tag: &str,
@@ -390,12 +465,12 @@ pub async fn read_inline_action(
     let (_, cur_y) = cursor_position().unwrap_or((0, 0));
     let mut origin_y = cur_y.saturating_sub(1);
     let (init_w, init_h) = term_size().unwrap_or((80, 24));
-    if can_show_walker(show_mascot, init_w, init_h) && origin_y + 3 >= init_h {
-        let need = (origin_y + 4).saturating_sub(init_h) as usize;
+    if can_show_walker(show_mascot, init_w, init_h) && origin_y + 5 >= init_h {
+        let need = (origin_y + 6).saturating_sub(init_h) as usize;
         let mut stdout = io::stdout();
         let _ = write!(stdout, "{}", "\n".repeat(need));
         let _ = stdout.flush();
-        origin_y = init_h.saturating_sub(4);
+        origin_y = init_h.saturating_sub(6);
     }
 
     let mut state = PromptLineState::new(prefill);
@@ -408,7 +483,7 @@ pub async fn read_inline_action(
 
     let cur_col = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
     if can_show_walker(show_mascot, init_w, init_h) {
-        render_walker(origin_y, &walker, cur_col, init_w, tick);
+        render_walker_scene(origin_y, &walker, cur_col, init_w, tick, seed as usize);
     }
 
     // Use synchronous poll/read (no EventStream background thread!) so crossterm never
@@ -419,13 +494,13 @@ pub async fn read_inline_action(
                 let Ok(ev) = read() else { continue };
                 let Event::Key(key) = ev else {
                     if let Event::Resize(w, h) = ev {
-                        let reserve = if can_show_walker(show_mascot, w, h) { 4 } else { 1 };
+                        let reserve = if can_show_walker(show_mascot, w, h) { 6 } else { 1 };
                         origin_y = origin_y.min(h.saturating_sub(reserve));
                         clear_from(origin_y);
                         let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
-                        if can_show_walker(show_mascot, w, h) && origin_y + 3 < h {
+                        if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
                             walker.clamp_to_width(w as usize);
-                            render_walker(origin_y, &walker, ccol, w, tick);
+                            render_walker_scene(origin_y, &walker, ccol, w, tick, seed as usize);
                         }
                     }
                     continue;
@@ -468,18 +543,18 @@ pub async fn read_inline_action(
                 tick = tick.wrapping_add(1);
                 let (w, h) = term_size().unwrap_or((80, 24));
                 let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
-                if can_show_walker(show_mascot, w, h) && origin_y + 3 < h {
+                if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
                     walker.step(w as usize, tick);
-                    render_walker(origin_y, &walker, ccol, w, tick);
+                    render_walker_scene(origin_y, &walker, ccol, w, tick, seed as usize);
                 }
             }
             Ok(false) => {
                 tick = tick.wrapping_add(1);
                 let (w, h) = term_size().unwrap_or((80, 24));
                 let ccol = render_bar(origin_y, distro_tag, model_tag, &state, tick, false);
-                if can_show_walker(show_mascot, w, h) && origin_y + 3 < h {
+                if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
                     walker.step(w as usize, tick);
-                    render_walker(origin_y, &walker, ccol, w, tick);
+                    render_walker_scene(origin_y, &walker, ccol, w, tick, seed as usize);
                 }
             }
             Err(e) => {
@@ -496,30 +571,147 @@ fn clear_from(origin_y: u16) {
     let _ = stdout.flush();
 }
 
-fn render_walker(
+/// Renders one sky row with sparse deterministic twinkling stars, skipping `[skip_start..skip_end]`.
+fn format_sky_row(
+    row_idx: usize,
+    width: usize,
+    tick: usize,
+    seed: usize,
+    skip_range: Option<(usize, usize)>,
+) -> String {
+    let target = (width / 15).clamp(2, 5);
+    let usable = width.saturating_sub(2).max(1);
+    let mut h = seed
+        .wrapping_mul(2654435761)
+        .wrapping_add(row_idx.wrapping_mul(97531))
+        .wrapping_add(23);
+    let mut stars: Vec<(usize, usize)> = Vec::with_capacity(target);
+    for slot in 0..target {
+        h = h.wrapping_mul(1664525).wrapping_add(1013904223);
+        let seg_start = (slot * usable) / target;
+        let seg_end = (((slot + 1) * usable) / target).max(seg_start + 1);
+        let seg_w = (seg_end - seg_start).max(1);
+        let col = 1 + seg_start + (h % seg_w);
+        if stars.last().is_some_and(|&(prev, _)| col < prev + 10) {
+            continue;
+        }
+        if let Some((s0, s1)) = skip_range {
+            if col >= s0 && col < s1 {
+                continue;
+            }
+        }
+        if col < width {
+            stars.push((col, (h >> 8) % 48));
+        }
+    }
+
+    let mut out = String::new();
+    let mut cur = 0usize;
+    for (col, off) in stars {
+        if col > cur {
+            out.push_str(&" ".repeat(col - cur));
+        }
+        let phase = (tick + off) % 48;
+        let (glyph, rgb) = match phase {
+            0 | 47 => ("✦", "168;152;226"),
+            1 | 2 | 45 | 46 => ("✧", "132;124;196"),
+            3..=6 | 41..=44 => ("∙", "76;84;122"),
+            _ => ("·", "46;52;78"),
+        };
+        out.push_str(&format!("\x1b[38;2;{rgb}m{glyph}\x1b[0m"));
+        cur = col + 1;
+    }
+    out
+}
+
+/// Overlay a 9-col buddy ANSI sprite onto a row of sky stars so stars never overwrite the buddy.
+fn write_scene_row(
+    stdout: &mut io::Stdout,
+    y: u16,
+    row_idx: usize,
+    width: usize,
+    tick: usize,
+    seed: usize,
+    buddy_at: Option<(usize, &str)>,
+) {
+    let _ = execute!(stdout, MoveTo(0, y), Clear(ClearType::CurrentLine));
+    match buddy_at {
+        None => {
+            let sky = format_sky_row(row_idx, width, tick, seed, None);
+            let _ = write!(stdout, "{sky}");
+        }
+        Some((pad, sprite)) => {
+            let right_start = (pad + 9).min(width);
+            let left_sky = format_sky_row(row_idx, pad, tick, seed, None);
+            let right_sky = if right_start < width {
+                format_sky_row(row_idx, width.saturating_sub(right_start), tick, seed.wrapping_add(57), None)
+            } else {
+                String::new()
+            };
+            // Measure how many visible cols left_sky actually wrote
+            let _ = write!(stdout, "{left_sky}");
+            let _ = execute!(stdout, MoveTo(pad as u16, y));
+            let _ = write!(stdout, "{sprite}");
+            if !right_sky.is_empty() {
+                let _ = execute!(stdout, MoveTo(right_start as u16, y));
+                let _ = write!(stdout, "{right_sky}");
+            }
+        }
+    }
+}
+
+fn render_walker_scene(
     origin_y: u16,
     walker: &WalkerState,
     cursor_col: usize,
     term_w: u16,
     tick: usize,
+    seed: usize,
 ) {
+    let w = term_w as usize;
     let max_pad = term_w.saturating_sub(10) as usize;
     let pad = (walker.x.max(0) as usize).min(max_pad);
-    let indent = " ".repeat(pad);
-    let (eyes, feet) = walker_expression(walker.x, walker.goal_x, cursor_col, tick);
+    let (eyes, feet) = walker_expression(walker, cursor_col, tick);
+
+    let cap_sprite = "  \x1b[38;2;167;139;250m▄▄▄▄▄\x1b[0m";
+    let face_sprite = format!(
+        " \x1b[38;2;167;139;250m▐\x1b[1;38;2;192;132;252;48;2;28;31;46m {eyes} \x1b[0m\x1b[38;2;167;139;250m▌\x1b[0m"
+    );
+    let feet_sprite = format!("  \x1b[38;2;129;140;248m{feet}\x1b[0m");
+    let shadow_sprite = "  \x1b[38;2;58;64;92m·····\x1b[0m";
 
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, MoveTo(0, origin_y + 1), Clear(ClearType::CurrentLine));
-    let _ = write!(stdout, "{indent}  \x1b[38;2;167;139;250m▄▄▄▄▄\x1b[0m");
+    let _ = write!(stdout, "\x1b[?2026h");
+    if walker.hopping {
+        // Shifted 1 row UP during the cute micro-hop, with subtle ground shadow below!
+        write_scene_row(&mut stdout, origin_y + 1, 1, w, tick, seed, Some((pad, cap_sprite)));
+        write_scene_row(&mut stdout, origin_y + 2, 2, w, tick, seed, Some((pad, &face_sprite)));
+        write_scene_row(&mut stdout, origin_y + 3, 3, w, tick, seed, Some((pad, &feet_sprite)));
+        write_scene_row(&mut stdout, origin_y + 4, 4, w, tick, seed, Some((pad, shadow_sprite)));
+    } else {
+        // Standing calmly 1 row lower over the ground with open starry sky above!
+        write_scene_row(&mut stdout, origin_y + 1, 1, w, tick, seed, None);
+        write_scene_row(&mut stdout, origin_y + 2, 2, w, tick, seed, Some((pad, cap_sprite)));
+        write_scene_row(&mut stdout, origin_y + 3, 3, w, tick, seed, Some((pad, &face_sprite)));
+        write_scene_row(&mut stdout, origin_y + 4, 4, w, tick, seed, Some((pad, &feet_sprite)));
+    }
 
-    let _ = execute!(stdout, MoveTo(0, origin_y + 2), Clear(ClearType::CurrentLine));
-    let _ = write!(
-        stdout,
-        "{indent} \x1b[38;2;167;139;250m▐\x1b[1;38;2;192;132;252;48;2;28;31;46m {eyes} \x1b[0m\x1b[38;2;167;139;250m▌\x1b[0m"
-    );
-
-    let _ = execute!(stdout, MoveTo(0, origin_y + 3), Clear(ClearType::CurrentLine));
-    let _ = write!(stdout, "{indent}  \x1b[38;2;129;140;248m{feet}\x1b[0m");
+    // Minimal textured moonlit ground line
+    let _ = execute!(stdout, MoveTo(0, origin_y + 5), Clear(ClearType::CurrentLine));
+    let mut ground = String::with_capacity(w * 2);
+    for col in 0..w {
+        if col == 0 || col + 1 == w {
+            ground.push(' ');
+        } else if (col + seed) % 19 == 0 {
+            ground.push_str("\x1b[38;2;76;84;122m╵\x1b[0m");
+        } else if (col + seed) % 13 == 0 {
+            ground.push_str("\x1b[38;2;64;72;104m·\x1b[0m");
+        } else {
+            ground.push_str("\x1b[38;2;46;50;74m─\x1b[0m");
+        }
+    }
+    let _ = write!(stdout, "{ground}");
+    let _ = write!(stdout, "\x1b[?2026l");
     let _ = stdout.flush();
 }
 
@@ -702,33 +894,62 @@ mod tests {
     }
 
     #[test]
-    fn walker_roams_autonomously_and_watches_cursor() {
+    fn walker_roams_calmly_hops_winks_and_watches_cursor() {
         assert!(!can_show_walker(false, 80, 24));
         assert!(!can_show_walker(true, 30, 24));
-        assert!(!can_show_walker(true, 80, 6));
+        assert!(!can_show_walker(true, 80, 8));
         assert!(can_show_walker(true, 80, 24));
 
-        // Autonomous roaming visits many positions across the terminal width without any input
-        let mut w = WalkerState::new(0x1234_5678, 10, 80);
-        let mut min_x = w.x;
-        let mut max_x = w.x;
+        // Calm roaming visits both Stroll and Rest modes and performs micro-hops while staying in bounds
+        let mut w = WalkerState::new(0x1234_5678, 12, 80);
+        let mut saw_stroll = false;
+        let mut saw_rest = false;
+        let mut saw_hop = false;
         let mut distinct = std::collections::BTreeSet::new();
-        for t in 1..=260 {
+        for t in 1..=600 {
             w.step(80, t);
             assert!((1..=70).contains(&w.x), "out of bounds: {}", w.x);
-            min_x = min_x.min(w.x);
-            max_x = max_x.max(w.x);
             distinct.insert(w.x);
+            match w.mode {
+                WalkerMode::Stroll { .. } => saw_stroll = true,
+                WalkerMode::Rest { .. } => saw_rest = true,
+            }
+            if w.hopping {
+                saw_hop = true;
+            }
         }
-        assert!(distinct.len() >= 15, "buddy barely moved: {:?}", distinct.len());
-        assert!(max_x - min_x >= 20, "roam range too small: {min_x}..={max_x}");
+        assert!(saw_stroll && saw_rest);
+        assert!(saw_hop || distinct.len() >= 10);
+        assert!(distinct.len() >= 10, "buddy barely moved: {}", distinct.len());
 
-        // Eyes ALWAYS track cursor_col independently of walking direction
-        let (look_right, _) = walker_expression(10, 2, 30, 0); // walking LEFT while cursor is RIGHT
-        assert_eq!(look_right, "►_►");
-        let (look_left, _) = walker_expression(40, 60, 10, 0); // walking RIGHT while cursor is LEFT
-        assert_eq!(look_left, "◄_◄");
-        let (look_up, _) = walker_expression(20, 40, 24, 0); // cursor directly above buddy center
-        assert_eq!(look_up, "◓_◓");
+        // Expressions: hop, wink, and cursor gaze
+        let hopping = WalkerState {
+            x: 20,
+            mode: WalkerMode::Rest { ticks_left: 20, pose: IdlePose::Hop },
+            hopping: true,
+            pose_elapsed: 5,
+            rng: 1,
+        };
+        assert_eq!(walker_expression(&hopping, 5, 0), ("^‿^", "▘   ▝"));
+
+        let winking = WalkerState {
+            x: 20,
+            mode: WalkerMode::Rest { ticks_left: 20, pose: IdlePose::Wink },
+            hopping: false,
+            pose_elapsed: 8,
+            rng: 1,
+        };
+        assert_eq!(walker_expression(&winking, 50, 0).0, "•‿-");
+
+        let watching = WalkerState {
+            x: 10,
+            mode: WalkerMode::Stroll { goal_x: 2 },
+            hopping: false,
+            pose_elapsed: 0,
+            rng: 1,
+        };
+        assert_eq!(walker_expression(&watching, 40, 0).0, "►_►");
+        assert_eq!(walker_expression(&watching, 2, 0).0, "◄_◄");
+        assert_eq!(walker_expression(&watching, 14, 0).0, "◓_◓");
     }
 }

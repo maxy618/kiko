@@ -12,7 +12,7 @@ Small Linux terminal assistant written in Rust. It reads your distro and hardwar
 
 All three task demos below were recorded live on OpenRouter's free `nvidia/nemotron-3.5-super-vl:free` model at `80×24`.
 
-Simple check (the buddy roams freely underneath and keeps his eyes on your cursor even when idle, single-line scrolling input, follow-up bar, plain exit log):
+Simple check (starry sky and ground beneath the prompt bar where the buddy strolls, rests, winks, hops, and watches your cursor; follow-up bar and compact exit log):
 
 ![kiko simple live demo](assets/demo.gif)
 
@@ -45,7 +45,7 @@ On first run, `kiko` asks for a provider, API key, and model. There is no hardco
 
 ## Usage
 
-Run `kiko` and press Enter. The line turns into a single-line scrolling input bar with `» `, and when there is room the buddy roams freely underneath while watching your cursor.
+Run `kiko` and press Enter. The line turns into a single-line scrolling input bar with `» `, and when there is room the buddy lives on a starry ground strip underneath — strolling calmly, pausing to look around, winking, hopping, and watching your cursor.
 
 ```sh
 kiko                         # opens the inline prompt bar
