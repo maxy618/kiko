@@ -368,15 +368,17 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
     // Subtle 2-step vertical/foot dance for lively feel at ~13 FPS.
     // Body width is 9 cols (`▐  •‿•  ▌`), so 3 spaces left + 4 spaces top/feet centers nicely in 16 cols.
     let feet_glyph = match mood {
-        MascotMood::Planning => match (tick / 5) % 2 {
+        MascotMood::Planning => match (tick / 6) % 4 {
             0 => "▀▘ ▝▀",
-            _ => "▘▀ ▝▀",
+            1 => " ▀ ▝▀",
+            2 => "▀▘ ▝▀",
+            _ => "▀▘ ▀ ",
         },
-        MascotMood::Working | MascotMood::Searching => match (tick / 3) % 4 {
-            0 => "▀▘ ▝▀",
-            1 => "▘▀ ▝▀",
-            2 => "▀▘ ▀▝",
-            _ => "▘▀ ▀▝",
+        MascotMood::Working | MascotMood::Searching => match (tick / 4) % 4 {
+            0 => " ▀ ▝▀",
+            1 => "▀▘ ▝▀",
+            2 => "▀▘ ▀ ",
+            _ => "▀▘ ▝▀",
         },
         MascotMood::Asking => match (tick / 6) % 2 {
             0 => "▀▘ ▝▀",

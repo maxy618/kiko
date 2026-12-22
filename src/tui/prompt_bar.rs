@@ -541,11 +541,11 @@ pub fn walker_expression(
 
     match walker.mode {
         WalkerMode::Stroll { .. } => {
-            let feet = match (tick / 2) % 4 {
-                0 => "▘▀ ▝▀",
-                1 => "▀▘ ▝▀",
-                2 => "▘▀ ▀▝",
-                _ => "▀▘ ▝▀",
+            let feet = match (tick / 3) % 4 {
+                0 => " ▀ ▝▀", // left foot steps in (chunky 1-col block, zero peg-leg)
+                1 => "▀▘ ▝▀", // both feet planted
+                2 => "▀▘ ▀ ", // right foot steps in (exact mirror of phase 0)
+                _ => "▀▘ ▝▀", // both feet planted
             };
             (cursor_eyes(tick), feet)
         }
@@ -562,8 +562,7 @@ pub fn walker_expression(
                 IdlePose::Hop if (7..=12).contains(&walker.pose_elapsed) => "^‿^",
                 _ => cursor_eyes(tick),
             };
-            let feet = if eyes == "^‿^" { "▘▀ ▝▀" } else { "▀▘ ▝▀" };
-            (eyes, feet)
+            (eyes, "▀▘ ▝▀")
         }
     }
 }
@@ -1093,6 +1092,16 @@ mod tests {
         assert_eq!(walker_expression(&watching, 40, 0).0, "►_►");
         assert_eq!(walker_expression(&watching, 2, 0).0, "◄_◄");
         assert_eq!(walker_expression(&watching, 14, 0).0, "◓_◓");
+
+        // Symmetric 4-phase stride: left lift, planted, right lift, planted (never asymmetric `▘▀`)
+        let stride: Vec<&str> = [0, 3, 6, 9]
+            .iter()
+            .map(|&t| walker_expression(&watching, 14, t).1)
+            .collect();
+        assert_eq!(stride, vec![" ▀ ▝▀", "▀▘ ▝▀", "▀▘ ▀ ", "▀▘ ▝▀"]);
+        for t in 0..24 {
+            assert!(!walker_expression(&watching, 14, t).1.contains("▘▀"));
+        }
     }
 
     #[test]

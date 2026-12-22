@@ -1,32 +1,12 @@
 <p align="center">
-  <img src="assets/kiko-hero.gif" alt="kiko" width="420" />
+  <img src="assets/kiko-hero.gif" alt="kiko" width="440" />
 </p>
 
-Small Linux terminal assistant written in Rust. It reads your distro and hardware from `/etc` and `/proc`, asks before installing or changing anything, and leaves a short plain log in scrollback when it exits.
+Linux terminal assistant written in Rust. Reads your distro, kernel, GPU, and package managers from `/etc` and `/proc`, checks your system before changing anything, and asks before running commands.
 
-- 3.8 MB stripped binary (`libc` + `libgcc_s` only, no runtime)
-- ~1,366 tokens total prompt + tool schemas (`~603` system + `~763` tools, measured by `kiko info`)
-- No background daemon, no telemetry
-
-## Preview
-
-All three task demos below were recorded live on OpenRouter's free `nvidia/nemotron-3.5-super-vl:free` model at `80×24`.
-
-Simple check (starry sky and ground beneath the prompt bar where the buddy strolls, rests, winks, hops, and watches your cursor; follow-up bar and compact exit log):
-
-![kiko simple live demo](assets/demo.gif)
-
-Medium task (checks local state and Flathub, shows a `Confirm` prompt that shifts color with `Run`/`Edit`/`Skip`, safely skipped):
-
-![kiko medium live demo](assets/medium.gif)
-
-Complex task (enters planning mode, steps through a numbered pill `TODO` strip, asks a high-contrast `?` poll, runs non-interactive commands captured inside the card without flooding scrollback inside an isolated `/tmp/kiko-sandbox`):
-
-![kiko complex live demo](assets/complex.gif)
-
-Settings with reasoning effort selector, `Esc`-back navigation, and live searchable model picker (`kiko settings` / `kiko model`):
-
-![kiko settings](assets/settings.gif)
+- `3.8 MB` stripped binary (`libc` + `libgcc_s` only, no runtime)
+- `~1,366` tokens total prompt and tool schemas (`~603` system + `~763` tools)
+- No daemon, no telemetry
 
 ## Install
 
@@ -41,54 +21,69 @@ cargo build --release
 install -m 0755 target/release/kiko ~/.local/bin/kiko
 ```
 
-On first run, `kiko` asks for a provider, API key, and model. There is no hardcoded default model — it fetches the live list from your provider with `+ add your model` pinned at the top, and writes `~/.config/kiko/config.toml` with mode `0600`.
+First run prompts for your provider, API key, and model. `kiko` fetches live models from your provider with custom model entry at the top, then saves `~/.config/kiko/config.toml` with mode `0600`.
+
+## Preview
+
+Recorded live at `80×24` on OpenRouter's free `nvidia/nemotron-3.5-super-vl:free` model.
+
+System check:
+
+![kiko system check](assets/demo.gif)
+
+Package install:
+
+![kiko package install](assets/medium.gif)
+
+Multi-step task in `/tmp/kiko-sandbox`:
+
+![kiko multi-step task](assets/complex.gif)
+
+Settings and model picker:
+
+![kiko settings](assets/settings.gif)
 
 ## Usage
 
-Run `kiko` and press Enter. The line turns into a single-line scrolling input bar with `» `, and when there is room the buddy lives on a starry ground strip underneath — strolling calmly, pausing to look around, winking, hopping, and watching your cursor.
-
 ```sh
-kiko                         # opens the inline prompt bar
-kiko settings                # switch model, effort, provider, search backend, mascot
-kiko model                   # jump straight to searchable model picker
-kiko update                  # check GitHub releases and update now
-kiko info                    # print detected host details, prompt budget, and log dir
-kiko config                  # show current config (API key masked)
-kiko --no-mascot             # hide the buddy animation
+kiko                         # open prompt bar
+kiko settings                # change model, effort, provider, search, mascot
+kiko model                   # open model picker
+kiko --effort medium         # override effort (default, off, low, medium, high, max)
 kiko -m provider/model       # override model for one run
-kiko --effort medium         # override reasoning effort (default, off, low, medium, high, max)
-kiko demo --prompt           # offline simple-mode demo
-kiko demo --prompt --complex # offline planning-mode demo
+kiko --no-mascot             # hide animation
+kiko info                    # show host profile, prompt size, log dir
+kiko config                  # show active config (API key masked)
+kiko update                  # check GitHub releases and update
 ```
 
-Inside the prompt bar: `Ctrl+P` or `/settings` opens settings, `/model` opens the model picker. Long or multiline pastes collapse into a compact character-count badge while keeping the full text.
+Shortcuts inside the prompt bar: `Ctrl+P` or `/settings` opens settings, `/model` opens the model picker. Long or multiline pastes collapse to a character-count badge while sending the full text.
 
-Inside a session:
-- `Ctrl+O` (or `Ctrl+E`) toggles the full step trace.
-- On `Confirm`, press `←`/`→` to pick `Run` (green), `Edit` (yellow, lets you tell `kiko` what to change or press `Tab` to edit the raw command), or `Skip` (red).
-- In `kiko settings`, press `Esc` inside any submenu to return to the previous screen.
-- When a task finishes, the same frame offers `» anything else?` for follow-up questions (`↑`/`↓` scrolls long replies); press `Enter` on an empty line or `Ctrl+C` to exit to a compact 3-line plain log.
-- Session logs rotate automatically in `~/.local/state/kiko/logs` (capped at 50 files, 14 days, 5 MB).
+Shortcuts inside a session:
+- `Ctrl+O` toggles the step trace.
+- `←`/`→` picks `Run`, `Edit`, or `Skip` on command confirmation. Press `Tab` inside `Edit` to change the raw command.
+- `Esc` steps back from any settings submenu.
+- `Enter` on an empty follow-up line or `Ctrl+C` exits to a short plain log in scrollback.
 
-## What it does
+## How it works
 
-- Detects distro, kernel, CPU, RAM, GPU (via `/sys/class/drm`), desktop session, `sudo`, and installed package managers.
-- Uses direct mode for quick checks and single-app installs, and planning mode (numbered pill `TODO` strip with internal step notes) for multi-step audits, archives, debugging, and config changes.
-- Inspects files, archives, and paths before acting, and flags mismatches instead of blindly executing wrong commands.
-- Asks an arrow-key `?` poll (supports batching multiple questions as `1/N`) whenever more than one approach exists, and requires confirmation before running state-changing commands.
-- Captures non-interactive command output inside the card so verbose tools (like `unzip`) do not flood or shift your terminal; drops to a raw TTY only for `sudo` and interactive commands.
-- Retries transient HTTP errors (`429`, `5xx`) and connection failures automatically with exponential backoff, and shows styled error cards when a provider stays unreachable.
-- Lets you configure reasoning effort per provider (`default`, `off`, `low`, `medium`, `high`, `max`) right below `Model`, and falls back cleanly if a model rejects the parameter.
-- Trims large shell and web outputs by keyword relevance and compacts older tool replies so free-tier APIs do not blow through their context window.
-- Adapts cleanly on terminal resize and zoom without duplicating frames or touching scrollback lines above it.
-- Keeps internal UI, polls, and exit logs in English. Final answers match the language you asked in.
-- Searches DuckDuckGo, Flathub, and ArchWiki without extra API keys (optional Tavily, Brave, or SearXNG).
-- Checks GitHub releases in the background at most once every 6 hours and swaps in a verified update only after you finish interacting. Set `KIKO_NO_AUTO_UPDATE=1` to disable.
+- Probes distro, kernel, CPU, RAM, GPU, desktop session, `sudo`, and package managers at startup.
+- Plans multi-step tasks with a numbered checklist while handling quick checks directly.
+- Inspects files, archives, and paths before modifying them, and flags mismatches before running commands.
+- Asks arrow-key polls when multiple install methods or fixes exist, and waits for confirmation on state changes.
+- Captures non-interactive output inside the card so tools like `unzip` do not flood your terminal. Drops to a raw TTY only for `sudo` and interactive programs.
+- Retries network failures, `429`, and `5xx` responses with exponential backoff.
+- Sets per-provider reasoning effort (`default`, `off`, `low`, `medium`, `high`, `max`) and drops the parameter if a model rejects it.
+- Trims large shell and web outputs by keyword relevance to fit free-tier context limits.
+- Searches DuckDuckGo, Flathub, and ArchWiki out of the box (optional Tavily, Brave, or SearXNG).
+- Rotates session logs in `~/.local/state/kiko/logs` (50 files, 14 days, 5 MB cap).
+- Checks GitHub releases in the background every 6 hours and swaps updates after exit. Set `KIKO_NO_AUTO_UPDATE=1` to disable.
+- Keeps internal prompts, polls, and exit logs in English. Final answers match your language.
 
-## Supported providers
+## Providers
 
 OpenRouter, Google Gemini, Groq, OpenAI, Anthropic, DeepSeek, Mistral, xAI, Cerebras, Together AI, Ollama, LM Studio, or any OpenAI-compatible endpoint.
 
 ## License
 
-Licensed under [CC-BY-NC-ND-4.0](LICENSE) (`Copyright (c) 2026 maxy618`).
+[CC-BY-NC-ND-4.0](LICENSE) · `Copyright (c) 2026 maxy618`
