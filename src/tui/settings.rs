@@ -6,7 +6,9 @@ use crate::config::{
     hotkey_display, AgentMode, Config, ProviderKind, ReasoningEffort, SearchProviderKind,
     VoiceModelSize, PRESET_VOICE_HOTKEYS, PROVIDER_PRESETS, VOICE_LANGUAGES,
 };
-use crate::llm::models::{fetch_model_effort_spec, fetch_provider_models_detailed, ModelEffortSpec};
+use crate::llm::models::{
+    fallback_effort_spec, fetch_model_effort_spec, fetch_provider_models_detailed, ModelEffortSpec,
+};
 use crate::memory::{MemoryStore, MemoryTier};
 use crate::sysprobe::SystemProfile;
 use crate::updater;
@@ -80,11 +82,16 @@ async fn pick_model_with_cache(
         ModelPickerOutcome::Selected(id) => {
             cfg.model = id.clone();
             if let Some(spec) = spec_lookup(&id) {
-                if !spec.options.contains(&cfg.reasoning_effort) {
-                    cfg.reasoning_effort = ReasoningEffort::Default;
-                }
+                cfg.set_supported_efforts(&id, spec.options.clone());
                 *effort_cache = Some((id.clone(), spec));
             } else {
+                cfg.clear_effort_cache();
+                if !fallback_effort_spec(cfg.provider)
+                    .options
+                    .contains(&cfg.reasoning_effort)
+                {
+                    cfg.reasoning_effort = ReasoningEffort::Default;
+                }
                 *effort_cache = None;
             }
             ui.set_model_tag(id);
@@ -94,6 +101,7 @@ async fn pick_model_with_cache(
         ModelPickerOutcome::AddCustom { name, id } => {
             cfg.add_custom_model(name, id.clone(), cfg.provider);
             cfg.model = id.clone();
+            cfg.clear_effort_cache();
             *effort_cache = None;
             ui.set_model_tag(id);
             ui.set_mood(MascotMood::Success);
@@ -190,7 +198,8 @@ pub async fn pick_effort_interactive(
                 .await?;
             let idx = ui.steps.len().saturating_sub(1);
             ui.steps.truncate(idx);
-            *effort_cache = Some((model_id, fetched.clone()));
+            *effort_cache = Some((model_id.clone(), fetched.clone()));
+            cfg.set_supported_efforts(&model_id, fetched.options.clone());
             fetched
         }
     };
@@ -630,6 +639,7 @@ async fn run_settings_menu_inner(
                 menu_cursor = 4;
                 if change_provider_interactive(&mut ui, cfg).await? {
                     effort_cache = None;
+                    cfg.clear_effort_cache();
                     let _ = pick_model_with_cache(&mut ui, cfg, &mut effort_cache).await?;
                     let _ = cfg.save();
                     any_changed = true;

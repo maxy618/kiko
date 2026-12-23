@@ -1,8 +1,9 @@
 use super::{UiError, UiResult, RAW_MODE_ACTIVE};
 use crate::config::{
-    cyrillic_to_latin_qwerty, hotkey_badge, matches_hotkey, AgentMode, Config, ReasoningEffort,
-    VoiceConfig,
+    cycle_effort_in, cyrillic_to_latin_qwerty, hotkey_badge, matches_hotkey, AgentMode, Config,
+    ProviderKind, ReasoningEffort, VoiceConfig,
 };
+use crate::llm::models::{fallback_effort_spec, fetch_model_effort_spec};
 use crate::memory::{MemoryStore, MemoryTier};
 use crate::voice::{
     active_engine_path, ensure_voice_ready, is_voice_ready, render_waveform_ansi, transcribe_wav,
@@ -753,6 +754,8 @@ pub async fn read_inline_action(
         &mut dummy_mode,
         &mut dummy_effort,
         &mut dummy_search,
+        vec![ReasoningEffort::Default],
+        None,
         None,
         false,
     )
@@ -770,7 +773,23 @@ pub async fn read_inline_action_with_cfg(
     let show_mascot = cfg.ui.show_mascot;
     let voice_cfg = cfg.voice.clone();
     let mut mode = cfg.mode;
-    let mut effort = cfg.reasoning_effort;
+    let (initial_allowed, bg_target) = match cfg.cached_effort_options() {
+        Some(opts) => (opts.to_vec(), None),
+        None => (
+            fallback_effort_spec(cfg.provider).options,
+            Some((
+                cfg.provider,
+                cfg.effective_base_url(),
+                cfg.effective_api_key(),
+                cfg.model.clone(),
+            )),
+        ),
+    };
+    let mut effort = if initial_allowed.contains(&cfg.reasoning_effort) {
+        cfg.reasoning_effort
+    } else {
+        ReasoningEffort::Default
+    };
     let mut always_search = cfg.always_search;
     let res = read_inline_action_with_toggles(
         distro_tag,
@@ -782,6 +801,8 @@ pub async fn read_inline_action_with_cfg(
         &mut mode,
         &mut effort,
         &mut always_search,
+        initial_allowed,
+        bg_target,
         pipe_lines,
         true,
     )
@@ -806,6 +827,8 @@ async fn read_inline_action_with_toggles(
     mode: &mut AgentMode,
     effort: &mut ReasoningEffort,
     always_search: &mut bool,
+    mut allowed_efforts: Vec<ReasoningEffort>,
+    effort_fetch_target: Option<(ProviderKind, String, Option<String>, String)>,
     pipe_lines: Option<usize>,
     persist_on_toggle: bool,
 ) -> UiResult<PromptBarAction> {
@@ -813,9 +836,9 @@ async fn read_inline_action_with_toggles(
 
     let reserve_rows = |w: u16, h: u16| -> u16 {
         if can_show_walker(show_mascot, w, h) {
-            7 // input (1) + sky/walker (4) + ground (1) + toggle strip (1)
+            8 // input (1) + sky/walker (4) + ground (1) + toggle grid (2)
         } else {
-            2 // input (1) + toggle strip (1)
+            3 // input (1) + toggle grid (2)
         }
     };
 
@@ -848,6 +871,12 @@ async fn read_inline_action_with_toggles(
     let mut voice_state = BarVoiceState::Idle;
     let mut status_notice: Option<(String, Instant)> = None;
     let voice_badge = hotkey_badge(&voice_cfg.hotkey);
+    let mut effort_fetch_task = effort_fetch_target.map(|(prov, base, key, mdl)| {
+        tokio::spawn(async move {
+            let spec = fetch_model_effort_spec(prov, &base, key.as_deref(), &mdl).await;
+            (mdl, spec)
+        })
+    });
 
     let persist_toggles = |m: AgentMode, e: ReasoningEffort, s: bool| {
         if persist_on_toggle {
@@ -867,6 +896,7 @@ async fn read_inline_action_with_toggles(
                 walker: &WalkerState,
                 mode: AgentMode,
                 effort: ReasoningEffort,
+                effort_supported: bool,
                 always_search: bool,
                 w: u16,
                 h: u16,
@@ -905,7 +935,7 @@ async fn read_inline_action_with_toggles(
                 render_voice_transcribing_bar(origin_y, tick, w as usize)
             }
         };
-        let walker_on = can_show_walker(show_mascot, w, h) && origin_y + 5 < h;
+        let walker_on = can_show_walker(show_mascot, w, h) && origin_y + 7 < h;
         if walker_on {
             let listening = matches!(voice_state, BarVoiceState::Recording { .. });
             let loud = match voice_state {
@@ -924,11 +954,29 @@ async fn read_inline_action_with_toggles(
                 listening,
                 loud,
             );
-            if origin_y + 6 < h {
-                render_toggle_strip(origin_y + 6, mode, effort, always_search, &voice_badge, w as usize);
-            }
-        } else if origin_y + 1 < h {
-            render_toggle_strip(origin_y + 1, mode, effort, always_search, &voice_badge, w as usize);
+            render_toggle_grid(
+                origin_y + 6,
+                origin_y + 7,
+                mode,
+                model_tag,
+                effort,
+                effort_supported,
+                always_search,
+                &voice_badge,
+                w as usize,
+            );
+        } else if origin_y + 2 < h {
+            render_toggle_grid(
+                origin_y + 1,
+                origin_y + 2,
+                mode,
+                model_tag,
+                effort,
+                effort_supported,
+                always_search,
+                &voice_badge,
+                w as usize,
+            );
         }
     };
 
@@ -940,6 +988,7 @@ async fn read_inline_action_with_toggles(
         &walker,
         *mode,
         *effort,
+        allowed_efforts.len() > 1,
         *always_search,
         init_w,
         init_h,
@@ -951,6 +1000,33 @@ async fn read_inline_action_with_toggles(
         if let Some((_, expires)) = &status_notice {
             if Instant::now() >= *expires {
                 status_notice = None;
+            }
+        }
+
+        // Poll background provider effort-spec fetch (non-blocking).
+        if let Some(ref task) = effort_fetch_task {
+            if task.is_finished() {
+                if let Some(handle) = effort_fetch_task.take() {
+                    if let Ok((mdl, spec)) = handle.await {
+                        if !spec.options.is_empty() {
+                            allowed_efforts = spec.options.clone();
+                        }
+                        if !allowed_efforts.contains(effort) {
+                            *effort = ReasoningEffort::Default;
+                        }
+                        if persist_on_toggle {
+                            if let Ok(Some(mut disk_cfg)) = Config::load() {
+                                if disk_cfg.model == mdl {
+                                    disk_cfg.set_supported_efforts(&mdl, allowed_efforts.clone());
+                                    if disk_cfg.reasoning_effort != *effort {
+                                        disk_cfg.reasoning_effort = *effort;
+                                    }
+                                    let _ = disk_cfg.save();
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1047,6 +1123,7 @@ async fn read_inline_action_with_toggles(
                         &walker,
                         *mode,
                         *effort,
+                        allowed_efforts.len() > 1,
                         *always_search,
                         w,
                         h,
@@ -1120,9 +1197,20 @@ async fn read_inline_action_with_toggles(
                             return Err(UiError::Cancelled);
                         }
                         if is_ctrl(&key, 'p') {
+                            if let Some(t) = effort_fetch_task.take() {
+                                t.abort();
+                            }
                             clear_from(origin_y);
                             guard.restore();
                             return Ok(PromptBarAction::OpenSettings(origin_y));
+                        }
+                        if is_ctrl(&key, 'k') {
+                            if let Some(t) = effort_fetch_task.take() {
+                                t.abort();
+                            }
+                            clear_from(origin_y);
+                            guard.restore();
+                            return Ok(PromptBarAction::OpenModel(origin_y));
                         }
                         if key.code == KeyCode::Tab
                             || key.code == KeyCode::BackTab
@@ -1131,8 +1219,16 @@ async fn read_inline_action_with_toggles(
                             *mode = mode.next();
                             persist_toggles(*mode, *effort, *always_search);
                         } else if is_ctrl(&key, 't') || is_alt(&key, 'e') {
-                            *effort = effort.cycle_next();
-                            persist_toggles(*mode, *effort, *always_search);
+                            if allowed_efforts.len() <= 1 {
+                                *effort = ReasoningEffort::Default;
+                                status_notice = Some((
+                                    "effort not supported by model".to_string(),
+                                    Instant::now() + Duration::from_secs(2),
+                                ));
+                            } else {
+                                *effort = cycle_effort_in(*effort, &allowed_efforts);
+                                persist_toggles(*mode, *effort, *always_search);
+                            }
                         } else if is_ctrl(&key, 'f') || is_alt(&key, 's') {
                             *always_search = !*always_search;
                             persist_toggles(*mode, *effort, *always_search);
@@ -1224,6 +1320,7 @@ async fn read_inline_action_with_toggles(
                     &walker,
                     *mode,
                     *effort,
+                    allowed_efforts.len() > 1,
                     *always_search,
                     w,
                     h,
@@ -1247,6 +1344,7 @@ async fn read_inline_action_with_toggles(
                     &walker,
                     *mode,
                     *effort,
+                    allowed_efforts.len() > 1,
                     *always_search,
                     w,
                     h,
@@ -1552,16 +1650,42 @@ fn render_voice_transcribing_bar(origin_y: u16, tick: usize, total_cols: usize) 
     total_cols / 3
 }
 
-fn render_toggle_strip(
-    y: u16,
+fn short_model_label(model_tag: &str, max_cols: usize) -> String {
+    let base = model_tag.rsplit('/').next().unwrap_or(model_tag);
+    if base.width() <= max_cols {
+        return base.to_string();
+    }
+    if max_cols <= 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in base.chars() {
+        let cw = ch.width().unwrap_or(1);
+        if used + cw + 1 > max_cols {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_toggle_grid(
+    y1: u16,
+    y2: u16,
     mode: AgentMode,
+    model_tag: &str,
     effort: ReasoningEffort,
+    effort_supported: bool,
     always_search: bool,
     voice_badge: &str,
     total_cols: usize,
 ) {
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, MoveTo(0, y), Clear(ClearType::CurrentLine));
+    const COL1_W: usize = 19; // fits ` ctrl+f `` web:off ` (17) + 2-col gap
 
     let (m_fg, m_bg) = match mode {
         AgentMode::Fast => ("103;232;249", "24;54;66"),
@@ -1570,63 +1694,91 @@ fn render_toggle_strip(
         AgentMode::Safe => ("74;222;128", "24;52;42"),
     };
     let mode_lbl = mode.display_name();
-    let eff_lbl = effort.display_name();
-    let eff_fg = if effort == ReasoningEffort::Default {
-        "148;163;184"
-    } else {
-        "196;181;253"
-    };
     let (s_txt, s_fg, s_bg) = if always_search {
         ("web:on", "103;232;249", "24;54;66")
     } else {
         ("web:off", "100;116;139", "30;33;48")
     };
+    let (eff_lbl, eff_fg) = if !effort_supported {
+        ("n/a", "100;116;139")
+    } else if effort == ReasoningEffort::Default {
+        (effort.display_name(), "148;163;184")
+    } else {
+        (effort.display_name(), "196;181;253")
+    };
 
-    let mut used = 0usize;
+    let right1_plain = format!("{voice_badge} voice");
+    let right2_plain = "ctrl+p settings";
+    let right_col_w = right1_plain.width().max(right2_plain.width());
+    let show_right = total_cols >= COL1_W + 20 + right_col_w + 2;
+    let col2_budget = if show_right {
+        total_cols.saturating_sub(COL1_W + right_col_w + 2)
+    } else {
+        total_cols.saturating_sub(COL1_W)
+    };
+    let model_max = col2_budget.saturating_sub(" ctrl+k ".width() + 2).min(28);
+
+    // Row 1: ` tab  mode `   |   ` ctrl+k  model `   |   `ctrl+u voice`
+    let _ = execute!(stdout, MoveTo(0, y1), Clear(ClearType::CurrentLine));
     let m_key = " tab ";
     let m_val = format!(" {mode_lbl} ");
+    let mut used1 = m_key.width() + m_val.width();
     let _ = write!(
         stdout,
         "\x1b[38;2;203;213;225;48;2;34;37;54m{m_key}\x1b[0m\x1b[1;38;2;{m_fg};48;2;{m_bg}m{m_val}\x1b[0m"
     );
-    used += m_key.width() + m_val.width();
-
-    let e_key = " ctrl+t ";
-    let e_val = format!(" {eff_lbl} ");
-    if total_cols >= used + 1 + e_key.width() + e_val.width() {
+    if total_cols >= COL1_W + 12 && model_max >= 4 {
+        let pad1 = COL1_W.saturating_sub(used1);
+        let k_key = " ctrl+k ";
+        let m_short = short_model_label(model_tag, model_max);
+        let k_val = format!(" {m_short} ");
         let _ = write!(
             stdout,
-            " \x1b[38;2;203;213;225;48;2;34;37;54m{e_key}\x1b[0m\x1b[38;2;{eff_fg};48;2;42;45;64m{e_val}\x1b[0m"
+            "{}\x1b[38;2;203;213;225;48;2;34;37;54m{k_key}\x1b[0m\x1b[38;2;226;232;240;48;2;42;45;64m{k_val}\x1b[0m",
+            " ".repeat(pad1)
         );
-        used += 1 + e_key.width() + e_val.width();
+        used1 += pad1 + k_key.width() + k_val.width();
+    }
+    if show_right {
+        let gap1 = total_cols.saturating_sub(used1 + right1_plain.width());
+        if gap1 >= 2 {
+            let _ = write!(
+                stdout,
+                "{}\x1b[38;2;244;114;182m{voice_badge}\x1b[0m \x1b[38;2;100;116;139mvoice\x1b[0m",
+                " ".repeat(gap1)
+            );
+        }
     }
 
+    // Row 2: ` ctrl+f  web:on/off `   |   ` ctrl+t  effort `   |   `ctrl+p settings`
+    let _ = execute!(stdout, MoveTo(0, y2), Clear(ClearType::CurrentLine));
     let s_key = " ctrl+f ";
     let s_val = format!(" {s_txt} ");
-    if total_cols >= used + 1 + s_key.width() + s_val.width() {
+    let mut used2 = s_key.width() + s_val.width();
+    let _ = write!(
+        stdout,
+        "\x1b[38;2;203;213;225;48;2;34;37;54m{s_key}\x1b[0m\x1b[38;2;{s_fg};48;2;{s_bg}m{s_val}\x1b[0m"
+    );
+    let e_key = " ctrl+t ";
+    let e_val = format!(" {eff_lbl} ");
+    if total_cols >= COL1_W + e_key.width() + e_val.width() {
+        let pad2 = COL1_W.saturating_sub(used2);
         let _ = write!(
             stdout,
-            " \x1b[38;2;203;213;225;48;2;34;37;54m{s_key}\x1b[0m\x1b[38;2;{s_fg};48;2;{s_bg}m{s_val}\x1b[0m"
+            "{}\x1b[38;2;203;213;225;48;2;34;37;54m{e_key}\x1b[0m\x1b[38;2;{eff_fg};48;2;42;45;64m{e_val}\x1b[0m",
+            " ".repeat(pad2)
         );
-        used += 1 + s_key.width() + s_val.width();
+        used2 += pad2 + e_key.width() + e_val.width();
     }
-
-    let right_full_plain = format!("{voice_badge} voice  ctrl+p settings");
-    let right_short_plain = format!("{voice_badge}  ctrl+p");
-    if total_cols >= used + right_full_plain.width() + 2 {
-        let gap = total_cols.saturating_sub(used + right_full_plain.width());
-        let _ = write!(
-            stdout,
-            "{}\x1b[38;2;244;114;182m{voice_badge}\x1b[0m \x1b[38;2;100;116;139mvoice  \x1b[38;2;148;163;184mctrl+p\x1b[0m \x1b[38;2;100;116;139msettings\x1b[0m",
-            " ".repeat(gap)
-        );
-    } else if total_cols >= used + right_short_plain.width() + 2 {
-        let gap = total_cols.saturating_sub(used + right_short_plain.width());
-        let _ = write!(
-            stdout,
-            "{}\x1b[38;2;244;114;182m{voice_badge}\x1b[0m  \x1b[38;2;148;163;184mctrl+p\x1b[0m",
-            " ".repeat(gap)
-        );
+    if show_right {
+        let gap2 = total_cols.saturating_sub(used2 + right2_plain.width());
+        if gap2 >= 2 {
+            let _ = write!(
+                stdout,
+                "{}\x1b[38;2;148;163;184mctrl+p\x1b[0m \x1b[38;2;100;116;139msettings\x1b[0m",
+                " ".repeat(gap2)
+            );
+        }
     }
     let _ = stdout.flush();
 }
@@ -2035,5 +2187,16 @@ mod tests {
             let r2 = format_sky_row(2, width, 10, 77, Some((10, 22)));
             assert_eq!(r1, r2);
         }
+    }
+
+    #[test]
+    fn short_model_label_strips_provider_and_truncates_utf8_safely() {
+        assert_eq!(short_model_label("openrouter/gpt-4.1", 20), "gpt-4.1");
+        assert_eq!(
+            short_model_label("nvidia/nemotron-3.5-super-vl:free", 14),
+            "nemotron-3.5-…"
+        );
+        assert_eq!(short_model_label("org/модель-длинная", 7), "модель…");
+        assert_eq!(short_model_label("gpt-4.1", 1), "…");
     }
 }

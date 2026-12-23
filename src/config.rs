@@ -388,18 +388,6 @@ impl ReasoningEffort {
             _ => None,
         }
     }
-
-    pub fn cycle_next(self) -> Self {
-        match self {
-            ReasoningEffort::Default => ReasoningEffort::Off,
-            ReasoningEffort::Off => ReasoningEffort::Low,
-            ReasoningEffort::Minimal | ReasoningEffort::Low => ReasoningEffort::Medium,
-            ReasoningEffort::Medium => ReasoningEffort::High,
-            ReasoningEffort::High => ReasoningEffort::Xhigh,
-            ReasoningEffort::Xhigh => ReasoningEffort::Max,
-            ReasoningEffort::Max => ReasoningEffort::Default,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -541,7 +529,7 @@ pub fn format_captured_key(key: &crossterm::event::KeyEvent) -> Option<String> {
         KeyCode::Char(c) if c.is_ascii_alphabetic() => {
             let lc = c.to_ascii_lowercase();
             if key.modifiers.contains(KeyModifiers::CONTROL)
-                && !matches!(lc, 'c' | 'o' | 'e' | 'p' | 'a' | 'w' | 't' | 'f')
+                && !matches!(lc, 'c' | 'o' | 'e' | 'p' | 'a' | 'w' | 't' | 'f' | 'k')
             {
                 Some(format!("ctrl+{lc}"))
             } else if key.modifiers.contains(KeyModifiers::ALT) {
@@ -635,6 +623,21 @@ pub struct Config {
     pub voice: VoiceConfig,
     #[serde(default)]
     pub ui: UiConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_cache_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<ReasoningEffort>,
+}
+
+/// Cycles `current` strictly inside `allowed` (always falls back to `Default` if unsupported).
+pub fn cycle_effort_in(current: ReasoningEffort, allowed: &[ReasoningEffort]) -> ReasoningEffort {
+    if allowed.len() <= 1 {
+        return ReasoningEffort::Default;
+    }
+    match allowed.iter().position(|&e| e == current) {
+        Some(idx) => allowed[(idx + 1) % allowed.len()],
+        None => allowed[0],
+    }
 }
 
 impl Config {
@@ -743,6 +746,35 @@ impl Config {
             }
         }
     }
+
+    pub fn set_supported_efforts(&mut self, model: &str, options: Vec<ReasoningEffort>) {
+        let mut norm = vec![ReasoningEffort::Default];
+        for e in options {
+            if e != ReasoningEffort::Default && !norm.contains(&e) {
+                norm.push(e);
+            }
+        }
+        self.effort_cache_model = Some(model.to_string());
+        self.supported_efforts = norm;
+        if !self.supported_efforts.contains(&self.reasoning_effort) {
+            self.reasoning_effort = ReasoningEffort::Default;
+        }
+    }
+
+    pub fn clear_effort_cache(&mut self) {
+        self.effort_cache_model = None;
+        self.supported_efforts.clear();
+    }
+
+    pub fn cached_effort_options(&self) -> Option<&[ReasoningEffort]> {
+        if self.effort_cache_model.as_deref() == Some(self.model.as_str())
+            && !self.supported_efforts.is_empty()
+        {
+            Some(&self.supported_efforts)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -769,6 +801,8 @@ mod tests {
             },
             voice: VoiceConfig::default(),
             ui: UiConfig::default(),
+            effort_cache_model: None,
+            supported_efforts: Vec::new(),
         };
         let encoded = toml::to_string_pretty(&cfg).unwrap();
         let decoded: Config = toml::from_str(&encoded).unwrap();
@@ -799,8 +833,9 @@ mod tests {
         assert_eq!(AgentMode::Safe.next(), AgentMode::Fast);
         assert_eq!(AgentMode::from_cli_str("deep"), Some(AgentMode::Deep));
         assert_eq!(AgentMode::from_cli_str("read-only"), Some(AgentMode::Safe));
-        assert_eq!(ReasoningEffort::Default.cycle_next(), ReasoningEffort::Off);
-        assert_eq!(ReasoningEffort::Max.cycle_next(), ReasoningEffort::Default);
+        let allowed = [ReasoningEffort::Default, ReasoningEffort::Off, ReasoningEffort::High];
+        assert_eq!(cycle_effort_in(ReasoningEffort::Default, &allowed), ReasoningEffort::Off);
+        assert_eq!(cycle_effort_in(ReasoningEffort::High, &allowed), ReasoningEffort::Default);
         assert_eq!(ReasoningEffort::from_cli_str("xhigh"), Some(ReasoningEffort::Xhigh));
         assert_eq!(ReasoningEffort::from_cli_str("max"), Some(ReasoningEffort::Max));
         assert_eq!(ReasoningEffort::from_cli_str("minimal"), Some(ReasoningEffort::Minimal));
@@ -852,6 +887,8 @@ mod tests {
             search: SearchConfig::default(),
             voice: VoiceConfig::default(),
             ui: UiConfig::default(),
+            effort_cache_model: None,
+            supported_efforts: Vec::new(),
         };
         cfg.add_custom_model("Fast Claude".into(), "anthropic/claude-haiku-4.5".into(), ProviderKind::OpenRouter);
         cfg.add_custom_model("My Haiku".into(), "anthropic/claude-haiku-4.5".into(), ProviderKind::OpenRouter);
@@ -886,6 +923,8 @@ mod tests {
             search: SearchConfig::default(),
             voice: VoiceConfig::default(),
             ui: UiConfig::default(),
+            effort_cache_model: None,
+            supported_efforts: Vec::new(),
         }
         .masked_key();
 
@@ -911,5 +950,64 @@ mod tests {
             assert!(ReasoningEffort::from_cli_str(raw).is_some(), "failed for {raw}");
         }
         assert_eq!(ReasoningEffort::from_cli_str("ultra"), None);
+    }
+
+    #[test]
+    fn effort_cache_clamps_invalid_levels_and_cycles_strictly_inside_allowed() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut cfg = Config {
+            provider: ProviderKind::OpenRouter,
+            model: "nvidia/nemotron-3.5-super-vl:free".into(),
+            mode: AgentMode::Normal,
+            always_search: true,
+            auto_check_updates: true,
+            reasoning_effort: ReasoningEffort::Max,
+            api_key: None,
+            base_url: None,
+            custom_models: vec![],
+            search: SearchConfig::default(),
+            voice: VoiceConfig::default(),
+            ui: UiConfig::default(),
+            effort_cache_model: None,
+            supported_efforts: Vec::new(),
+        };
+
+        // Setting efforts without `Max` clamps `Max -> Default` immediately.
+        cfg.set_supported_efforts(
+            "nvidia/nemotron-3.5-super-vl:free",
+            vec![
+                ReasoningEffort::Default,
+                ReasoningEffort::Off,
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
+                ReasoningEffort::High, // duplicate
+            ],
+        );
+        assert_eq!(cfg.reasoning_effort, ReasoningEffort::Default);
+        let opts = cfg.cached_effort_options().unwrap();
+        assert_eq!(opts.len(), 5);
+        assert!(!opts.contains(&ReasoningEffort::Max));
+
+        // Cycling never leaves the allowed set.
+        let mut e = ReasoningEffort::Default;
+        for _ in 0..10 {
+            e = cycle_effort_in(e, opts);
+            assert!(opts.contains(&e) && e != ReasoningEffort::Max);
+        }
+
+        // Unsupported model ([Default]) always stays on Default.
+        assert_eq!(
+            cycle_effort_in(ReasoningEffort::High, &[ReasoningEffort::Default]),
+            ReasoningEffort::Default
+        );
+
+        // Changing model invalidates cached effort list.
+        cfg.model = "anthropic/claude-sonnet-4".into();
+        assert!(cfg.cached_effort_options().is_none());
+
+        // Ctrl+K is reserved for the model picker and cannot be captured as voice hotkey.
+        let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(format_captured_key(&ctrl_k), None);
     }
 }

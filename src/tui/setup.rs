@@ -19,6 +19,8 @@ pub async fn run_setup_wizard(profile: &SystemProfile) -> UiResult<Config> {
         search: SearchConfig::default(),
         voice: VoiceConfig::default(),
         ui: UiConfig::default(),
+        effort_cache_model: None,
+        supported_efforts: Vec::new(),
     };
 
     let mut ui = KikoUi::new_anchored(

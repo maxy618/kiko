@@ -129,11 +129,11 @@ kiko demo                    # offline preview (--prompt, --showcase, --complex)
 | Key / Command | Action |
 | --- | --- |
 | <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> | Cycle mode (`fast`, `normal`, `deep`, `safe`) and save to `config.toml`. |
-| <kbd>Ctrl</kbd>+<kbd>T</kbd> | Cycle reasoning effort (works on EN and RU layouts). |
+| <kbd>Ctrl</kbd>+<kbd>K</kbd> or `/model` | Open searchable model picker (EN and RU layouts). |
+| <kbd>Ctrl</kbd>+<kbd>T</kbd> | Cycle reasoning efforts supported by the active model (EN and RU layouts). |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Toggle search prefetch (`web:on` / `web:off`, EN and RU layouts). |
 | <kbd>Ctrl</kbd>+<kbd>U</kbd> | Start local voice dictation (rebindable under `Settings → Voice`). Press <kbd>Enter</kbd> to transcribe, <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>U</kbd> to cancel. |
 | <kbd>Ctrl</kbd>+<kbd>P</kbd> or `/settings` | Open settings. |
-| `/model` | Open searchable model picker. |
 | `/undo` | Open saved edit backups. |
 | `/update` | Run the release updater. |
 | `/remember <fact>` | Save a core memory fact without leaving the prompt bar. |
