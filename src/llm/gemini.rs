@@ -79,13 +79,25 @@ pub fn build_payload(system_prompt: &str, messages: &[Message], tools: &[ToolDef
                 if !msg.content.is_empty() {
                     parts.push(json!({ "text": msg.content }));
                 }
-                for tc in &msg.tool_calls {
-                    parts.push(json!({
+                for (ti, tc) in msg.tool_calls.iter().enumerate() {
+                    let mut part = json!({
                         "functionCall": {
                             "name": tc.name,
                             "args": tc.arguments,
                         }
-                    }));
+                    });
+                    // Gemini 3.x rejects history whose first functionCall lacks its thoughtSignature.
+                    let sig = tc.thought_signature.clone().or_else(|| {
+                        if ti == 0 {
+                            Some("skip_thought_signature_validator".to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(s) = sig {
+                        part["thoughtSignature"] = json!(s);
+                    }
+                    parts.push(part);
                 }
                 if !parts.is_empty() {
                     contents.push(json!({
@@ -198,6 +210,11 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
                         id: format!("gemini_call_{idx}_{name}"),
                         name,
                         arguments: args,
+                        thought_signature: part
+                            .get("thoughtSignature")
+                            .or_else(|| part.get("thought_signature"))
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
                     });
                 }
             }
@@ -220,6 +237,42 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roundtrips_gemini_thought_signature_and_falls_back_for_foreign_history() {
+        let raw = json!({
+            "candidates": [{ "content": { "parts": [
+                { "functionCall": { "name": "check_system", "args": {"command": "uptime"} },
+                  "thoughtSignature": "SIG_ABC" },
+                { "functionCall": { "name": "web_search", "args": {"query": "x"} } }
+            ]}}]
+        });
+        let resp = parse_response(&raw).unwrap();
+        assert_eq!(resp.tool_calls[0].thought_signature.as_deref(), Some("SIG_ABC"));
+        assert_eq!(resp.tool_calls[1].thought_signature, None);
+
+        let history = vec![Message::assistant(String::new(), resp.tool_calls.clone())];
+        let body = build_payload("sys", &history, &[]);
+        let parts = &body["contents"][0]["parts"];
+        assert_eq!(parts[0]["thoughtSignature"], "SIG_ABC");
+        assert!(parts[1].get("thoughtSignature").is_none());
+
+        // Calls from other providers (no signature) get Gemini's documented bypass on the first call.
+        let foreign = vec![Message::assistant(
+            String::new(),
+            vec![ToolCall {
+                id: "t1".into(),
+                name: "check_system".into(),
+                arguments: json!({}),
+                thought_signature: None,
+            }],
+        )];
+        let body2 = build_payload("sys", &foreign, &[]);
+        assert_eq!(
+            body2["contents"][0]["parts"][0]["thoughtSignature"],
+            "skip_thought_signature_validator"
+        );
+    }
 
     #[test]
     fn parses_gemini_function_call() {

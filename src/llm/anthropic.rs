@@ -248,6 +248,7 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
                             id,
                             name,
                             arguments: input,
+                            thought_signature: None,
                         });
                     }
                 }
