@@ -7,27 +7,31 @@ use anyhow::{Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
 
-pub async fn call(
+#[allow(clippy::too_many_arguments)]
+pub async fn call_with_options(
     http: &Client,
     config: &Config,
     api_key: &str,
     system_prompt: &str,
     messages: &[Message],
     tools: &[ToolDef],
+    max_tokens_override: Option<u32>,
+    effort: ReasoningEffort,
 ) -> Result<LlmResponse> {
     let base = config.effective_base_url();
     let model = config.model.strip_prefix("models/").unwrap_or(&config.model);
     let url = format!("{base}/models/{model}:generateContent?key={api_key}");
 
     let mut payload = build_payload(system_prompt, messages, tools);
-    apply_reasoning_effort(&mut payload, config.reasoning_effort);
+    if let Some(mt) = max_tokens_override {
+        payload["generationConfig"]["maxOutputTokens"] = json!(mt);
+    }
+    apply_reasoning_effort(&mut payload, effort);
 
     let (mut status, mut body) =
         send_with_backoff("Google Gemini", &url, || http.post(&url).json(&payload)).await?;
 
-    if config.reasoning_effort != ReasoningEffort::Default
-        && is_reasoning_param_rejected(status, &body)
-    {
+    if effort != ReasoningEffort::Default && is_reasoning_param_rejected(status, &body) {
         if let Some(gen) = payload.get_mut("generationConfig").and_then(|v| v.as_object_mut()) {
             gen.remove("thinkingConfig");
         }

@@ -1,22 +1,26 @@
 use super::guard::{GuardDecision, ImpactLevel, PolicyGuard};
 use super::prompt::{build_system_prompt, build_tools};
-use super::trim;
-use crate::config::Config;
-use crate::llm::{LlmClient, Message};
+use super::trim::{self, OutputStore};
+use crate::config::{AgentMode, Config, ReasoningEffort};
+use crate::llm::{LlmClient, Message, ToolCall};
 use crate::log::SessionLog;
-use crate::search::{format_results_for_llm, WebSearcher};
+use crate::memory::{MemoryStore, MemoryTier};
+use crate::search::{format_results_for_llm, plan_smart_prefetch, WebSearcher};
 use crate::sysprobe::SystemProfile;
 use crate::tui::mascot::MascotMood;
 use crate::tui::{
     compact_fallback_title, ConfirmAction, ExitLogData, KikoUi, PollAnswer, PollOption,
     PollQuestion, StepKind, StepStatus, TodoItem, TodoStatus, UiError,
 };
+use crate::undo;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::task::JoinSet;
 
 const LOOP_GUARD_IDENTICAL_FAILS: usize = 5;
 const RUNAWAY_SAFETY_CEILING: usize = 200;
@@ -134,13 +138,39 @@ pub async fn run_agent(
     config: Config,
     profile: SystemProfile,
     anchor_origin_y: Option<u16>,
+    piped_stdin: Option<String>,
 ) -> Result<()> {
     let llm = LlmClient::new(config.clone())?;
     let searcher = WebSearcher::new(config.search.clone());
-    let system_prompt = build_system_prompt(&profile);
-    let tools = build_tools();
-    let mut guard = PolicyGuard::new(prompt.clone(), profile.install_backends());
-    let mut messages = vec![Message::user(prompt.clone())];
+    let mut memory_store = MemoryStore::load();
+    let mut output_store = OutputStore::new();
+    let memory_block = memory_store.to_prompt_block();
+    let system_prompt = build_system_prompt(
+        &profile,
+        config.mode,
+        config.always_search,
+        memory_block.as_deref(),
+    );
+    let tools = build_tools(config.mode);
+    let mut guard = PolicyGuard::new_with_mode(
+        prompt.clone(),
+        profile.install_backends(),
+        config.mode == AgentMode::Safe,
+    );
+
+    let pipe_line_count = piped_stdin.as_ref().map(|s| s.lines().count().max(1));
+    let initial_user_msg = if let Some(ref raw_pipe) = piped_stdin {
+        let handle = output_store.store("piped stdin", raw_pipe.clone());
+        let preview = trim::trim_shell_output(raw_pipe, &prompt, 1800);
+        format!(
+            "{prompt}\n\n[Piped stdin: {} lines, full input stored in {handle}]\n{preview}",
+            raw_pipe.lines().count().max(1)
+        )
+    } else {
+        prompt.clone()
+    };
+
+    let mut messages = vec![Message::user(initial_user_msg)];
     let mut session_log = SessionLog::start(&profile.short_distro(), &config.model, &prompt);
     let mut session_title = String::new();
     let mut title_set_by_llm = false;
@@ -160,16 +190,62 @@ pub async fn run_agent(
     .map_err(|e| anyhow!(e))?;
     ui.set_title_pending(true);
     ui.set_voice_config(config.voice.clone());
+    ui.set_mode_badge(config.mode);
+    ui.set_pipe_badge(pipe_line_count);
+
+    // Smart parallel prefetch on Turn 1 when `always_search` is on or in `Deep` mode
+    let prefetch_plan = plan_smart_prefetch(
+        &prompt,
+        &profile.short_distro(),
+        config.mode,
+        config.always_search,
+    );
+    if !prefetch_plan.is_empty() {
+        let tasks: Vec<ReadonlyTask> = prefetch_plan
+            .into_iter()
+            .map(|(scope, query, label)| ReadonlyTask::Search {
+                scope: Some(scope),
+                query,
+                label,
+            })
+            .collect();
+        if let Ok(results) = execute_parallel_readonly_batch(
+            &mut ui,
+            &searcher,
+            &mut guard,
+            &mut output_store,
+            &mut memory_store,
+            tasks,
+            &prompt,
+            &mut session_log,
+        )
+        .await
+        {
+            let non_empty: Vec<String> = results
+                .into_iter()
+                .filter(|r| !r.contains("No search results found.") && !r.starts_with("Search error:"))
+                .collect();
+            if !non_empty.is_empty() {
+                if let Some(first_user) = messages.first_mut() {
+                    first_user.content.push_str("\n\n[Prefetched context]\n");
+                    first_user.content.push_str(&non_empty.join("\n\n"));
+                }
+            }
+        }
+    }
 
     loop {
         let outcome = run_loop(
             &mut ui,
             &llm,
             &searcher,
+            &config,
             &active_prompt,
             &system_prompt,
             &tools,
             &mut guard,
+            &mut output_store,
+            &mut memory_store,
             &mut messages,
             &mut session_log,
             &mut session_title,
@@ -251,15 +327,288 @@ pub async fn run_agent(
     }
 }
 
+#[derive(Clone)]
+enum ReadonlyTask {
+    Check {
+        command: String,
+        label: String,
+    },
+    Search {
+        query: String,
+        scope: Option<String>,
+        label: String,
+    },
+    Fetch {
+        url: String,
+        label: String,
+    },
+    QueryOutput {
+        id: String,
+        query: String,
+        label: String,
+    },
+    MemoryRead {
+        query: String,
+        label: String,
+    },
+}
+
+fn is_readonly_tool_call(call: &ToolCall) -> bool {
+    matches!(
+        call.name.as_str(),
+        "check_system" | "web_search" | "fetch_url" | "query_output" | "memory_read"
+    )
+}
+
+fn tool_call_to_readonly_task(call: &ToolCall) -> ReadonlyTask {
+    let args = &call.arguments;
+    match call.name.as_str() {
+        "check_system" => ReadonlyTask::Check {
+            command: str_arg(args, "command"),
+            label: str_arg_or(args, "label", "checking system"),
+        },
+        "web_search" => ReadonlyTask::Search {
+            query: str_arg(args, "query"),
+            scope: args.get("scope").and_then(|v| v.as_str()).map(String::from),
+            label: str_arg_or(args, "label", "searching web"),
+        },
+        "fetch_url" => ReadonlyTask::Fetch {
+            url: str_arg(args, "url"),
+            label: str_arg_or(args, "label", "reading docs"),
+        },
+        "query_output" => ReadonlyTask::QueryOutput {
+            id: str_arg(args, "id"),
+            query: str_arg(args, "query"),
+            label: str_arg_or(args, "label", "searching output"),
+        },
+        _ => ReadonlyTask::MemoryRead {
+            query: str_arg(args, "query"),
+            label: str_arg_or(args, "label", "reading memory"),
+        },
+    }
+}
+
+/// Runs multiple read-only inspections/searches/fetches concurrently while keeping the TUI
+/// lively at ~13 FPS and updating each individual row the instant it completes.
+#[allow(clippy::too_many_arguments)]
+async fn execute_parallel_readonly_batch(
+    ui: &mut KikoUi,
+    searcher: &WebSearcher,
+    guard: &mut PolicyGuard,
+    output_store: &mut OutputStore,
+    memory_store: &mut MemoryStore,
+    tasks: Vec<ReadonlyTask>,
+    user_prompt: &str,
+    session_log: &mut SessionLog,
+) -> std::result::Result<Vec<String>, UiError> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = tasks.len();
+    let mut results = vec![String::new(); count];
+    let mut active_kinds = vec![None::<StepKind>; count];
+    let mut step_indices = vec![None::<usize>; count];
+    let mut task_meta: Vec<(String, String)> = Vec::with_capacity(count);
+    let mut set: JoinSet<(usize, StepStatus, String, Option<String>, String)> = JoinSet::new();
+
+    // Update mascot mood based on highest-signal active kind
+    let pick_mood = |kinds: &[Option<StepKind>]| -> MascotMood {
+        if kinds.iter().any(|k| *k == Some(StepKind::Search)) {
+            MascotMood::Searching
+        } else if kinds.iter().any(|k| *k == Some(StepKind::Fetch)) {
+            MascotMood::Reading
+        } else {
+            MascotMood::Working
+        }
+    };
+
+    for (i, task) in tasks.into_iter().enumerate() {
+        match task {
+            ReadonlyTask::Check { command, label } => {
+                if let Err(reject_msg) = guard.validate_readonly(&command) {
+                    session_log.log_event("guard", &format!("blocked readonly check: {command}"));
+                    ui.push_trace(
+                        StepKind::Guard,
+                        StepStatus::Warn,
+                        "blocked non-readonly check",
+                        Some(command),
+                    );
+                    results[i] = reject_msg;
+                    task_meta.push((label, String::new()));
+                    continue;
+                }
+                guard.record_readonly_check();
+                session_log.log_event("check", &format!("{label} :: {command}"));
+                let step_idx = ui.push_active_step(StepKind::Check, label.clone(), Some(command.clone()));
+                step_indices[i] = Some(step_idx);
+                active_kinds[i] = Some(StepKind::Check);
+                task_meta.push((label.clone(), command.clone()));
+                let ctx = format!("{user_prompt} {label} {command}");
+                set.spawn(async move {
+                    let out = run_readonly_shell(&command).await;
+                    let pill = summarize_check_pill(&out);
+                    (i, StepStatus::Done, label, pill, format!("{ctx}\x00{out}"))
+                });
+            }
+            ReadonlyTask::Search { query, scope, label } => {
+                let sc = scope.unwrap_or_else(|| "web".to_string());
+                let inv = format!("{sc}:\"{query}\"");
+                session_log.log_event("search", &format!("{label} :: {inv}"));
+                let step_idx = ui.push_active_step(StepKind::Search, label.clone(), Some(inv));
+                step_indices[i] = Some(step_idx);
+                active_kinds[i] = Some(StepKind::Search);
+                task_meta.push((label.clone(), format!("{sc} search")));
+                let s_clone = searcher.search_config_clone();
+                let lbl_clone = label.clone();
+                set.spawn(async move {
+                    let ws = WebSearcher::new(s_clone);
+                    match ws.search(&query, Some(&sc)).await {
+                        Ok(hits) => {
+                            let n = hits.len();
+                            let formatted = format_results_for_llm(&hits);
+                            let badge = format!("{sc} · {n}");
+                            (i, StepStatus::Done, lbl_clone, Some(badge), format!("OK\x00{formatted}"))
+                        }
+                        Err(e) => (
+                            i,
+                            StepStatus::Warn,
+                            lbl_clone,
+                            Some(format!("{sc} err")),
+                            format!("ERR\x00Search error: {e}"),
+                        ),
+                    }
+                });
+            }
+            ReadonlyTask::Fetch { url, label } => {
+                session_log.log_event("fetch", &format!("{label} :: {url}"));
+                let step_idx = ui.push_active_step(StepKind::Fetch, label.clone(), Some(url.clone()));
+                step_indices[i] = Some(step_idx);
+                active_kinds[i] = Some(StepKind::Fetch);
+                task_meta.push((label.clone(), url.clone()));
+                let s_clone = searcher.search_config_clone();
+                let ctx = format!("{user_prompt} {label} {url}");
+                set.spawn(async move {
+                    let ws = WebSearcher::new(s_clone);
+                    match ws.fetch_url(&url).await {
+                        Ok(text) => (
+                            i,
+                            StepStatus::Done,
+                            label,
+                            Some("read".to_string()),
+                            format!("WEB:{ctx}\x00{text}"),
+                        ),
+                        Err(e) => (
+                            i,
+                            StepStatus::Warn,
+                            label,
+                            Some("fetch err".to_string()),
+                            format!("ERR\x00Fetch error: {e}"),
+                        ),
+                    }
+                });
+            }
+            ReadonlyTask::QueryOutput { id, query, label } => {
+                let res = output_store.query(&id, &query, 2400);
+                match res {
+                    Ok(txt) => {
+                        ui.push_trace_with_output(
+                            StepKind::Check,
+                            StepStatus::Done,
+                            format!("{label} ({id})"),
+                            Some(query),
+                            Some(txt.clone()),
+                        );
+                        results[i] = txt;
+                    }
+                    Err(e) => {
+                        results[i] = e;
+                    }
+                }
+                task_meta.push((label, id));
+            }
+            ReadonlyTask::MemoryRead { query, label } => {
+                let hits = memory_store.query(&query, 10);
+                let _ = memory_store.save();
+                let text = if hits.is_empty() {
+                    "No matching memory notes found.".to_string()
+                } else {
+                    hits.iter()
+                        .map(|e| format!("#{} [{}] {}", e.id, e.topic, e.fact))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                ui.push_trace_with_output(
+                    StepKind::Memory,
+                    StepStatus::Done,
+                    format!("{label} ({} hits)", hits.len()),
+                    Some(query),
+                    Some(text.clone()),
+                );
+                results[i] = text;
+                task_meta.push((label, "memory".to_string()));
+            }
+        }
+    }
+
+    if !set.is_empty() {
+        ui.set_mood(pick_mood(&active_kinds));
+        let _ = ui.render();
+        let mut ticker = tokio::time::interval(Duration::from_millis(75));
+
+        while !set.is_empty() {
+            tokio::select! {
+                Some(joined) = set.join_next() => {
+                    if let Ok((idx, status, lbl, pill, packed)) = joined {
+                        active_kinds[idx] = None;
+                        let (tag, payload) = packed.split_once('\x00').unwrap_or(("", &packed));
+                        let final_for_llm = if let Some(ctx) = tag.strip_prefix("WEB:") {
+                            trim::trim_and_store_web(output_store, &task_meta[idx].1, payload, ctx, 2800)
+                        } else if tag == "OK" {
+                            trim::trim_search_results(payload, 2000)
+                        } else if tag == "ERR" {
+                            payload.to_string()
+                        } else {
+                            trim::trim_and_store_shell(output_store, &task_meta[idx].1, payload, tag, 2200)
+                        };
+                        if let Some(s_idx) = step_indices[idx] {
+                            ui.update_step_with_output(
+                                s_idx,
+                                status,
+                                Some(lbl),
+                                pill,
+                                Some(payload.chars().take(12_000).collect()),
+                            );
+                        }
+                        results[idx] = final_for_llm;
+                        if active_kinds.iter().any(Option::is_some) {
+                            ui.set_mood(pick_mood(&active_kinds));
+                        }
+                    }
+                }
+                _ = ticker.tick() => {
+                    ui.poll_trace_events()?;
+                    ui.advance_tick();
+                    let _ = ui.render();
+                }
+            }
+        }
+    }
+
+    Ok(results)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
     ui: &mut KikoUi,
     llm: &LlmClient,
     searcher: &WebSearcher,
+    config: &Config,
     user_prompt: &str,
     system_prompt: &str,
     tools: &[crate::llm::ToolDef],
     guard: &mut PolicyGuard,
+    output_store: &mut OutputStore,
+    memory_store: &mut MemoryStore,
     messages: &mut Vec<Message>,
     session_log: &mut SessionLog,
     session_title: &mut String,
@@ -270,8 +619,23 @@ async fn run_loop(
     let mut last_fail_sig: Option<String> = None;
     let mut consecutive_same_fail = 0usize;
 
+    let deep_max_tokens = if config.mode == AgentMode::Deep {
+        Some(4096)
+    } else {
+        None
+    };
+    let deep_effort = if config.mode == AgentMode::Deep
+        && config.reasoning_effort == ReasoningEffort::Default
+    {
+        Some(ReasoningEffort::High)
+    } else {
+        None
+    };
+
     for step_idx in 0..RUNAWAY_SAFETY_CEILING {
-        trim::compact_old_tool_messages(messages, 2, 450);
+        // Stable prefix compaction: only compacts when conversation exceeds 36k chars
+        // so provider KV prompt caches remain warm across turns.
+        trim::compact_old_tool_messages_if_needed(messages, 36_000, 4, 500);
         let wait_label = if next_llm_mood == MascotMood::Planning {
             "planning..."
         } else {
@@ -283,7 +647,13 @@ async fn run_loop(
                 StepKind::Think,
                 wait_label,
                 None,
-                llm.chat(system_prompt, messages, tools),
+                llm.chat_with_options(
+                    system_prompt,
+                    messages,
+                    tools,
+                    deep_max_tokens,
+                    deep_effort,
+                ),
             )
             .await?;
         next_llm_mood = MascotMood::Thinking;
@@ -363,9 +733,49 @@ async fn run_loop(
             });
         }
 
-        messages.push(Message::assistant(clean_text, resp.tool_calls.clone()));
+        let tool_calls = resp.tool_calls;
+        messages.push(Message::assistant(clean_text, tool_calls.clone()));
 
-        for call in resp.tool_calls {
+        // Execute multiple read-only calls in parallel when emitted together!
+        let readonly_count = tool_calls.iter().filter(|c| is_readonly_tool_call(c)).count();
+        if readonly_count >= 2 && tool_calls.iter().all(is_readonly_tool_call) {
+            if !*title_set_by_llm {
+                for c in &tool_calls {
+                    if let Some(t) = c
+                        .arguments
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        apply_llm_title(t, ui, session_log, session_title, title_set_by_llm);
+                        break;
+                    }
+                }
+            }
+            let tasks: Vec<ReadonlyTask> = tool_calls.iter().map(tool_call_to_readonly_task).collect();
+            let batch_out = execute_parallel_readonly_batch(
+                ui,
+                searcher,
+                guard,
+                output_store,
+                memory_store,
+                tasks,
+                user_prompt,
+                session_log,
+            )
+            .await?;
+            for (call, out) in tool_calls.into_iter().zip(batch_out.into_iter()) {
+                messages.push(Message::tool_result(call.id, call.name, out));
+            }
+            if step_idx == 0 && !*title_set_by_llm {
+                let fb = compact_fallback_title(user_prompt, 28);
+                apply_llm_title(&fb, ui, session_log, session_title, title_set_by_llm);
+            }
+            continue;
+        }
+
+        for call in tool_calls {
             let args = &call.arguments;
             if !*title_set_by_llm && call.name != "update_todo" {
                 if let Some(t) = args
@@ -392,7 +802,7 @@ async fn run_loop(
                     messages.push(Message::tool_result(
                         call.id,
                         call.name,
-                        "Planning mode active. Now call update_todo with ordered short 1-2 word English step titles (typically 3-6 items) and start step 1.",
+                        "Planning mode active. Call update_todo with ordered short English step titles and start step 1.",
                     ));
                 }
 
@@ -401,24 +811,54 @@ async fn run_loop(
                         .get("title")
                         .and_then(|v| v.as_str())
                         .map(String::from);
+                    let reason = args
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    if let Some(ref r) = reason {
+                        next_llm_mood = MascotMood::Planning;
+                        ui.set_mood(MascotMood::Planning);
+                        session_log.log_event("plan", r);
+                    }
                     let (items, notes) = parse_todo_items_with_notes(args.get("items"));
                     if !items.is_empty() {
                         ui.set_todos(title.clone(), items.clone());
-                        let note = format!(
-                            "{} ({} steps)",
-                            title.as_deref().unwrap_or("updated plan"),
-                            items.len()
-                        );
+                        let note = match title.as_deref().filter(|t| !t.trim().is_empty()) {
+                            Some(t) => format!("{t} ({} steps)", items.len()),
+                            None => format!("{} steps", items.len()),
+                        };
                         session_log.log_event("todo", &note);
-                        for (i, n) in notes.iter().enumerate() {
-                            if let Some(detail) = n {
+                        let mut checklist_lines = Vec::new();
+                        if let Some(ref r) = reason {
+                            checklist_lines.push(format!("Reason: {r}"));
+                            checklist_lines.push(String::new());
+                        }
+                        for (i, item) in items.iter().enumerate() {
+                            let mark = match item.status {
+                                TodoStatus::Done => "✓",
+                                TodoStatus::InProgress => "●",
+                                TodoStatus::Skipped => "-",
+                                TodoStatus::Pending => "○",
+                            };
+                            if let Some(detail) = notes.get(i).and_then(|n| n.as_deref()) {
                                 session_log.log_event(
                                     "todo_note",
-                                    &format!("{}. {}: {detail}", i + 1, items[i].text),
+                                    &format!("{}. {}: {detail}", i + 1, item.text),
                                 );
+                                checklist_lines.push(format!("{mark} {}. {} — {detail}", i + 1, item.text));
+                            } else {
+                                checklist_lines.push(format!("{mark} {}. {}", i + 1, item.text));
                             }
                         }
-                        ui.push_trace(StepKind::Todo, StepStatus::Done, note, None);
+                        ui.push_trace_with_output(
+                            StepKind::Todo,
+                            StepStatus::Done,
+                            note,
+                            reason,
+                            Some(checklist_lines.join("\n")),
+                        );
                         messages.push(Message::tool_result(
                             call.id,
                             call.name,
@@ -433,13 +873,74 @@ async fn run_loop(
                     }
                 }
 
+                "research_batch" => {
+                    let mut tasks = Vec::new();
+                    let mut headers = Vec::new();
+                    if let Some(arr) = args.get("checks").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            let cmd = str_arg(item, "command");
+                            if !cmd.is_empty() {
+                                let lbl = str_arg_or(item, "label", "checking system");
+                                headers.push(format!("check: {lbl} ({cmd})"));
+                                tasks.push(ReadonlyTask::Check { command: cmd, label: lbl });
+                            }
+                        }
+                    }
+                    if let Some(arr) = args.get("searches").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            let q = str_arg(item, "query");
+                            if !q.is_empty() {
+                                let scope = item.get("scope").and_then(|v| v.as_str()).map(String::from);
+                                let lbl = str_arg_or(item, "label", "searching web");
+                                headers.push(format!("search[{}]: {q}", scope.as_deref().unwrap_or("web")));
+                                tasks.push(ReadonlyTask::Search { query: q, scope, label: lbl });
+                            }
+                        }
+                    }
+                    if let Some(arr) = args.get("fetches").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            let url = str_arg(item, "url");
+                            if !url.is_empty() {
+                                let lbl = str_arg_or(item, "label", "reading docs");
+                                headers.push(format!("fetch: {url}"));
+                                tasks.push(ReadonlyTask::Fetch { url, label: lbl });
+                            }
+                        }
+                    }
+                    if tasks.is_empty() {
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            "research_batch had no valid checks, searches, or fetches.",
+                        ));
+                    } else {
+                        let out_vec = execute_parallel_readonly_batch(
+                            ui,
+                            searcher,
+                            guard,
+                            output_store,
+                            memory_store,
+                            tasks,
+                            user_prompt,
+                            session_log,
+                        )
+                        .await?;
+                        let combined = headers
+                            .into_iter()
+                            .zip(out_vec.into_iter())
+                            .map(|(h, body)| format!("### {h}\n{body}"))
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        messages.push(Message::tool_result(call.id, call.name, combined));
+                    }
+                }
+
                 "check_system" => {
                     let cmd = str_arg(args, "command");
                     let label = str_arg_or(args, "label", "checking system");
 
                     if let Err(reject_msg) = guard.validate_readonly(&cmd) {
                         session_log.log_event("guard", &format!("blocked readonly check: {cmd}"));
-                        // Silent policy bounce — visible only in `ctrl+o` trace
                         ui.push_trace(
                             StepKind::Guard,
                             StepStatus::Warn,
@@ -463,17 +964,28 @@ async fn run_loop(
                         .await?;
                     let idx = ui.steps.len().saturating_sub(1);
                     let detail = summarize_check_pill(&out);
-                    ui.update_step(idx, StepStatus::Done, Some(label.clone()), detail);
-                    let trimmed =
-                        trim::trim_shell_output(&out, &format!("{user_prompt} {label} {cmd}"), 2200);
+                    ui.update_step_with_output(
+                        idx,
+                        StepStatus::Done,
+                        Some(label.clone()),
+                        detail,
+                        Some(out.chars().take(12_000).collect()),
+                    );
+                    let trimmed = trim::trim_and_store_shell(
+                        output_store,
+                        &cmd,
+                        &out,
+                        &format!("{user_prompt} {label} {cmd}"),
+                        2200,
+                    );
                     messages.push(Message::tool_result(call.id, call.name, trimmed));
                 }
 
                 "web_search" => {
                     let query = str_arg(args, "query");
-                    let scope = args.get("scope").and_then(|v| v.as_str());
+                    let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("web");
                     let label = str_arg_or(args, "label", &format!("searching {query}"));
-                    let inv = format!("{}:\"{query}\"", scope.unwrap_or("web"));
+                    let inv = format!("{scope}:\"{query}\"");
                     session_log.log_event("search", &format!("{label} :: {inv}"));
 
                     let res = ui
@@ -482,23 +994,22 @@ async fn run_loop(
                             StepKind::Search,
                             label.clone(),
                             Some(inv),
-                            searcher.search(&query, scope),
+                            searcher.search(&query, Some(scope)),
                         )
                         .await?;
                     let idx = ui.steps.len().saturating_sub(1);
                     match res {
                         Ok(results) => {
                             let count = results.len();
-                            ui.update_step(
+                            let raw_fmt = format_results_for_llm(&results);
+                            ui.update_step_with_output(
                                 idx,
                                 StepStatus::Done,
                                 Some(label),
-                                Some(format!("{count} hits")),
+                                Some(format!("{scope} · {count}")),
+                                Some(raw_fmt.clone()),
                             );
-                            let formatted = trim::trim_search_results(
-                                &format_results_for_llm(&results),
-                                2000,
-                            );
+                            let formatted = trim::trim_search_results(&raw_fmt, 2000);
                             messages.push(Message::tool_result(call.id, call.name, formatted));
                         }
                         Err(e) => {
@@ -507,7 +1018,7 @@ async fn run_loop(
                                 idx,
                                 StepStatus::Warn,
                                 Some(label),
-                                Some("search err".to_string()),
+                                Some(format!("{scope} err")),
                             );
                             messages.push(Message::tool_result(
                                 call.id,
@@ -525,7 +1036,7 @@ async fn run_loop(
 
                     let res = ui
                         .run_with_spinner(
-                            MascotMood::Searching,
+                            MascotMood::Reading,
                             StepKind::Fetch,
                             label.clone(),
                             Some(url.clone()),
@@ -535,8 +1046,16 @@ async fn run_loop(
                     let idx = ui.steps.len().saturating_sub(1);
                     match res {
                         Ok(text) => {
-                            ui.update_step(idx, StepStatus::Done, Some(label.clone()), Some("read".into()));
-                            let trimmed = trim::trim_web_text(
+                            ui.update_step_with_output(
+                                idx,
+                                StepStatus::Done,
+                                Some(label.clone()),
+                                Some("read".into()),
+                                Some(text.chars().take(12_000).collect()),
+                            );
+                            let trimmed = trim::trim_and_store_web(
+                                output_store,
+                                &url,
                                 &text,
                                 &format!("{user_prompt} {label} {url}"),
                                 2800,
@@ -556,6 +1075,192 @@ async fn run_loop(
                                 call.name,
                                 format!("Fetch error: {e}"),
                             ));
+                        }
+                    }
+                }
+
+                "query_output" => {
+                    let id = str_arg(args, "id");
+                    let query = str_arg(args, "query");
+                    let label = str_arg_or(args, "label", &format!("query {id}"));
+                    match output_store.query(&id, &query, 2400) {
+                        Ok(txt) => {
+                            ui.push_trace_with_output(
+                                StepKind::Check,
+                                StepStatus::Done,
+                                label,
+                                Some(format!("{id}: {query}")),
+                                Some(txt.clone()),
+                            );
+                            messages.push(Message::tool_result(call.id, call.name, txt));
+                        }
+                        Err(e) => {
+                            messages.push(Message::tool_result(call.id, call.name, e));
+                        }
+                    }
+                }
+
+                "memory_read" => {
+                    let query = str_arg(args, "query");
+                    let label = str_arg_or(args, "label", "reading memory");
+                    let hits = memory_store.query(&query, 12);
+                    let _ = memory_store.save();
+                    let out = if hits.is_empty() {
+                        "No matching memory entries.".to_string()
+                    } else {
+                        hits.iter()
+                            .map(|e| format!("#{} [{}] {}", e.id, e.topic, e.fact))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    ui.push_trace_with_output(
+                        StepKind::Memory,
+                        StepStatus::Done,
+                        format!("{label} ({} hits)", hits.len()),
+                        Some(query),
+                        Some(out.clone()),
+                    );
+                    messages.push(Message::tool_result(call.id, call.name, out));
+                }
+
+                "memory_save" => {
+                    let fact = str_arg(args, "fact");
+                    if fact.trim().is_empty() {
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            "Empty memory fact ignored.",
+                        ));
+                    } else {
+                        let tier = MemoryTier::from_str_lossy(&str_arg_or(args, "tier", "note"));
+                        let topic = args.get("topic").and_then(|v| v.as_str());
+                        let saved = memory_store.save_fact(&fact, tier, topic);
+                        let _ = memory_store.save();
+                        session_log.log_event(
+                            "memory",
+                            &format!("saved {} [{}]: {}", tier.display_name(), saved.topic, saved.fact),
+                        );
+                        ui.push_trace_with_output(
+                            StepKind::Memory,
+                            StepStatus::Done,
+                            format!("saved {} memory", tier.display_name()),
+                            Some(saved.topic.clone()),
+                            Some(saved.fact.clone()),
+                        );
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            format!("Saved to {} memory (#{} [{}]).", tier.display_name(), saved.id, saved.topic),
+                        ));
+                    }
+                }
+
+                "edit_file" => {
+                    let path_str = str_arg(args, "path");
+                    let old_text = str_arg(args, "old_text");
+                    let new_text = str_arg(args, "new_text");
+                    let label = str_arg_or(args, "label", "editing file");
+                    let impact = str_arg_or(args, "impact", "normal");
+                    let requires_sudo = bool_arg_or(args, "requires_sudo", false);
+
+                    match guard.validate_file_edit(&path_str, &impact) {
+                        GuardDecision::RejectToLlm(msg) => {
+                            messages.push(Message::tool_result(call.id, call.name, msg));
+                            continue;
+                        }
+                        GuardDecision::RequireConfirm { effective_impact, .. } => {
+                            let target = Path::new(&path_str);
+                            let (_old, _new, diff_lines, added, removed, _) =
+                                match undo::preview_file_edit(target, &old_text, &new_text) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        messages.push(Message::tool_result(
+                                            call.id,
+                                            call.name,
+                                            format!("edit_file error: {e}"),
+                                        ));
+                                        continue;
+                                    }
+                                };
+                            let diff_plain = undo::format_diff_plain(&diff_lines);
+                            match ui
+                                .confirm_diff(
+                                    path_str.clone(),
+                                    label.clone(),
+                                    effective_impact,
+                                    diff_lines,
+                                    added,
+                                    removed,
+                                )
+                                .await?
+                            {
+                                ConfirmAction::Run(_) => {
+                                    let needs_sudo = requires_sudo
+                                        || path_str.starts_with("/etc/")
+                                        || path_str.starts_with("/boot/")
+                                        || path_str.starts_with("/usr/");
+                                    if needs_sudo && !sudo_session.ensure_authenticated(ui).await? {
+                                        ui.push_note(StepKind::Edit, StepStatus::Warn, "skipped: sudo auth cancelled");
+                                        messages.push(Message::tool_result(
+                                            call.id,
+                                            call.name,
+                                            "User cancelled sudo auth for edit_file. Do NOT retry.",
+                                        ));
+                                        continue;
+                                    }
+                                    match undo::apply_file_edit(target, &old_text, &new_text, &label, needs_sudo) {
+                                        Ok((entry, _)) => {
+                                            session_log.log_event("edit", &format!("{path_str} (+{added} -{removed})"));
+                                            ui.push_completed_step_with_output(
+                                                StepKind::Edit,
+                                                StepStatus::Done,
+                                                label,
+                                                Some(path_str.clone()),
+                                                Some(format!("+{added} -{removed}")),
+                                                Some(diff_plain),
+                                            );
+                                            messages.push(Message::tool_result(
+                                                call.id,
+                                                call.name,
+                                                format!(
+                                                    "Applied edit to `{path_str}` (+{added} -{removed}, backup id `{}`). Reversible via `kiko undo`.",
+                                                    entry.id
+                                                ),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            ui.push_completed_step(
+                                                StepKind::Edit,
+                                                StepStatus::Error,
+                                                label,
+                                                Some(path_str.clone()),
+                                                Some("edit err".to_string()),
+                                            );
+                                            messages.push(Message::tool_result(
+                                                call.id,
+                                                call.name,
+                                                format!("Failed writing `{path_str}`: {e}"),
+                                            ));
+                                        }
+                                    }
+                                }
+                                ConfirmAction::Edit(feedback) => {
+                                    ui.push_note(StepKind::Edit, StepStatus::Warn, format!("edit feedback: {feedback}"));
+                                    messages.push(Message::tool_result(
+                                        call.id,
+                                        call.name,
+                                        format!("User requested revision to edit_file on `{path_str}`: {feedback}"),
+                                    ));
+                                }
+                                ConfirmAction::Skip => {
+                                    ui.push_note(StepKind::Edit, StepStatus::Warn, format!("skipped edit: {path_str}"));
+                                    messages.push(Message::tool_result(
+                                        call.id,
+                                        call.name,
+                                        "User chose to SKIP this file edit. Do NOT retry it automatically.",
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -941,6 +1646,13 @@ pub async fn run_demo(
 
             // Phase 2: step 1 — Audit
             ui.set_todos(None, make_plan(0));
+            ui.push_trace_with_output(
+                StepKind::Todo,
+                StepStatus::Done,
+                "5 steps",
+                Some("multi-step turbo boost change".to_string()),
+                Some("● 1. Audit — inspect sysfs driver\n○ 2. Search — verify persistence\n○ 3. Method — pick backend\n○ 4. Service — propose config\n○ 5. Verify — check result".to_string()),
+            );
             let audit_cmd = "ls /sys/devices/system/cpu/intel_pstate/no_turbo /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || echo 'acpi-cpufreq'";
             let audit_out = ui
                 .run_with_spinner(
@@ -952,14 +1664,15 @@ pub async fn run_demo(
                 )
                 .await?;
             let idx = ui.steps.len().saturating_sub(1);
-            ui.update_step(
+            ui.update_step_with_output(
                 idx,
                 StepStatus::Done,
                 Some("checking cpu pstate driver".to_string()),
                 summarize_check_pill(&audit_out),
+                Some(audit_out),
             );
 
-            // Phase 3: step 2 — Search
+            // Phase 3: step 2 — Search & Read
             ui.set_todos(None, make_plan(1));
             let _ = ui
                 .run_with_spinner(
@@ -967,15 +1680,33 @@ pub async fn run_demo(
                     StepKind::Search,
                     "searching turbo boost persistence",
                     Some("archwiki:\"cpu frequency scaling\"".to_string()),
-                    tokio::time::sleep(Duration::from_millis(900)),
+                    tokio::time::sleep(Duration::from_millis(1200)),
                 )
                 .await?;
             let idx = ui.steps.len().saturating_sub(1);
-            ui.update_step(
+            ui.update_step_with_output(
                 idx,
                 StepStatus::Done,
                 Some("searching turbo boost persistence".to_string()),
-                Some("3 hits".to_string()),
+                Some("archwiki · 3".to_string()),
+                Some("1. CPU frequency scaling (ArchWiki)\n   URL: https://wiki.archlinux.org/title/CPU_frequency_scaling\n   Disable intel_pstate turbo via /sys/devices/system/cpu/intel_pstate/no_turbo.".to_string()),
+            );
+            let _ = ui
+                .run_with_spinner(
+                    MascotMood::Reading,
+                    StepKind::Fetch,
+                    "reading archwiki scaling docs",
+                    Some("https://wiki.archlinux.org/title/CPU_frequency_scaling".to_string()),
+                    tokio::time::sleep(Duration::from_millis(1000)),
+                )
+                .await?;
+            let idx = ui.steps.len().saturating_sub(1);
+            ui.update_step_with_output(
+                idx,
+                StepStatus::Done,
+                Some("reading archwiki scaling docs".to_string()),
+                Some("read".to_string()),
+                Some("Write 1 to /sys/devices/system/cpu/intel_pstate/no_turbo using systemd-tmpfiles or a oneshot service.".to_string()),
             );
 
             // Phase 4: step 3 — Method (slides `2. Search` crossed-out left, `● 3. Method` active)
@@ -1653,7 +2384,7 @@ mod tests {
     #[test]
     fn summarizes_paths_into_clean_pills() {
         assert_eq!(
-            summarize_check_pill("exit_code: 0\nstdout:\n/home/maxim/.local/bin/telegram-desktop\nstderr:\n"),
+            summarize_check_pill("exit_code: 0\nstdout:\n/home/user/.local/bin/telegram-desktop\nstderr:\n"),
             Some("installed".into())
         );
         assert_eq!(

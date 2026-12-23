@@ -34,6 +34,7 @@ pub enum GuardDecision {
 pub struct PolicyGuard {
     original_prompt: String,
     install_backends: Vec<String>,
+    pub safe_mode: bool,
     pub asked_user_count: usize,
     pub user_answers: Vec<String>,
     pub readonly_checks: usize,
@@ -41,10 +42,20 @@ pub struct PolicyGuard {
 }
 
 impl PolicyGuard {
+    #[cfg(test)]
     pub fn new(original_prompt: String, install_backends: Vec<String>) -> Self {
+        Self::new_with_mode(original_prompt, install_backends, false)
+    }
+
+    pub fn new_with_mode(
+        original_prompt: String,
+        install_backends: Vec<String>,
+        safe_mode: bool,
+    ) -> Self {
         Self {
             original_prompt,
             install_backends,
+            safe_mode,
             asked_user_count: 0,
             user_answers: Vec::new(),
             readonly_checks: 0,
@@ -128,6 +139,13 @@ impl PolicyGuard {
 
     /// Evaluates a mutating `run_command` call BEFORE showing anything to the user.
     pub fn validate_mutation(&mut self, cmd: &str, declared_impact: &str) -> GuardDecision {
+        if self.safe_mode {
+            return GuardDecision::RejectToLlm(
+                "POLICY_REJECT: Safe mode is active (read-only). Do not execute mutating commands \
+                 or edits; explain the recommended command to the user instead."
+                    .to_string(),
+            );
+        }
         let lower_cmd = cmd.to_lowercase();
         let mut effective = ImpactLevel::from_str_lossy(declared_impact);
         let mut warning = None;
@@ -194,6 +212,32 @@ impl PolicyGuard {
         GuardDecision::RequireConfirm {
             effective_impact: effective,
             warning,
+        }
+    }
+
+    /// Evaluates a targeted `edit_file` call before showing the colored diff preview.
+    pub fn validate_file_edit(&mut self, path: &str, declared_impact: &str) -> GuardDecision {
+        if self.safe_mode {
+            return GuardDecision::RejectToLlm(
+                "POLICY_REJECT: Safe mode is active (read-only). Do not edit files; \
+                 show the suggested change to the user instead."
+                    .to_string(),
+            );
+        }
+        let lower = path.to_lowercase();
+        let mut effective = ImpactLevel::from_str_lossy(declared_impact);
+        if lower.starts_with("/etc/")
+            || lower.starts_with("/boot/")
+            || lower.starts_with("/sys/")
+            || lower.starts_with("/usr/")
+        {
+            if effective == ImpactLevel::Normal {
+                effective = ImpactLevel::Hardware;
+            }
+        }
+        GuardDecision::RequireConfirm {
+            effective_impact: effective,
+            warning: None,
         }
     }
 }
@@ -403,5 +447,34 @@ mod tests {
             }
             other => panic!("Expected capped RequireConfirm, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn safe_mode_and_file_edit_guard() {
+        let mut safe = PolicyGuard::new_with_mode("check grub".into(), backends(), true);
+        assert!(matches!(
+            safe.validate_mutation("sudo grub2-mkconfig", "hardware"),
+            GuardDecision::RejectToLlm(_)
+        ));
+        assert!(matches!(
+            safe.validate_file_edit("/etc/default/grub", "normal"),
+            GuardDecision::RejectToLlm(_)
+        ));
+
+        let mut normal = PolicyGuard::new_with_mode("edit grub".into(), backends(), false);
+        assert_eq!(
+            normal.validate_file_edit("/etc/default/grub", "normal"),
+            GuardDecision::RequireConfirm {
+                effective_impact: ImpactLevel::Hardware,
+                warning: None,
+            }
+        );
+        assert_eq!(
+            normal.validate_file_edit("/home/user/.bashrc", "normal"),
+            GuardDecision::RequireConfirm {
+                effective_impact: ImpactLevel::Normal,
+                warning: None,
+            }
+        );
     }
 }

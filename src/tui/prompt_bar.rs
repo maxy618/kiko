@@ -1,5 +1,9 @@
 use super::{UiError, UiResult, RAW_MODE_ACTIVE};
-use crate::config::{hotkey_badge, matches_hotkey, VoiceConfig};
+use crate::config::{
+    cyrillic_to_latin_qwerty, hotkey_badge, matches_hotkey, AgentMode, Config, ReasoningEffort,
+    VoiceConfig,
+};
+use crate::memory::{MemoryStore, MemoryTier};
 use crate::voice::{
     active_engine_path, ensure_voice_ready, is_voice_ready, render_waveform_ansi, transcribe_wav,
     AudioRecorder, DownloadProgress,
@@ -31,6 +35,8 @@ pub enum PromptBarAction {
     Query(PromptBarResult),
     OpenSettings(u16),
     OpenModel(u16),
+    OpenUndo(u16),
+    RunUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,9 +397,7 @@ pub async fn read_inline_query(
     .await?
     {
         PromptBarAction::Query(res) => Ok(res),
-        PromptBarAction::OpenSettings(_) | PromptBarAction::OpenModel(_) => {
-            Err(UiError::Cancelled)
-        }
+        _ => Err(UiError::Cancelled),
     }
 }
 
@@ -725,8 +729,9 @@ enum BarVoiceState {
     },
 }
 
-/// Same in-place prompt bar, also supporting `Ctrl+P` / `/settings`, `/model`, configurable voice
-/// dictation (`Ctrl+U` default), and a cozy 5-row moonlit scene below the bar.
+/// Same in-place prompt bar with persistent mode/effort/always-search toggles,
+/// slash commands (`/settings`, `/model`, `/remember`, `/undo`, `/update`), voice dictation,
+/// pipe badge, and the cozy moonlit walker scene below.
 pub async fn read_inline_action(
     distro_tag: &str,
     model_tag: &str,
@@ -735,27 +740,101 @@ pub async fn read_inline_action(
     voice_cfg: &VoiceConfig,
     fixed_origin_y: Option<u16>,
 ) -> UiResult<PromptBarAction> {
+    let mut dummy_mode = AgentMode::Normal;
+    let mut dummy_effort = ReasoningEffort::Default;
+    let mut dummy_search = true;
+    read_inline_action_with_toggles(
+        distro_tag,
+        model_tag,
+        prefill,
+        show_mascot,
+        voice_cfg,
+        fixed_origin_y,
+        &mut dummy_mode,
+        &mut dummy_effort,
+        &mut dummy_search,
+        None,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn read_inline_action_with_cfg(
+    distro_tag: &str,
+    cfg: &mut Config,
+    fixed_origin_y: Option<u16>,
+    pipe_lines: Option<usize>,
+) -> UiResult<PromptBarAction> {
+    let model_tag = cfg.model.clone();
+    let show_mascot = cfg.ui.show_mascot;
+    let voice_cfg = cfg.voice.clone();
+    let mut mode = cfg.mode;
+    let mut effort = cfg.reasoning_effort;
+    let mut always_search = cfg.always_search;
+    let res = read_inline_action_with_toggles(
+        distro_tag,
+        &model_tag,
+        None,
+        show_mascot,
+        &voice_cfg,
+        fixed_origin_y,
+        &mut mode,
+        &mut effort,
+        &mut always_search,
+        pipe_lines,
+        true,
+    )
+    .await;
+    if mode != cfg.mode || effort != cfg.reasoning_effort || always_search != cfg.always_search {
+        cfg.mode = mode;
+        cfg.reasoning_effort = effort;
+        cfg.always_search = always_search;
+        let _ = cfg.save();
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_inline_action_with_toggles(
+    distro_tag: &str,
+    model_tag: &str,
+    prefill: Option<&str>,
+    show_mascot: bool,
+    voice_cfg: &VoiceConfig,
+    fixed_origin_y: Option<u16>,
+    mode: &mut AgentMode,
+    effort: &mut ReasoningEffort,
+    always_search: &mut bool,
+    pipe_lines: Option<usize>,
+    persist_on_toggle: bool,
+) -> UiResult<PromptBarAction> {
     let mut guard = RawGuard::enable()?;
+
+    let reserve_rows = |w: u16, h: u16| -> u16 {
+        if can_show_walker(show_mascot, w, h) {
+            7 // input (1) + sky/walker (4) + ground (1) + toggle strip (1)
+        } else {
+            2 // input (1) + toggle strip (1)
+        }
+    };
 
     // Query cursor position BEFORE any loop so CPR replies are clean.
     let (init_w, init_h) = term_size().unwrap_or((80, 24));
     let mut origin_y = match fixed_origin_y {
-        Some(y) => y.min(init_h.saturating_sub(if can_show_walker(show_mascot, init_w, init_h) {
-            6
-        } else {
-            1
-        })),
+        Some(y) => y.min(init_h.saturating_sub(reserve_rows(init_w, init_h))),
         None => {
             let (_, cur_y) = cursor_position().unwrap_or((0, 0));
             cur_y.saturating_sub(1)
         }
     };
-    if fixed_origin_y.is_none() && can_show_walker(show_mascot, init_w, init_h) && origin_y + 5 >= init_h {
-        let need = (origin_y + 6).saturating_sub(init_h) as usize;
+    let init_res = reserve_rows(init_w, init_h);
+    if fixed_origin_y.is_none() && origin_y + init_res > init_h {
+        let need = (origin_y + init_res).saturating_sub(init_h) as usize;
         let mut stdout = io::stdout();
         let _ = write!(stdout, "{}", "\n".repeat(need));
         let _ = stdout.flush();
-        origin_y = init_h.saturating_sub(6);
+        origin_y = init_h.saturating_sub(init_res);
     }
 
     let mut state = PromptLineState::new(prefill);
@@ -770,11 +849,25 @@ pub async fn read_inline_action(
     let mut status_notice: Option<(String, Instant)> = None;
     let voice_badge = hotkey_badge(&voice_cfg.hotkey);
 
+    let persist_toggles = |m: AgentMode, e: ReasoningEffort, s: bool| {
+        if persist_on_toggle {
+            if let Ok(Some(mut disk_cfg)) = Config::load() {
+                disk_cfg.mode = m;
+                disk_cfg.reasoning_effort = e;
+                disk_cfg.always_search = s;
+                let _ = disk_cfg.save();
+            }
+        }
+    };
+
     let draw = |origin_y: u16,
                 state: &PromptLineState,
                 voice_state: &BarVoiceState,
                 notice: Option<&str>,
                 walker: &WalkerState,
+                mode: AgentMode,
+                effort: ReasoningEffort,
+                always_search: bool,
                 w: u16,
                 h: u16,
                 tick: usize| {
@@ -788,6 +881,7 @@ pub async fn read_inline_action(
                 false,
                 &voice_badge,
                 notice,
+                pipe_lines,
             ),
             BarVoiceState::Downloading { progress, .. } => {
                 let (stage, dl, tot, pct) = progress.snapshot();
@@ -810,7 +904,8 @@ pub async fn read_inline_action(
                 render_voice_transcribing_bar(origin_y, tick, w as usize)
             }
         };
-        if can_show_walker(show_mascot, w, h) && origin_y + 5 < h {
+        let walker_on = can_show_walker(show_mascot, w, h) && origin_y + 5 < h;
+        if walker_on {
             let listening = matches!(voice_state, BarVoiceState::Recording { .. });
             let loud = match voice_state {
                 BarVoiceState::Recording { recorder, .. } => {
@@ -828,10 +923,27 @@ pub async fn read_inline_action(
                 listening,
                 loud,
             );
+            if origin_y + 6 < h {
+                render_toggle_strip(origin_y + 6, mode, effort, always_search, &voice_badge, w as usize);
+            }
+        } else if origin_y + 1 < h {
+            render_toggle_strip(origin_y + 1, mode, effort, always_search, &voice_badge, w as usize);
         }
     };
 
-    draw(origin_y, &state, &voice_state, None, &walker, init_w, init_h, tick);
+    draw(
+        origin_y,
+        &state,
+        &voice_state,
+        None,
+        &walker,
+        *mode,
+        *effort,
+        *always_search,
+        init_w,
+        init_h,
+        tick,
+    );
 
     // Synchronous poll/read (no EventStream background thread) so CPR replies stay clean.
     loop {
@@ -911,7 +1023,7 @@ pub async fn read_inline_action(
                             state.insert_paste(text);
                         }
                         Event::Resize(w, h) => {
-                            let reserve = if can_show_walker(show_mascot, w, h) { 6 } else { 1 };
+                            let reserve = reserve_rows(w, h);
                             origin_y = origin_y.min(h.saturating_sub(reserve));
                             clear_from(origin_y);
                             walker.clamp_to_width(w as usize);
@@ -932,6 +1044,9 @@ pub async fn read_inline_action(
                         &voice_state,
                         status_notice.as_ref().map(|(s, _)| s.as_str()),
                         &walker,
+                        *mode,
+                        *effort,
+                        *always_search,
                         w,
                         h,
                         tick,
@@ -981,8 +1096,9 @@ pub async fn read_inline_action(
                                     Ok((wav, _dur)) => {
                                         let eng = active_engine_path();
                                         let mdl = crate::voice::model_path(voice_cfg.model);
+                                        let lang = voice_cfg.language.clone();
                                         let task = tokio::spawn(async move {
-                                            transcribe_wav(eng.as_deref(), &mdl, &wav).await
+                                            transcribe_wav(eng.as_deref(), &mdl, &wav, &lang).await
                                         });
                                         voice_state = BarVoiceState::Transcribing { task };
                                     }
@@ -1007,7 +1123,16 @@ pub async fn read_inline_action(
                             guard.restore();
                             return Ok(PromptBarAction::OpenSettings(origin_y));
                         }
-                        if is_voice_key {
+                        if key.code == KeyCode::BackTab || is_alt(&key, 'm') {
+                            *mode = mode.next();
+                            persist_toggles(*mode, *effort, *always_search);
+                        } else if is_alt(&key, 'e') {
+                            *effort = effort.cycle_next();
+                            persist_toggles(*mode, *effort, *always_search);
+                        } else if is_alt(&key, 's') {
+                            *always_search = !*always_search;
+                            persist_toggles(*mode, *effort, *always_search);
+                        } else if is_voice_key {
                             status_notice = None;
                             if is_voice_ready(voice_cfg.model) {
                                 match AudioRecorder::start() {
@@ -1050,6 +1175,12 @@ pub async fn read_inline_action(
                                         {
                                             return Ok(PromptBarAction::OpenModel(origin_y));
                                         }
+                                        if query.eq_ignore_ascii_case("/undo") {
+                                            return Ok(PromptBarAction::OpenUndo(origin_y));
+                                        }
+                                        if query.eq_ignore_ascii_case("/update") {
+                                            return Ok(PromptBarAction::RunUpdate);
+                                        }
                                         return Ok(PromptBarAction::Query(PromptBarResult {
                                             query,
                                             origin_y,
@@ -1061,6 +1192,21 @@ pub async fn read_inline_action(
                                 }
                             }
                         }
+                    }
+                }
+
+                // Intercept `/remember <fact>` without closing the prompt bar
+                if key.code == KeyCode::Enter && matches!(voice_state, BarVoiceState::Idle) {
+                    let q = state.text().trim().to_string();
+                    if let Some(fact) = parse_remember_command(&q) {
+                        let mut mem = MemoryStore::load();
+                        mem.save_fact(fact, MemoryTier::Core, None);
+                        let _ = mem.save();
+                        state.clear();
+                        status_notice = Some((
+                            "saved to memory".to_string(),
+                            Instant::now() + Duration::from_secs(2),
+                        ));
                     }
                 }
 
@@ -1078,6 +1224,9 @@ pub async fn read_inline_action(
                     &voice_state,
                     status_notice.as_ref().map(|(s, _)| s.as_str()),
                     &walker,
+                    *mode,
+                    *effort,
+                    *always_search,
                     w,
                     h,
                     tick,
@@ -1098,6 +1247,9 @@ pub async fn read_inline_action(
                     &voice_state,
                     status_notice.as_ref().map(|(s, _)| s.as_str()),
                     &walker,
+                    *mode,
+                    *effort,
+                    *always_search,
                     w,
                     h,
                     tick,
@@ -1399,6 +1551,76 @@ fn render_voice_transcribing_bar(origin_y: u16, tick: usize, total_cols: usize) 
     total_cols / 3
 }
 
+fn render_toggle_strip(
+    y: u16,
+    mode: AgentMode,
+    effort: ReasoningEffort,
+    always_search: bool,
+    voice_badge: &str,
+    total_cols: usize,
+) {
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, MoveTo(0, y), Clear(ClearType::CurrentLine));
+
+    let (m_fg, m_bg) = match mode {
+        AgentMode::Fast => ("103;232;249", "24;54;66"),
+        AgentMode::Normal => ("196;181;253", "42;35;64"),
+        AgentMode::Deep => ("224;231;255", "49;46;129"),
+        AgentMode::Safe => ("74;222;128", "24;52;42"),
+    };
+    let mode_lbl = mode.display_name();
+    let eff_lbl = effort.display_name();
+    let eff_fg = if effort == ReasoningEffort::Default {
+        "148;163;184"
+    } else {
+        "196;181;253"
+    };
+    let (s_txt, s_fg, s_bg) = if always_search {
+        ("web:on", "103;232;249", "24;54;66")
+    } else {
+        ("web:off", "100;116;139", "30;33;48")
+    };
+
+    let mut used = 0usize;
+    let m_pill = format!(" ⇧⇥ {mode_lbl} ");
+    let _ = write!(
+        stdout,
+        "\x1b[1;38;2;{m_fg};48;2;{m_bg}m{m_pill}\x1b[0m"
+    );
+    used += m_pill.width();
+
+    let e_pill = format!(" ⌥e {eff_lbl} ");
+    if total_cols >= used + 1 + e_pill.width() {
+        let _ = write!(
+            stdout,
+            " \x1b[38;2;{eff_fg};48;2;34;37;54m{e_pill}\x1b[0m"
+        );
+        used += 1 + e_pill.width();
+    }
+
+    let s_pill = format!(" ⌥s {s_txt} ");
+    if total_cols >= used + 1 + s_pill.width() {
+        let _ = write!(
+            stdout,
+            " \x1b[38;2;{s_fg};48;2;{s_bg}m{s_pill}\x1b[0m"
+        );
+        used += 1 + s_pill.width();
+    }
+
+    if total_cols >= used + 22 {
+        let right = format!(" {voice_badge} voice  ^p settings ");
+        let gap = total_cols.saturating_sub(used + right.width());
+        if gap >= 2 {
+            let _ = write!(
+                stdout,
+                "{}\x1b[38;2;100;116;139m{right}\x1b[0m",
+                " ".repeat(gap)
+            );
+        }
+    }
+    let _ = stdout.flush();
+}
+
 fn render_bar(
     origin_y: u16,
     _distro_tag: &str,
@@ -1408,19 +1630,20 @@ fn render_bar(
     finalized: bool,
     voice_badge: &str,
     notice: Option<&str>,
+    pipe_lines: Option<usize>,
 ) -> usize {
     let (term_w, _) = term_size().unwrap_or((80, 24));
     let total_cols = term_w as usize;
 
     let show_chip = total_cols >= 34;
-    // " kiko " (6) + " » " (3) = 9, or just "» " (2) on ultra-narrow screens
-    let prefix_plain_len = if show_chip { 9 } else { 2 };
+    let pipe_chip = pipe_lines.map(|n| format!(" pipe:{n}L "));
+    let pipe_w = pipe_chip.as_deref().map(|s| s.width() + 1).unwrap_or(0);
+    let prefix_plain_len = if show_chip { 9 + pipe_w } else { 2 };
 
     let v_pill = format!(" {voice_badge} ");
     let right_plain_len = if finalized {
         model_tag.chars().count() + 2
     } else {
-        // " ^u " + " " + " ^p " (4) + " " (1) + " ⏎ " (3) + " " (1) + " ^c " (4)
         v_pill.width() + 1 + 13
     };
     let show_right = total_cols >= prefix_plain_len + right_plain_len + 18;
@@ -1434,8 +1657,15 @@ fn render_bar(
     if show_chip {
         let _ = write!(
             stdout,
-            "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m \x1b[1;38;2;192;132;252m»\x1b[0m "
+            "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m"
         );
+        if let Some(ref p) = pipe_chip {
+            let _ = write!(
+                stdout,
+                " \x1b[1;38;2;103;232;249;48;2;24;54;66m{p}\x1b[0m"
+            );
+        }
+        let _ = write!(stdout, " \x1b[1;38;2;192;132;252m»\x1b[0m ");
     } else {
         let _ = write!(stdout, "\x1b[1;38;2;192;132;252m»\x1b[0m ");
     }
@@ -1517,7 +1747,26 @@ fn write_display_segments(stdout: &mut io::Stdout, segs: &[DisplaySegment]) {
 }
 
 fn is_ctrl(key: &KeyEvent, ch: char) -> bool {
-    key.code == KeyCode::Char(ch) && key.modifiers.contains(KeyModifiers::CONTROL)
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char(c) if cyrillic_to_latin_qwerty(c).eq_ignore_ascii_case(&ch))
+}
+
+fn is_alt(key: &KeyEvent, ch: char) -> bool {
+    key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char(c) if cyrillic_to_latin_qwerty(c).eq_ignore_ascii_case(&ch))
+}
+
+pub fn parse_remember_command(input: &str) -> Option<&str> {
+    let trimmed = input.trim();
+    let rest = trimmed
+        .strip_prefix("/remember ")
+        .or_else(|| trimmed.strip_prefix("/mem "))?;
+    let fact = rest.trim();
+    if fact.is_empty() {
+        None
+    } else {
+        Some(fact)
+    }
 }
 
 #[cfg(test)]

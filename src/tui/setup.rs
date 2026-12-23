@@ -1,12 +1,17 @@
 use super::settings::{change_provider_interactive, change_search_interactive, pick_model_interactive};
 use super::{KikoUi, UiResult};
-use crate::config::{Config, ProviderKind, ReasoningEffort, SearchConfig, UiConfig, VoiceConfig};
+use crate::config::{
+    AgentMode, Config, ProviderKind, ReasoningEffort, SearchConfig, UiConfig, VoiceConfig,
+};
 use crate::sysprobe::SystemProfile;
 
 pub async fn run_setup_wizard(profile: &SystemProfile) -> UiResult<Config> {
     let mut cfg = Config {
         provider: ProviderKind::OpenRouter,
         model: String::new(),
+        mode: AgentMode::Normal,
+        always_search: true,
+        auto_check_updates: true,
         reasoning_effort: ReasoningEffort::Default,
         api_key: None,
         base_url: None,

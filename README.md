@@ -2,10 +2,10 @@
   <img src="assets/kiko-hero.gif" alt="kiko" width="440" />
 </p>
 
-Linux terminal assistant written in Rust. Reads your distro, kernel, GPU, and package managers from `/etc` and `/proc`, checks your system before changing anything, and asks before running commands.
+Linux terminal assistant written in Rust. Reads your distro, kernel, GPU, and package managers from `/etc` and `/proc`, inspects files before editing them, and asks before running commands.
 
-- `3.9 MB` stripped binary (`libc` + `libgcc_s` only, no runtime)
-- `~1,508` tokens total prompt and tool schemas (`~732` system + `~776` tools)
+- `4.4 MB` stripped binary (`libc`, `libm`, `libgcc_s` only, no runtime)
+- `~714` system tokens + `~1,292` tool tokens (cached on Anthropic and OpenRouter Anthropic routes)
 - No daemon, no telemetry
 
 ## Install
@@ -49,41 +49,51 @@ Settings and model picker:
 
 ```sh
 kiko                         # open prompt bar
-kiko settings                # change model, effort, provider, search, mascot
-kiko model                   # open model picker
-kiko --effort xhigh           # override effort (default, none, minimal, low, medium, high, xhigh, max)
+cmd | kiko "explain this"    # pipe command output into context
+kiko fix                     # diagnose the last command from shell history
+kiko undo                    # pick and restore a saved file edit
+kiko undo --list             # print edit backups with timestamps and diffs
+kiko undo --last             # restore the latest backup
+kiko settings                # model, mode, effort, search, memory, updates, voice
+kiko model                   # open searchable model picker
+kiko --mode deep             # override mode (fast, normal, deep, safe)
+kiko --effort xhigh          # override effort (default, none, minimal, low, medium, high, xhigh, max)
+kiko --search / --no-search  # override always-search for one run
 kiko -m provider/model       # override model for one run
 kiko --no-mascot             # hide animation
-kiko info                    # show host profile, prompt size, log dir
+kiko info                    # show host profile, prompt size, memory, log dirs
 kiko config                  # show active config (API key masked)
 kiko update                  # check GitHub releases and update
 ```
 
-Shortcuts inside the prompt bar: `Ctrl+P` or `/settings` opens settings, `/model` opens the model picker, and `Done` returns to the prompt bar. `Ctrl+U` starts local voice dictation in any input field (rebindable in `kiko settings` under `Voice`). Long or multiline pastes collapse to a character-count badge while sending the full text.
+Shortcuts inside the prompt bar:
+- `Shift+Tab` (or `Alt+M`) cycles mode: `fast`, `normal`, `deep`, `safe`.
+- `Alt+E` cycles reasoning effort.
+- `Alt+S` toggles always-search prefetch (`web:on` / `web:off`).
+- `Ctrl+P` or `/settings` opens settings, `/model` opens the model picker, `/undo` opens edit backups, `/update` runs updates, and `/remember <fact>` pins a core memory fact.
+- `Ctrl+U` starts local voice dictation in any input field (rebindable under `Settings -> Voice`). Press `Enter` to transcribe, or `Esc`/`Ctrl+U` to cancel.
+- Toggles save to `config.toml` and persist across runs.
 
 Shortcuts inside a session:
-- `Ctrl+O` toggles the step trace.
-- `←`/`→` picks `Run`, `Edit`, or `Skip` on command confirmation. Press `Tab` inside `Edit` to change the raw command.
+- `Ctrl+O` opens the step trace. Use `↑`/`↓` to move, `Enter` to expand any step across the card, and `Esc` to step back.
+- `←`/`→` picks `Run`/`Apply`, `Edit`, or `Skip` on confirmations.
 - `Esc` steps back from any settings submenu.
-- `Enter` on an empty follow-up line or `Ctrl+C` exits to a short plain log in scrollback.
+- `Enter` on an empty follow-up line or `Ctrl+C` exits to a plain log in scrollback.
 
 ## How it works
 
-- Probes distro, kernel, CPU, RAM, GPU, desktop session, `sudo`, and package managers at startup.
-- Plans multi-step tasks with a numbered checklist while handling quick checks directly.
-- Inspects files, archives, and paths before modifying them, and flags mismatches before running commands.
-- Asks arrow-key polls when multiple install methods or fixes exist, and waits for confirmation on state changes.
-- Generates a short session title on the first model response without extra API calls.
-- Prompts for `sudo` passwords inside the card, caches credentials via `sudo -v` for the active session, and captures non-interactive command output so tools like `unzip` or package managers do not corrupt your terminal. Drops to a raw TTY for editors, `ssh`, and interactive programs.
-- Runs optional local CPU voice dictation with `whisperfile` (`small` 56 MB, `medium` 181 MB default, `large` 547 MB multilingual Whisper models) downloaded on demand to `~/.local/share/kiko/voice/`. Records via `pw-record`, `parecord`, or `arecord` and skips empty silence.
-- Retries network failures, `429`, and `5xx` responses with exponential backoff.
-- Queries live models directly from your provider (no hardcoded presets) with search and custom model entry at the top. On Termux/Android, `install.sh` builds natively against bionic DNS.
-- Fetches supported reasoning effort levels per model from the provider (`default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and drops the parameter if a model rejects it.
-- Trims large shell and web outputs by keyword relevance to fit free-tier context limits.
-- Searches DuckDuckGo, Flathub, and ArchWiki out of the box (optional Tavily, Brave, or SearXNG).
-- Rotates session logs in `~/.local/state/kiko/logs` (50 files, 14 days, 5 MB cap).
-- Checks GitHub releases in the background every 6 hours and swaps updates after exit. Set `KIKO_NO_AUTO_UPDATE=1` to disable.
-- Keeps internal prompts, polls, and exit logs in English. Final answers match your language.
+- **Host probe:** reads distro, kernel, CPU, RAM, GPU, desktop session, `sudo`, and package managers at startup.
+- **Modes:** `fast` batches checks in one turn with minimal narration; `normal` plans multi-step tasks and verifies changes; `deep` mandates a full checklist, cross-checks two independent sources, inspects configs and logs, and runs post-change verification; `safe` blocks all mutations and returns exact commands to run.
+- **Parallel read-only execution:** `research_batch` and concurrent read-only tool calls run together while updating each row and mascot state live.
+- **Local output index:** outputs over `2 KB` and piped stdin stay in an in-memory buffer (`#1`, `#2`, ...). The model queries exact chunks with `query_output` (`head:`, `tail:`, `lines:A-B`, or keywords) instead of re-running commands.
+- **Prompt caching:** sends `cache_control: ephemeral` on Anthropic and OpenRouter `anthropic/*` routes and waits until context passes `36k` chars before compacting older tool outputs.
+- **Two-tier memory:** stores durable machine quirks in `~/.config/kiko/memory.toml` (`chmod 600`). Up to 15 core facts load into every prompt; up to 100 extended notes stay searchable via `memory_read` without bloating input tokens.
+- **Diff edits and undo:** `edit_file` previews colored unified diffs before writing and saves timestamped backups in `~/.local/state/kiko/backups/`. Run `kiko undo` to inspect reverse diffs and restore files.
+- **Search and smart prefetch:** queries DuckDuckGo, Flathub, ArchWiki, GitHub, and local `tldr`/`man`/`whatis` pages (optional Tavily, Brave, or SearXNG). Prefetch skips greetings and local status commands.
+- **Sudo and TTY handling:** caches `sudo -v` inside the card for the active session and captures non-interactive output so package managers and `unzip` do not overwrite the UI. Drops to a raw TTY for editors, `ssh`, and interactive programs.
+- **Voice dictation:** uses native `whisper-cli` (AVX2+FMA+F16C, Vulkan on discrete GPUs with automatic CPU fallback) with multilingual Whisper models (`small` 56 MB, `medium` 181 MB default, `large` 547 MB) and selectable language (`auto`, `ru`, `en`, etc.) in `~/.local/share/kiko/voice/`.
+- **Updates:** checks `github.com/maxy618/kiko/releases/latest` at startup (no API quota) and shows an `Update` / `Skip` prompt when a newer version exists. Toggle off under `Settings -> Auto-update` or set `KIKO_NO_AUTO_UPDATE=1`.
+- **Logs and errors:** rotates logs in `~/.local/state/kiko/logs` (50 files, 14 days, 5 MB cap) and retries transient network, `429`, and `5xx` errors with exponential backoff.
 
 ## Providers
 

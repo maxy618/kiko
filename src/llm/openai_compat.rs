@@ -1,19 +1,22 @@
 use super::{
-    format_http_error, is_reasoning_param_rejected, send_with_backoff, LlmResponse, Message, Role,
-    ToolCall, ToolDef,
+    format_http_error, is_cache_control_rejected, is_reasoning_param_rejected, send_with_backoff,
+    LlmResponse, Message, Role, ToolCall, ToolDef,
 };
 use crate::config::{Config, ProviderKind, ReasoningEffort};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
 
-pub async fn call(
+#[allow(clippy::too_many_arguments)]
+pub async fn call_with_options(
     http: &Client,
     config: &Config,
     api_key: Option<&str>,
     system_prompt: &str,
     messages: &[Message],
     tools: &[ToolDef],
+    max_tokens_override: Option<u32>,
+    effort: ReasoningEffort,
 ) -> Result<LlmResponse> {
     let base = config.effective_base_url();
     let url = format!("{base}/chat/completions");
@@ -26,8 +29,10 @@ pub async fn call(
         model.push_str(":online");
     }
 
-    let mut payload = build_payload(&model, system_prompt, messages, tools);
-    apply_reasoning_effort(&mut payload, config.provider, config.reasoning_effort);
+    let max_tokens = max_tokens_override.unwrap_or(2048);
+    let enable_cache = should_enable_cache_control(config.provider, &model);
+    let mut payload = build_payload_cached(&model, system_prompt, messages, tools, max_tokens, enable_cache);
+    apply_reasoning_effort(&mut payload, config.provider, effort);
     let provider_name = config.provider.preset().display_name;
 
     let send_once = |body: &Value| {
@@ -57,9 +62,13 @@ pub async fn call(
 
     let (mut status, mut body) = send_once(&payload).await?;
 
-    if config.reasoning_effort != ReasoningEffort::Default
-        && is_reasoning_param_rejected(status, &body)
-    {
+    if enable_cache && is_cache_control_rejected(status, &body) {
+        payload = build_payload_cached(&model, system_prompt, messages, tools, max_tokens, false);
+        apply_reasoning_effort(&mut payload, config.provider, effort);
+        (status, body) = send_once(&payload).await?;
+    }
+
+    if effort != ReasoningEffort::Default && is_reasoning_param_rejected(status, &body) {
         if let Some(obj) = payload.as_object_mut() {
             obj.remove("reasoning");
             obj.remove("reasoning_effort");
@@ -74,6 +83,10 @@ pub async fn call(
     let json: Value = serde_json::from_str(&body)
         .with_context(|| format!("Invalid JSON from {provider_name}"))?;
     parse_response(&json)
+}
+
+pub fn should_enable_cache_control(provider: ProviderKind, model: &str) -> bool {
+    provider == ProviderKind::OpenRouter && model.to_ascii_lowercase().starts_with("anthropic/")
 }
 
 pub fn apply_reasoning_effort(body: &mut Value, provider: ProviderKind, effort: ReasoningEffort) {
@@ -91,15 +104,26 @@ pub fn apply_reasoning_effort(body: &mut Value, provider: ProviderKind, effort: 
     }
 }
 
-pub fn build_payload(
+pub fn build_payload_cached(
     model: &str,
     system_prompt: &str,
     messages: &[Message],
     tools: &[ToolDef],
+    max_tokens: u32,
+    enable_cache: bool,
 ) -> Value {
+    let sys_content = if enable_cache {
+        json!([{
+            "type": "text",
+            "text": system_prompt,
+            "cache_control": { "type": "ephemeral" }
+        }])
+    } else {
+        json!(system_prompt)
+    };
     let mut api_messages = vec![json!({
         "role": "system",
-        "content": system_prompt,
+        "content": sys_content,
     })];
 
     for msg in messages {
@@ -167,11 +191,30 @@ pub fn build_payload(
         })
         .collect();
 
+    if enable_cache && api_messages.len() >= 4 {
+        // Checkpoint the last prior tool/user message before the current trailing turn.
+        let end = api_messages.len().saturating_sub(1);
+        for m in api_messages[1..end].iter_mut().rev() {
+            let role = m.get("role").and_then(|r| r.as_str());
+            if matches!(role, Some("user") | Some("tool")) {
+                if let Some(Value::String(s)) = m.get("content") {
+                    let txt = s.clone();
+                    m["content"] = json!([{
+                        "type": "text",
+                        "text": txt,
+                        "cache_control": { "type": "ephemeral" }
+                    }]);
+                    break;
+                }
+            }
+        }
+    }
+
     let mut body = json!({
         "model": model,
         "messages": api_messages,
         "temperature": 0.2,
-        "max_tokens": 2048,
+        "max_tokens": max_tokens,
     });
     if !api_tools.is_empty() {
         body["tools"] = Value::Array(api_tools);
@@ -380,5 +423,25 @@ mod tests {
         let mut oai_off = json!({"model": "gpt-4.1"});
         apply_reasoning_effort(&mut oai_off, ProviderKind::OpenAi, ReasoningEffort::Off);
         assert_eq!(oai_off["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn enables_openrouter_anthropic_prompt_cache_only() {
+        assert!(should_enable_cache_control(ProviderKind::OpenRouter, "anthropic/claude-sonnet-4"));
+        assert!(!should_enable_cache_control(ProviderKind::OpenRouter, "nvidia/nemotron-3.5-super-vl:free"));
+        assert!(!should_enable_cache_control(ProviderKind::OpenAi, "gpt-4.1"));
+
+        let msgs = vec![
+            Message::user("first"),
+            Message::assistant("ok", vec![]),
+            Message::tool_result("c1", "check_system", "output"),
+            Message::user("second"),
+        ];
+        let body = build_payload_cached("anthropic/claude-sonnet-4", "sys", &msgs, &[], 2048, true);
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(body["messages"][3]["content"][0]["cache_control"]["type"], "ephemeral");
+
+        let plain = build_payload_cached("nvidia/nemotron-3.5-super-vl:free", "sys", &msgs, &[], 2048, false);
+        assert_eq!(plain["messages"][0]["content"], "sys");
     }
 }

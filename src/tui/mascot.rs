@@ -96,10 +96,23 @@ pub const SEARCHING_VERBS: &[&str] = &[
     "probing",
     "trawling",
     "hunting",
-    "fetching",
     "looking up",
     "crawling",
     "indexing",
+    "triangulating",
+];
+
+pub const READING_VERBS: &[&str] = &[
+    "reading",
+    "skimming",
+    "perusing",
+    "studying",
+    "absorbing",
+    "scanning",
+    "digesting",
+    "reviewing",
+    "browsing",
+    "inspecting",
 ];
 
 pub const WORKING_VERBS: &[&str] = &[
@@ -144,6 +157,7 @@ pub enum MascotMood {
     Thinking,
     Planning,
     Searching,
+    Reading,
     Working,
     Listening,
     Asking,
@@ -159,6 +173,7 @@ impl MascotMood {
             MascotMood::Thinking => Color::Rgb(192, 132, 252),
             MascotMood::Planning => Color::Rgb(165, 180, 252),
             MascotMood::Searching => Color::Rgb(56, 189, 248),
+            MascotMood::Reading => Color::Rgb(103, 232, 249),
             MascotMood::Working => Color::Rgb(56, 189, 248),
             MascotMood::Listening => Color::Rgb(244, 114, 182),
             MascotMood::Asking => Color::Rgb(192, 132, 252),
@@ -184,6 +199,11 @@ impl MascotMood {
                 Color::Rgb(56, 120, 168),
                 Color::Rgb(56, 189, 248),
                 Color::Rgb(240, 249, 255),
+            ),
+            MascotMood::Reading => (
+                Color::Rgb(45, 136, 152),
+                Color::Rgb(103, 232, 249),
+                Color::Rgb(236, 254, 255),
             ),
             MascotMood::Listening => (
                 Color::Rgb(157, 78, 128),
@@ -268,18 +288,36 @@ impl MascotMood {
                 }
             }
             MascotMood::Searching => {
-                if local < 22 {
-                    return match local {
-                        16 => "·_·",
+                // Dedicated radar scan with gentle pauses and sparkle on hit
+                let step = (tick / 3) % 8;
+                if local < 16 {
+                    return match step {
+                        0 | 1 => "◄_◄",
+                        2 => "•_•",
+                        3 | 4 => "►_►",
+                        5 => "•_•",
+                        6 => "◎_◎",
                         _ => "•_•",
                     };
                 }
-                let step = (local - 22) / 3;
+                let gstep = (local - 16) / 3;
                 match gesture_pick(seed, window, 4, 4) {
-                    0 => ["◄_◄", "◄_•", "•_•", "•_►", "►_►", "•_•"][step % 6],
-                    1 => ["◦_◦", "○_○", "◉_◉", "○_○", "◦_◦", "•_•"][step % 6],
-                    2 => ["◔_◔", "◎_◎", "◎_◎", "◔_◔", "·_·", "•_•"][step % 6],
-                    _ => ["◄_◄", "•_•", "◄_◄", "►_►", "•_•", "►_►"][step % 6],
+                    0 => ["◄_◄", "◄_•", "•_•", "•_►", "►_►", "•_•"][gstep % 6],
+                    1 => ["◦_◦", "○_○", "◉_◉", "✦_✦", "◉_◉", "•_•"][gstep % 6],
+                    2 => ["◔_◔", "◎_◎", "◎_◎", "◔_◔", "·_·", "•_•"][gstep % 6],
+                    _ => ["◄_◄", "•_•", "►_►", "✧_✧", "•_•", "•_•"][gstep % 6],
+                }
+            }
+            MascotMood::Reading => {
+                // Left-to-right page reading sweep with natural blink between lines
+                let rstep = (tick / 3) % 10;
+                match rstep {
+                    0 | 1 => "◄_◄",
+                    2 | 3 => "•_•",
+                    4 | 5 => "►_►",
+                    6 => "·_·",
+                    7 | 8 => "◄_◄",
+                    _ => "◔_◔",
                 }
             }
             MascotMood::Working => {
@@ -386,6 +424,10 @@ pub fn active_phrase(mood: MascotMood, tick: usize, seed: usize) -> (&'static st
         }
         MascotMood::Searching => (
             SEARCHING_VERBS[(seed + slot) % SEARCHING_VERBS.len()],
+            true,
+        ),
+        MascotMood::Reading => (
+            READING_VERBS[(seed + slot) % READING_VERBS.len()],
             true,
         ),
         MascotMood::Working => (
@@ -517,7 +559,41 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
 
     let glint = Style::default().fg(mood.accent());
     let r_cap = match mood {
-        MascotMood::Thinking | MascotMood::Planning | MascotMood::Searching | MascotMood::Working
+        MascotMood::Reading => match (tick / 4) % 4 {
+            0 => Line::from(vec![
+                Span::raw("   "),
+                Span::styled("·", glint),
+                Span::raw(" "),
+                Span::styled("▄▄▄▄▄", body),
+                Span::raw(" "),
+                Span::styled("▫", glint),
+            ]),
+            2 => Line::from(vec![
+                Span::raw("   "),
+                Span::styled("▫", glint),
+                Span::raw(" "),
+                Span::styled("▄▄▄▄▄", body),
+                Span::raw(" "),
+                Span::styled("·", glint),
+            ]),
+            _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
+        },
+        MascotMood::Searching => match (tick / 3) % 4 {
+            0 => Line::from(vec![
+                Span::raw("   "),
+                Span::styled("✦", glint),
+                Span::raw(" "),
+                Span::styled("▄▄▄▄▄", body),
+            ]),
+            2 => Line::from(vec![
+                Span::raw("     "),
+                Span::styled("▄▄▄▄▄", body),
+                Span::raw(" "),
+                Span::styled("✦", glint),
+            ]),
+            _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
+        },
+        MascotMood::Thinking | MascotMood::Planning | MascotMood::Working
             if gesture_active =>
         {
             match ((local - 24) / 4) % 5 {
@@ -572,6 +648,22 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
         let wave = match (tick / 3) % 3 {
             0 => ("( ", " )"),
             1 => ("((", "))"),
+            _ => ("  ", "  "),
+        };
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(wave.0, glint),
+            Span::styled("▐", body),
+            Span::styled(format!(" {expr} "), face),
+            Span::styled("▌", body),
+            Span::styled(wave.1, glint),
+        ])
+    } else if mood == MascotMood::Searching {
+        // Subtle radar pulse radiating outward while searching
+        let wave = match (tick / 3) % 4 {
+            0 => ("· ", " ·"),
+            1 => ("‹ ", " ›"),
+            2 => ("( ", " )"),
             _ => ("  ", "  "),
         };
         Line::from(vec![
@@ -684,6 +776,7 @@ mod tests {
             MascotMood::Thinking,
             MascotMood::Planning,
             MascotMood::Searching,
+            MascotMood::Reading,
             MascotMood::Working,
             MascotMood::Listening,
             MascotMood::Asking,
@@ -719,6 +812,7 @@ mod tests {
             MascotMood::Thinking,
             MascotMood::Planning,
             MascotMood::Searching,
+            MascotMood::Reading,
             MascotMood::Working,
             MascotMood::Listening,
             MascotMood::Asking,

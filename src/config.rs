@@ -262,6 +262,66 @@ pub struct CustomModel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    Fast,
+    #[default]
+    Normal,
+    Deep,
+    Safe,
+}
+
+impl AgentMode {
+    pub const ALL: &'static [AgentMode] = &[
+        AgentMode::Fast,
+        AgentMode::Normal,
+        AgentMode::Deep,
+        AgentMode::Safe,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            AgentMode::Fast => "fast",
+            AgentMode::Normal => "normal",
+            AgentMode::Deep => "deep",
+            AgentMode::Safe => "safe",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        self.display_name()
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            AgentMode::Fast => "batch-first · minimal turns",
+            AgentMode::Normal => "balanced planning & verification",
+            AgentMode::Deep => "thorough audit · multi-source verify",
+            AgentMode::Safe => "read-only · never runs mutations",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            AgentMode::Fast => AgentMode::Normal,
+            AgentMode::Normal => AgentMode::Deep,
+            AgentMode::Deep => AgentMode::Safe,
+            AgentMode::Safe => AgentMode::Fast,
+        }
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "fast" | "quick" => Some(AgentMode::Fast),
+            "normal" | "default" | "balanced" => Some(AgentMode::Normal),
+            "deep" | "thorough" => Some(AgentMode::Deep),
+            "safe" | "readonly" | "read-only" | "audit" => Some(AgentMode::Safe),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
     #[default]
     Default,
@@ -328,6 +388,18 @@ impl ReasoningEffort {
             _ => None,
         }
     }
+
+    pub fn cycle_next(self) -> Self {
+        match self {
+            ReasoningEffort::Default => ReasoningEffort::Off,
+            ReasoningEffort::Off => ReasoningEffort::Low,
+            ReasoningEffort::Minimal | ReasoningEffort::Low => ReasoningEffort::Medium,
+            ReasoningEffort::Medium => ReasoningEffort::High,
+            ReasoningEffort::High => ReasoningEffort::Xhigh,
+            ReasoningEffort::Xhigh => ReasoningEffort::Max,
+            ReasoningEffort::Max => ReasoningEffort::Default,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -391,12 +463,30 @@ fn default_voice_hotkey() -> String {
     "ctrl+u".to_string()
 }
 
+fn default_voice_language() -> String {
+    "auto".to_string()
+}
+
+pub const VOICE_LANGUAGES: &[(&str, &str)] = &[
+    ("auto", "Auto-detect"),
+    ("ru", "Russian (ru)"),
+    ("en", "English (en)"),
+    ("uk", "Ukrainian (uk)"),
+    ("de", "German (de)"),
+    ("fr", "French (fr)"),
+    ("es", "Spanish (es)"),
+    ("zh", "Chinese (zh)"),
+    ("ja", "Japanese (ja)"),
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
     #[serde(default)]
     pub model: VoiceModelSize,
     #[serde(default = "default_voice_hotkey")]
     pub hotkey: String,
+    #[serde(default = "default_voice_language")]
+    pub language: String,
 }
 
 impl Default for VoiceConfig {
@@ -404,6 +494,7 @@ impl Default for VoiceConfig {
         Self {
             model: VoiceModelSize::Medium,
             hotkey: default_voice_hotkey(),
+            language: default_voice_language(),
         }
     }
 }
@@ -463,7 +554,7 @@ pub fn format_captured_key(key: &crossterm::event::KeyEvent) -> Option<String> {
     }
 }
 
-fn cyrillic_to_latin_qwerty(c: char) -> char {
+pub(crate) fn cyrillic_to_latin_qwerty(c: char) -> char {
     match c.to_ascii_lowercase() {
         'й' => 'q',
         'ц' => 'w',
@@ -524,6 +615,12 @@ pub fn matches_hotkey(spec: &str, key: &crossterm::event::KeyEvent) -> bool {
 pub struct Config {
     pub provider: ProviderKind,
     pub model: String,
+    #[serde(default)]
+    pub mode: AgentMode,
+    #[serde(default = "default_true")]
+    pub always_search: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub reasoning_effort: ReasoningEffort,
     #[serde(default)]
@@ -649,6 +746,9 @@ mod tests {
         let cfg = Config {
             provider: ProviderKind::Groq,
             model: "llama-3.3-70b-versatile".into(),
+            mode: AgentMode::Deep,
+            always_search: false,
+            auto_check_updates: true,
             reasoning_effort: ReasoningEffort::Medium,
             api_key: Some("gsk_test1234567890".into()),
             base_url: None,
@@ -666,6 +766,10 @@ mod tests {
         let decoded: Config = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.provider, ProviderKind::Groq);
         assert_eq!(decoded.model, "llama-3.3-70b-versatile");
+        assert_eq!(decoded.mode, AgentMode::Deep);
+        assert!(!decoded.always_search);
+        assert!(decoded.auto_check_updates);
+        assert_eq!(decoded.voice.language, "auto");
         assert_eq!(decoded.reasoning_effort, ReasoningEffort::Medium);
         assert!(decoded.ui.show_mascot);
         assert!(decoded.search.use_provider_native_search);
@@ -677,6 +781,18 @@ mod tests {
         let legacy = "provider = \"open_router\"\nmodel = \"test/model\"\n";
         let decoded: Config = toml::from_str(legacy).unwrap();
         assert_eq!(decoded.reasoning_effort, ReasoningEffort::Default);
+        assert_eq!(decoded.mode, AgentMode::Normal);
+        assert!(decoded.always_search);
+        assert!(decoded.auto_check_updates);
+        assert_eq!(decoded.voice.language, "auto");
+        assert_eq!(AgentMode::Fast.next(), AgentMode::Normal);
+        assert_eq!(AgentMode::Normal.next(), AgentMode::Deep);
+        assert_eq!(AgentMode::Deep.next(), AgentMode::Safe);
+        assert_eq!(AgentMode::Safe.next(), AgentMode::Fast);
+        assert_eq!(AgentMode::from_cli_str("deep"), Some(AgentMode::Deep));
+        assert_eq!(AgentMode::from_cli_str("read-only"), Some(AgentMode::Safe));
+        assert_eq!(ReasoningEffort::Default.cycle_next(), ReasoningEffort::Off);
+        assert_eq!(ReasoningEffort::Max.cycle_next(), ReasoningEffort::Default);
         assert_eq!(ReasoningEffort::from_cli_str("xhigh"), Some(ReasoningEffort::Xhigh));
         assert_eq!(ReasoningEffort::from_cli_str("max"), Some(ReasoningEffort::Max));
         assert_eq!(ReasoningEffort::from_cli_str("minimal"), Some(ReasoningEffort::Minimal));
@@ -718,6 +834,9 @@ mod tests {
         let mut cfg = Config {
             provider: ProviderKind::OpenRouter,
             model: "google/gemini-3.8-flash".into(),
+            mode: AgentMode::Normal,
+            always_search: true,
+            auto_check_updates: true,
             reasoning_effort: ReasoningEffort::Default,
             api_key: None,
             base_url: None,

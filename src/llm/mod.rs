@@ -3,7 +3,7 @@ pub mod gemini;
 pub mod models;
 pub mod openai_compat;
 
-use crate::config::{ApiStyle, Config};
+use crate::config::{ApiStyle, Config, ReasoningEffort};
 use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -100,11 +100,24 @@ impl LlmClient {
         Ok(Self { http, config })
     }
 
+    #[allow(dead_code)]
     pub async fn chat(
         &self,
         system_prompt: &str,
         messages: &[Message],
         tools: &[ToolDef],
+    ) -> Result<LlmResponse> {
+        self.chat_with_options(system_prompt, messages, tools, None, None)
+            .await
+    }
+
+    pub async fn chat_with_options(
+        &self,
+        system_prompt: &str,
+        messages: &[Message],
+        tools: &[ToolDef],
+        max_tokens_override: Option<u32>,
+        effort_override: Option<ReasoningEffort>,
     ) -> Result<LlmResponse> {
         let preset = self.config.provider.preset();
         let api_key = self.config.effective_api_key();
@@ -117,37 +130,45 @@ impl LlmClient {
             ));
         }
 
+        let effective_effort = effort_override.unwrap_or(self.config.reasoning_effort);
+
         match preset.api_style {
             ApiStyle::OpenAiCompat => {
-                openai_compat::call(
+                openai_compat::call_with_options(
                     &self.http,
                     &self.config,
                     api_key.as_deref(),
                     system_prompt,
                     messages,
                     tools,
+                    max_tokens_override,
+                    effective_effort,
                 )
                 .await
             }
             ApiStyle::GeminiNative => {
-                gemini::call(
+                gemini::call_with_options(
                     &self.http,
                     &self.config,
                     api_key.as_deref().unwrap_or(""),
                     system_prompt,
                     messages,
                     tools,
+                    max_tokens_override,
+                    effective_effort,
                 )
                 .await
             }
             ApiStyle::AnthropicNative => {
-                anthropic::call(
+                anthropic::call_with_options(
                     &self.http,
                     &self.config,
                     api_key.as_deref().unwrap_or(""),
                     system_prompt,
                     messages,
                     tools,
+                    max_tokens_override,
+                    effective_effort,
                 )
                 .await
             }
@@ -168,6 +189,16 @@ pub(crate) fn is_reasoning_param_rejected(status: reqwest::StatusCode, body: &st
         || lower.contains("thinking")
         || lower.contains("thinkingbudget")
         || lower.contains("effort")
+}
+
+pub(crate) fn is_cache_control_rejected(status: reqwest::StatusCode, body: &str) -> bool {
+    if !matches!(status.as_u16(), 400 | 422) {
+        return false;
+    }
+    let lower = body.to_lowercase();
+    lower.contains("cache_control")
+        || (lower.contains("system") && lower.contains("string"))
+        || (lower.contains("content") && lower.contains("must be a string"))
 }
 
 pub(crate) fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {

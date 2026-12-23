@@ -756,6 +756,8 @@ async fn run_whisper_once(
     exe: &Path,
     use_sh: bool,
     args: &[String],
+    vk_device: Option<&str>,
+    timeout_secs: u64,
 ) -> Result<std::process::Output> {
     let mut cmd = if use_sh {
         let mut c = TokioCommand::new("sh");
@@ -768,14 +770,53 @@ async fn run_whisper_once(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    match tokio::time::timeout(Duration::from_secs(45), cmd.output()).await {
+    if let Some(dev) = vk_device {
+        cmd.env("GGML_VK_VISIBLE_DEVICES", dev);
+    }
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
         Ok(Ok(out)) => Ok(out),
         Ok(Err(e)) => Err(anyhow!("Failed executing whisper engine: {e}")),
-        Err(_) => Err(anyhow!("Transcription timed out (45s).")),
+        Err(_) => Err(anyhow!("Transcription timed out ({timeout_secs}s).")),
     }
 }
 
-pub async fn transcribe_wav(engine: Option<&Path>, model: &Path, wav_path: &Path) -> Result<String> {
+/// Inspects `/sys/class/drm/card*/device/vendor` to avoid Intel Mesa Vulkan hangs.
+/// Returns `Some(vk_index)` to select a discrete NVIDIA/AMD Vulkan device, or `None` to use CPU `-ng`.
+pub fn detect_fast_vulkan_device() -> Option<&'static str> {
+    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+        return None;
+    };
+    let mut vendors: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let vpath = entry.path().join("device/vendor");
+        if let Ok(raw) = fs::read_to_string(vpath) {
+            let v = raw.trim().to_ascii_lowercase();
+            if !v.is_empty() {
+                vendors.push(v);
+            }
+        }
+    }
+    let has_intel = vendors.iter().any(|v| v == "0x8086");
+    let has_dgpu = vendors.iter().any(|v| v == "0x10de" || v == "0x1002");
+    if has_dgpu && has_intel {
+        Some("1")
+    } else if has_dgpu {
+        Some("0")
+    } else {
+        None
+    }
+}
+
+pub async fn transcribe_wav(
+    engine: Option<&Path>,
+    model: &Path,
+    wav_path: &Path,
+    language: &str,
+) -> Result<String> {
     let model_str = model.to_string_lossy().to_string();
     let wav_str = wav_path.to_string_lossy().to_string();
     let threads = (std::thread::available_parallelism()
@@ -796,13 +837,19 @@ pub async fn transcribe_wav(engine: Option<&Path>, model: &Path, wav_path: &Path
     };
     let use_sh = exe.file_name().and_then(|n| n.to_str()) == Some("whisperfile");
 
+    let lang = if language.trim().is_empty() {
+        "auto"
+    } else {
+        language.trim()
+    };
+
     let mut base_args = vec![
         "-m".to_string(),
         model_str,
         "-f".to_string(),
         wav_str,
         "-l".to_string(),
-        "auto".to_string(),
+        lang.to_string(),
         "-t".to_string(),
         threads.to_string(),
         "-bo".to_string(),
@@ -819,17 +866,24 @@ pub async fn transcribe_wav(engine: Option<&Path>, model: &Path, wav_path: &Path
         base_args.push(ctx.to_string());
     }
 
-    let mut out = run_whisper_once(&exe, use_sh, &base_args).await;
-    // Automatic CPU fallback if Vulkan driver fails on a native GPU-enabled build.
-    if let Ok(ref res) = out {
-        if !res.status.success() && !use_sh {
-            let mut cpu_args = base_args.clone();
-            cpu_args.push("-ng".to_string());
-            if let Ok(retry) = run_whisper_once(&exe, false, &cpu_args).await {
-                out = Ok(retry);
+    let out = if use_sh {
+        run_whisper_once(&exe, true, &base_args, None, 45).await
+    } else if let Some(vk_dev) = detect_fast_vulkan_device() {
+        // Prefer discrete GPU Vulkan with tight timeout; fall back cleanly to AVX2 CPU `-ng` on failure/hang.
+        match run_whisper_once(&exe, false, &base_args, Some(vk_dev), 15).await {
+            Ok(res) if res.status.success() => Ok(res),
+            _ => {
+                let mut cpu_args = base_args.clone();
+                cpu_args.push("-ng".to_string());
+                run_whisper_once(&exe, false, &cpu_args, None, 45).await
             }
         }
-    }
+    } else {
+        // Intel iGPU / CPU-only: go straight to `-ng` (AVX2+FMA+F16C) to skip Intel Mesa Vulkan hang.
+        let mut cpu_args = base_args.clone();
+        cpu_args.push("-ng".to_string());
+        run_whisper_once(&exe, false, &cpu_args, None, 45).await
+    };
 
     let _ = fs::remove_file(wav_path);
 

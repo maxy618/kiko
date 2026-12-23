@@ -1,5 +1,305 @@
 use crate::llm::{Message, Role};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+
+const MAX_STORE_ENTRIES: usize = 32;
+const MAX_STORE_BYTES: usize = 2_000_000;
+
+#[derive(Debug, Clone)]
+pub struct StoredOutput {
+    pub id: String,
+    pub source: String,
+    pub content: String,
+    pub line_count: usize,
+    #[allow(dead_code)]
+    pub char_count: usize,
+}
+
+/// Pure-Rust in-session RAM buffer storing full large tool outputs under `#1`, `#2`, ...
+/// so the model can search details on demand without re-running commands or re-fetching URLs.
+#[derive(Debug, Default)]
+pub struct OutputStore {
+    next_id: usize,
+    entries: VecDeque<StoredOutput>,
+    total_bytes: usize,
+}
+
+impl OutputStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn store(&mut self, source: &str, raw: String) -> String {
+        self.next_id += 1;
+        let id = format!("#{}", self.next_id);
+        let bytes = raw.len();
+        let line_count = raw.lines().count().max(1);
+        let char_count = raw.chars().count();
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back(StoredOutput {
+            id: id.clone(),
+            source: source.to_string(),
+            content: raw,
+            line_count,
+            char_count,
+        });
+        while self.entries.len() > MAX_STORE_ENTRIES || (self.total_bytes > MAX_STORE_BYTES && self.entries.len() > 1) {
+            if let Some(old) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.content.len());
+            }
+        }
+        id
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn get(&self, id: &str) -> Option<&StoredOutput> {
+        let normalized = normalize_handle(id);
+        self.entries.iter().find(|e| e.id == normalized)
+    }
+
+    pub fn query(&self, id: &str, query: &str, max_chars: usize) -> Result<String, String> {
+        let normalized = normalize_handle(id);
+        let Some(entry) = self.entries.iter().find(|e| e.id == normalized) else {
+            let avail: Vec<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
+            return Err(format!(
+                "Output handle `{normalized}` not found. Available: {}",
+                if avail.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    avail.join(", ")
+                }
+            ));
+        };
+
+        let q = query.trim();
+        let lines: Vec<&str> = entry.content.lines().collect();
+        if lines.is_empty() {
+            return Ok(format!("[{normalized} is empty]"));
+        }
+
+        // Direct slice directives: lines:A-B, head:N, tail:N
+        let q_lower = q.to_ascii_lowercase();
+        if let Some(rest) = q_lower.strip_prefix("lines:") {
+            if let Some((a, b)) = rest.split_once('-') {
+                if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                    let s = start.saturating_sub(1).min(lines.len().saturating_sub(1));
+                    let e = end.max(start).min(lines.len());
+                    return Ok(format_line_slice(normalized.as_str(), &entry.source, &lines, s, e, max_chars));
+                }
+            }
+        }
+        if let Some(rest) = q_lower.strip_prefix("head:") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                let e = n.max(1).min(lines.len());
+                return Ok(format_line_slice(normalized.as_str(), &entry.source, &lines, 0, e, max_chars));
+            }
+        }
+        if let Some(rest) = q_lower.strip_prefix("tail:") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                let take = n.max(1).min(lines.len());
+                let s = lines.len() - take;
+                return Ok(format_line_slice(normalized.as_str(), &entry.source, &lines, s, lines.len(), max_chars));
+            }
+        }
+
+        if q.is_empty() || q == "*" {
+            let e = lines.len().min(40);
+            return Ok(format_line_slice(normalized.as_str(), &entry.source, &lines, 0, e, max_chars));
+        }
+
+        // Chunked BM25-like keyword scoring over 12-line overlapping windows (step 6)
+        let keywords = extract_keywords(q);
+        let q_tokens: Vec<String> = if keywords.is_empty() {
+            vec![q_lower.clone()]
+        } else {
+            keywords
+        };
+
+        let chunk_size = 12usize;
+        let step = 6usize;
+        let mut chunks: Vec<(usize, usize, String, f64)> = Vec::new();
+        let mut start = 0usize;
+        while start < lines.len() {
+            let end = (start + chunk_size).min(lines.len());
+            let body = lines[start..end].join("\n");
+            let lower = body.to_ascii_lowercase();
+            let mut score = 0.0f64;
+            if lower.contains(&q_lower) && q_lower.len() >= 3 {
+                score += 10.0;
+            }
+            for kw in &q_tokens {
+                let hits = lower.matches(kw.as_str()).count();
+                if hits > 0 {
+                    // Sublinear TF saturation (BM25-inspired)
+                    let tf = (hits as f64) / (hits as f64 + 1.2);
+                    score += 4.5 * tf + 1.5;
+                }
+            }
+            for diag in DIAGNOSTIC_TERMS {
+                if lower.contains(diag) {
+                    score += 0.3;
+                }
+            }
+            if score >= 1.5 {
+                chunks.push((start, end, body, score));
+            }
+            if end == lines.len() {
+                break;
+            }
+            start += step;
+        }
+
+        if chunks.is_empty() {
+            // Fall back to line-level substring scan for short tokens/symbols
+            let mut matched = Vec::new();
+            for (idx, line) in lines.iter().enumerate() {
+                if line.to_ascii_lowercase().contains(&q_lower) {
+                    matched.push(format!("{}: {}", idx + 1, cap_line(line, 240)));
+                    if matched.len() >= 25 {
+                        break;
+                    }
+                }
+            }
+            if matched.is_empty() {
+                return Ok(format!(
+                    "[{normalized} ({} lines, {}): no match for `{q}`. Try `head:40`, `tail:40`, `lines:1-60`, or broader keywords.]",
+                    entry.line_count, entry.source
+                ));
+            }
+            let joined = matched.join("\n");
+            return Ok(format!(
+                "[{normalized} matches for `{q}` ({} lines)]:\n{}",
+                entry.line_count,
+                joined.chars().take(max_chars).collect::<String>()
+            ));
+        }
+
+        chunks.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+        let mut selected: Vec<(usize, usize)> = Vec::new();
+        let mut used = 0usize;
+        let budget = max_chars.saturating_sub(120);
+        for (s, e, body, _) in chunks {
+            // Skip heavily overlapping chunk if already covered
+            if selected.iter().any(|&(ps, pe)| s < pe && e > ps && (pe.min(e) - ps.max(s)) > (e - s) / 2) {
+                continue;
+            }
+            let cost = body.chars().count() + 28;
+            if !selected.is_empty() && used + cost > budget {
+                continue;
+            }
+            selected.push((s, e));
+            used += cost;
+            if used >= budget || selected.len() >= 4 {
+                break;
+            }
+        }
+        selected.sort_by_key(|&(s, _)| s);
+
+        let mut out = format!("[{normalized} ({} / {} lines) query=`{q}`]\n", entry.source, entry.line_count);
+        for (i, (s, e)) in selected.iter().enumerate() {
+            if i > 0 {
+                out.push_str("\n---\n");
+            }
+            out.push_str(&format!("lines {}-{e}:\n", s + 1));
+            for (offset, line) in lines[*s..*e].iter().enumerate() {
+                let row = format!("{}: {}\n", s + offset + 1, cap_line(line, 260));
+                if out.chars().count() + row.chars().count() > max_chars {
+                    out.push_str("...[truncated]\n");
+                    return Ok(out);
+                }
+                out.push_str(&row);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn normalize_handle(id: &str) -> String {
+    let t = id.trim();
+    if t.starts_with('#') {
+        t.to_string()
+    } else {
+        format!("#{t}")
+    }
+}
+
+fn format_line_slice(
+    id: &str,
+    source: &str,
+    lines: &[&str],
+    start: usize,
+    end: usize,
+    max_chars: usize,
+) -> String {
+    let mut out = format!("[{id} ({source}) lines {}-{end} of {}]\n", start + 1, lines.len());
+    for (offset, line) in lines[start..end].iter().enumerate() {
+        let row = format!("{}: {}\n", start + offset + 1, cap_line(line, 260));
+        if out.chars().count() + row.chars().count() > max_chars {
+            out.push_str("...[truncated]\n");
+            break;
+        }
+        out.push_str(&row);
+    }
+    out
+}
+
+/// Trims shell output and stores the full raw text in `OutputStore` when trimmed.
+pub fn trim_and_store_shell(
+    store: &mut OutputStore,
+    source: &str,
+    raw: &str,
+    query_context: &str,
+    max_chars: usize,
+) -> String {
+    let orig_chars = raw.chars().count();
+    if orig_chars <= max_chars {
+        return raw.to_string();
+    }
+    let handle = store.store(source, raw.to_string());
+    let orig_lines = raw.lines().count();
+    let trimmed = trim_shell_output(raw, query_context, max_chars.saturating_sub(110));
+    format!("{trimmed}\n[full output in {handle} ({orig_chars} chars / {orig_lines} lines) — call query_output(id=\"{handle}\", query=\"...\")]")
+}
+
+/// Trims web page text and stores the full raw text in `OutputStore` when trimmed.
+pub fn trim_and_store_web(
+    store: &mut OutputStore,
+    source: &str,
+    raw: &str,
+    query_context: &str,
+    max_chars: usize,
+) -> String {
+    let orig_chars = raw.chars().count();
+    if orig_chars <= max_chars {
+        return raw.to_string();
+    }
+    let handle = store.store(source, raw.to_string());
+    let trimmed = trim_web_text(raw, query_context, max_chars.saturating_sub(110));
+    format!("{trimmed}\n[full page in {handle} ({orig_chars} chars) — call query_output(id=\"{handle}\", query=\"...\")]")
+}
+
+/// Threshold-based compaction: leaves conversation prefix byte-identical until total chars
+/// exceed `total_char_threshold`, keeping provider KV prompt caches warm across normal turns.
+pub fn compact_old_tool_messages_if_needed(
+    messages: &mut [Message],
+    total_char_threshold: usize,
+    keep_recent: usize,
+    old_max_chars: usize,
+) -> bool {
+    let total_chars: usize = messages
+        .iter()
+        .map(|m| m.content.chars().count() + m.tool_calls.len() * 120)
+        .sum();
+    if total_chars <= total_char_threshold {
+        return false;
+    }
+    compact_old_tool_messages(messages, keep_recent, old_max_chars);
+    true
+}
 
 const STOPWORDS: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has",
@@ -387,5 +687,53 @@ mod tests {
         assert!(msgs[1].content.chars().count() <= 450);
         assert_eq!(msgs[2].content.len(), 800);
         assert_eq!(msgs[3].content.len(), 800);
+    }
+
+    #[test]
+    fn threshold_compaction_preserves_prefix_until_limit() {
+        let big = "x".repeat(800);
+        let mut msgs = vec![
+            Message::user("hi"),
+            Message::tool_result("c1", "check_system", big.clone()),
+            Message::tool_result("c2", "check_system", big.clone()),
+            Message::tool_result("c3", "check_system", big.clone()),
+        ];
+        assert!(!compact_old_tool_messages_if_needed(&mut msgs, 10_000, 2, 450));
+        assert_eq!(msgs[1].content.len(), 800);
+        assert!(compact_old_tool_messages_if_needed(&mut msgs, 2_000, 2, 450));
+        assert!(msgs[1].content.contains("[earlier output compacted]"));
+    }
+
+    #[test]
+    fn output_store_indexes_queries_slices_and_evicts() {
+        let mut store = OutputStore::new();
+        let mut lines = Vec::new();
+        for i in 1..=80 {
+            if i == 42 {
+                lines.push("ERROR: failed to mount /dev/nvme0n1p2 invalid superblock".to_string());
+            } else {
+                lines.push(format!("systemd info message line {i:03}"));
+            }
+        }
+        let raw = lines.join("\n");
+        let id = store.store("journalctl", raw);
+        assert_eq!(id, "#1");
+
+        let hit = store.query("#1", "superblock nvme", 1500).unwrap();
+        assert!(hit.contains("42:"));
+        assert!(hit.contains("invalid superblock"));
+
+        let slice = store.query("1", "lines:10-15", 1000).unwrap();
+        assert!(slice.contains("10: systemd info message line 010"));
+        assert!(slice.contains("15: systemd info message line 015"));
+
+        let tail = store.query("#1", "tail:5", 1000).unwrap();
+        assert!(tail.contains("80: systemd info message line 080"));
+
+        for i in 0..40 {
+            store.store(&format!("src_{i}"), format!("payload {i}"));
+        }
+        assert!(store.len() <= MAX_STORE_ENTRIES);
+        assert!(store.get("#1").is_none());
     }
 }

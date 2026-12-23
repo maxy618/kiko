@@ -1,0 +1,569 @@
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const MAX_JOURNAL_ENTRIES: usize = 50;
+const MAX_BACKUP_BYTES: u64 = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffLine {
+    Hunk(String),
+    Context(String),
+    Removed(String),
+    Added(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoEntry {
+    pub id: String,
+    pub timestamp_unix: u64,
+    pub timestamp_local: String,
+    pub path: String,
+    pub description: String,
+    pub backup_file: Option<String>,
+    pub existed_before: bool,
+    pub needs_sudo: bool,
+    pub added: usize,
+    pub removed: usize,
+    #[serde(default)]
+    pub restored: bool,
+}
+
+pub fn backups_dir() -> PathBuf {
+    dirs::state_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("kiko")
+        .join("backups")
+}
+
+fn journal_path(dir: &Path) -> PathBuf {
+    dir.join("journal.json")
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn format_timestamp_local(ts_unix: u64) -> String {
+    if let Ok(out) = Command::new("date")
+        .args(["-d", &format!("@{ts_unix}"), "+%Y-%m-%d %H:%M:%S"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    // Pure-Rust UTC fallback (zero external crates)
+    let days = (ts_unix / 86_400) as i64;
+    let secs_of_day = ts_unix % 86_400;
+    let h = secs_of_day / 3600;
+    let m = (secs_of_day % 3600) / 60;
+    let s = secs_of_day % 60;
+    let (y, mo, d) = civil_from_days(days);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02} UTC")
+}
+
+// Howard Hinnant's civil-from-days algorithm
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    (y, mo as u32, d as u32)
+}
+
+pub fn format_relative_age(ts_unix: u64) -> String {
+    let diff = now_unix().saturating_sub(ts_unix);
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
+pub fn load_journal() -> Vec<UndoEntry> {
+    load_journal_from(&backups_dir())
+}
+
+pub fn load_journal_from(dir: &Path) -> Vec<UndoEntry> {
+    let path = journal_path(dir);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_journal_to(dir: &Path, entries: &mut Vec<UndoEntry>) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    // Prune oldest beyond MAX_JOURNAL_ENTRIES
+    while entries.len() > MAX_JOURNAL_ENTRIES {
+        let old = entries.remove(0);
+        if let Some(bak) = old.backup_file {
+            let _ = fs::remove_file(dir.join(bak));
+        }
+    }
+    // Prune oldest backup files if total bytes exceed MAX_BACKUP_BYTES
+    loop {
+        let total: u64 = entries
+            .iter()
+            .filter_map(|e| e.backup_file.as_ref())
+            .filter_map(|f| fs::metadata(dir.join(f)).ok())
+            .map(|m| m.len())
+            .sum();
+        if total <= MAX_BACKUP_BYTES || entries.len() <= 1 {
+            break;
+        }
+        let old = entries.remove(0);
+        if let Some(bak) = old.backup_file {
+            let _ = fs::remove_file(dir.join(bak));
+        }
+    }
+    let data = serde_json::to_string_pretty(entries)?;
+    fs::write(journal_path(dir), data)?;
+    Ok(())
+}
+
+/// Computes a unified diff using an LCS DP table (clean & fast for config/source edits).
+/// Falls back gracefully to whole-block replacement for very large files (> 1200 lines).
+pub fn compute_unified_diff(old: &str, new: &str, context: usize) -> (Vec<DiffLine>, usize, usize) {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+
+    if old_lines == new_lines {
+        return (Vec::new(), 0, 0);
+    }
+
+    // Trim common prefix and suffix to keep DP matrix tiny and super fast!
+    let mut prefix = 0usize;
+    while prefix < old_lines.len() && prefix < new_lines.len() && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+
+    let mut ops: Vec<(char, &str)> = Vec::new();
+    let ctx_before_start = prefix.saturating_sub(context);
+    for l in &old_lines[ctx_before_start..prefix] {
+        ops.push((' ', l));
+    }
+
+    let mut added = 0usize;
+    let mut removed = 0usize;
+
+    let m = old_mid.len();
+    let n = new_mid.len();
+    if m.saturating_mul(n) <= 160_000 {
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * cols + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                ops.push((' ', old_mid[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                ops.push(('-', old_mid[i]));
+                removed += 1;
+                i += 1;
+            } else {
+                ops.push(('+', new_mid[j]));
+                added += 1;
+                j += 1;
+            }
+        }
+        while i < m {
+            ops.push(('-', old_mid[i]));
+            removed += 1;
+            i += 1;
+        }
+        while j < n {
+            ops.push(('+', new_mid[j]));
+            added += 1;
+            j += 1;
+        }
+    } else {
+        for l in old_mid {
+            ops.push(('-', l));
+            removed += 1;
+        }
+        for l in new_mid {
+            ops.push(('+', l));
+            added += 1;
+        }
+    }
+
+    let suffix_start = old_lines.len() - suffix;
+    let ctx_after_end = (suffix_start + context).min(old_lines.len());
+    for l in &old_lines[suffix_start..ctx_after_end] {
+        ops.push((' ', l));
+    }
+
+    // Group ops into readable hunk(s) skipping long unchanged runs inside the middle
+    let mut lines = Vec::new();
+    let total_old_span = (old_mid.len() + (prefix - ctx_before_start) + (ctx_after_end - suffix_start)).max(1);
+    let total_new_span = (new_mid.len() + (prefix - ctx_before_start) + (ctx_after_end - suffix_start)).max(1);
+    lines.push(DiffLine::Hunk(format!(
+        "@@ -{},{} +{},{} @@",
+        ctx_before_start + 1,
+        total_old_span,
+        ctx_before_start + 1,
+        total_new_span
+    )));
+
+    let mut run_unchanged = 0usize;
+    for (idx, (tag, text)) in ops.iter().enumerate() {
+        match tag {
+            '-' => {
+                run_unchanged = 0;
+                lines.push(DiffLine::Removed((*text).to_string()));
+            }
+            '+' => {
+                run_unchanged = 0;
+                lines.push(DiffLine::Added((*text).to_string()));
+            }
+            _ => {
+                let near_change = ops[idx.saturating_sub(context)..=(idx + context).min(ops.len() - 1)]
+                    .iter()
+                    .any(|(t, _)| *t != ' ');
+                if near_change {
+                    run_unchanged = 0;
+                    lines.push(DiffLine::Context((*text).to_string()));
+                } else {
+                    if run_unchanged == 0 {
+                        lines.push(DiffLine::Hunk("...".to_string()));
+                    }
+                    run_unchanged += 1;
+                }
+            }
+        }
+    }
+
+    (lines, added, removed)
+}
+
+/// Computes preview `(old_content, new_content, diff_lines, added, removed)` for an `edit_file` call.
+pub fn preview_file_edit(
+    path: &Path,
+    old_text: &str,
+    new_text: &str,
+) -> Result<(String, String, Vec<DiffLine>, usize, usize, bool)> {
+    let exists = path.is_file();
+    if !exists {
+        if !old_text.is_empty() {
+            return Err(anyhow!(
+                "File `{}` does not exist (pass empty `old_text` to create a new file).",
+                path.display()
+            ));
+        }
+        let (diff, added, removed) = compute_unified_diff("", new_text, 2);
+        return Ok((String::new(), new_text.to_string(), diff, added, removed, false));
+    }
+
+    let current = fs::read_to_string(path)
+        .with_context(|| format!("Failed reading `{}`", path.display()))?;
+    if old_text.is_empty() {
+        return Err(anyhow!(
+            "File `{}` already exists; provide exact `old_text` to replace.",
+            path.display()
+        ));
+    }
+    let count = current.matches(old_text).count();
+    if count == 0 {
+        return Err(anyhow!(
+            "`old_text` was not found in `{}`. Inspect the exact lines first with check_system.",
+            path.display()
+        ));
+    }
+    if count > 1 {
+        return Err(anyhow!(
+            "`old_text` matched {count} places in `{}`. Include more surrounding lines to make it unique.",
+            path.display()
+        ));
+    }
+    let updated = current.replacen(old_text, new_text, 1);
+    let (diff, added, removed) = compute_unified_diff(&current, &updated, 2);
+    Ok((current, updated, diff, added, removed, true))
+}
+
+pub fn apply_file_edit(
+    path: &Path,
+    old_text: &str,
+    new_text: &str,
+    description: &str,
+    needs_sudo: bool,
+) -> Result<(UndoEntry, Vec<DiffLine>)> {
+    apply_file_edit_in(&backups_dir(), path, old_text, new_text, description, needs_sudo)
+}
+
+pub fn apply_file_edit_in(
+    store_dir: &Path,
+    path: &Path,
+    old_text: &str,
+    new_text: &str,
+    description: &str,
+    needs_sudo: bool,
+) -> Result<(UndoEntry, Vec<DiffLine>)> {
+    let (current, updated, diff, added, removed, existed_before) =
+        preview_file_edit(path, old_text, new_text)?;
+
+    fs::create_dir_all(store_dir)?;
+    let ts = now_unix();
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = format!("{ts}_{}_{seq}", std::process::id());
+    let backup_file = if existed_before {
+        let fname = format!("{id}.bak");
+        fs::write(store_dir.join(&fname), &current)
+            .with_context(|| format!("Failed writing backup for `{}`", path.display()))?;
+        Some(fname)
+    } else {
+        None
+    };
+
+    write_file_maybe_sudo(path, &updated, needs_sudo)?;
+
+    let entry = UndoEntry {
+        id,
+        timestamp_unix: ts,
+        timestamp_local: format_timestamp_local(ts),
+        path: path.to_string_lossy().to_string(),
+        description: description.trim().to_string(),
+        backup_file,
+        existed_before,
+        needs_sudo,
+        added,
+        removed,
+        restored: false,
+    };
+
+    let mut journal = load_journal_from(store_dir);
+    journal.push(entry.clone());
+    save_journal_to(store_dir, &mut journal)?;
+
+    Ok((entry, diff))
+}
+
+pub fn load_reverse_diff(entry: &UndoEntry) -> Result<Vec<DiffLine>> {
+    load_reverse_diff_from(&backups_dir(), entry)
+}
+
+pub fn load_reverse_diff_from(store_dir: &Path, entry: &UndoEntry) -> Result<Vec<DiffLine>> {
+    let target = Path::new(&entry.path);
+    let current = if target.is_file() {
+        fs::read_to_string(target).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let backup = if entry.existed_before {
+        if let Some(ref f) = entry.backup_file {
+            fs::read_to_string(store_dir.join(f)).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let (diff, _, _) = compute_unified_diff(&current, &backup, 2);
+    Ok(diff)
+}
+
+pub fn restore_entry(id: &str) -> Result<String> {
+    restore_entry_from(&backups_dir(), id)
+}
+
+pub fn restore_entry_from(store_dir: &Path, id: &str) -> Result<String> {
+    let mut journal = load_journal_from(store_dir);
+    let Some(idx) = journal.iter().position(|e| e.id == id) else {
+        return Err(anyhow!("Backup entry `{id}` not found."));
+    };
+    let entry = journal[idx].clone();
+    let target = Path::new(&entry.path);
+
+    if entry.existed_before {
+        let Some(ref fname) = entry.backup_file else {
+            return Err(anyhow!("Backup snapshot missing for `{}`.", entry.path));
+        };
+        let bak_path = store_dir.join(fname);
+        let orig = fs::read_to_string(&bak_path)
+            .with_context(|| format!("Failed reading backup `{}`", bak_path.display()))?;
+        write_file_maybe_sudo(target, &orig, entry.needs_sudo)?;
+    } else if target.exists() {
+        if entry.needs_sudo {
+            let status = Command::new("sudo")
+                .args(["rm", "-f", &entry.path])
+                .status()
+                .context("Failed executing sudo rm")?;
+            if !status.success() {
+                return Err(anyhow!("sudo rm exited with {status}"));
+            }
+        } else {
+            fs::remove_file(target)
+                .with_context(|| format!("Failed removing `{}`", target.display()))?;
+        }
+    }
+
+    journal[idx].restored = true;
+    save_journal_to(store_dir, &mut journal)?;
+    Ok(format!("restored {}", entry.path))
+}
+
+fn write_file_maybe_sudo(path: &Path, content: &str, needs_sudo: bool) -> Result<()> {
+    if !needs_sudo {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = path.with_extension(format!(
+            "{}.kiko_tmp_{}",
+            path.extension().and_then(|e| e.to_str()).unwrap_or("tmp"),
+            std::process::id()
+        ));
+        // Preserve existing permissions if file already exists
+        let perms = fs::metadata(path).ok().map(|m| m.permissions());
+        if fs::write(&tmp, content).is_ok() {
+            if let Some(p) = perms {
+                let _ = fs::set_permissions(&tmp, p);
+            }
+            fs::rename(&tmp, path)
+                .with_context(|| format!("Failed replacing `{}`", path.display()))?;
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+
+    // Write to user temp file and install with sudo
+    let stage = std::env::temp_dir().join(format!("kiko_edit_{}.tmp", std::process::id()));
+    fs::write(&stage, content).context("Failed writing staging temp file")?;
+    let status = Command::new("sudo")
+        .args(["cp", "--preserve=mode", &stage.to_string_lossy(), &path.to_string_lossy()])
+        .status()
+        .context("Failed running sudo cp")?;
+    let _ = fs::remove_file(&stage);
+    if !status.success() {
+        return Err(anyhow!("sudo cp failed with {status}"));
+    }
+    Ok(())
+}
+
+pub fn format_diff_plain(diff: &[DiffLine]) -> String {
+    diff.iter()
+        .map(|l| match l {
+            DiffLine::Hunk(s) => s.clone(),
+            DiffLine::Context(s) => format!("  {s}"),
+            DiffLine::Removed(s) => format!("- {s}"),
+            DiffLine::Added(s) => format!("+ {s}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_diff_reports_added_and_removed() {
+        let old = "a\nb\nc\nd\n";
+        let new = "a\nB_CHANGED\nc\nd\ne\n";
+        let (diff, added, removed) = compute_unified_diff(old, new, 1);
+        assert_eq!(added, 2);
+        assert_eq!(removed, 1);
+        assert!(diff.iter().any(|l| matches!(l, DiffLine::Removed(s) if s == "b")));
+        assert!(diff.iter().any(|l| matches!(l, DiffLine::Added(s) if s == "B_CHANGED")));
+        assert!(diff.iter().any(|l| matches!(l, DiffLine::Added(s) if s == "e")));
+    }
+
+    #[test]
+    fn apply_edit_and_restore_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("kiko_undo_test_{}", std::process::id()));
+        let store = dir.join("backups");
+        let file = dir.join("sample.conf");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, "timeout=5\nquiet=1\nsplash=1\n").unwrap();
+
+        let (entry, diff) = apply_file_edit_in(
+            &store,
+            &file,
+            "quiet=1\nsplash=1",
+            "quiet=0\nsplash=0",
+            "enable verbose boot",
+            false,
+        )
+        .unwrap();
+        assert_eq!(entry.added, 2);
+        assert_eq!(entry.removed, 2);
+        assert!(!diff.is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "timeout=5\nquiet=0\nsplash=0\n");
+
+        let rev = load_reverse_diff_from(&store, &entry).unwrap();
+        assert!(rev.iter().any(|l| matches!(l, DiffLine::Added(s) if s == "quiet=1")));
+
+        restore_entry_from(&store, &entry.id).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "timeout=5\nquiet=1\nsplash=1\n");
+
+        let journal = load_journal_from(&store);
+        assert!(journal[0].restored);
+
+        // New file creation + undo deletes it
+        let new_file = dir.join("created.txt");
+        let (c_entry, _) =
+            apply_file_edit_in(&store, &new_file, "", "hello\n", "create test file", false).unwrap();
+        assert!(new_file.is_file());
+        restore_entry_from(&store, &c_entry.id).unwrap();
+        assert!(!new_file.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_age_formats_cleanly() {
+        let now = now_unix();
+        assert_eq!(format_relative_age(now), "just now");
+        assert_eq!(format_relative_age(now.saturating_sub(180)), "3m ago");
+        assert_eq!(format_relative_age(now.saturating_sub(7200)), "2h ago");
+        assert_eq!(format_relative_age(now.saturating_sub(172_800)), "2d ago");
+    }
+}

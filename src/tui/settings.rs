@@ -3,11 +3,13 @@ use super::{
     ModelPickerOutcome, KikoUi, PollAnswer, PollOption, StepKind, StepStatus, UiResult,
 };
 use crate::config::{
-    hotkey_display, Config, ProviderKind, ReasoningEffort, SearchProviderKind, VoiceModelSize,
-    PRESET_VOICE_HOTKEYS, PROVIDER_PRESETS,
+    hotkey_display, AgentMode, Config, ProviderKind, ReasoningEffort, SearchProviderKind,
+    VoiceModelSize, PRESET_VOICE_HOTKEYS, PROVIDER_PRESETS, VOICE_LANGUAGES,
 };
 use crate::llm::models::{fetch_model_effort_spec, fetch_provider_models_detailed, ModelEffortSpec};
+use crate::memory::{MemoryStore, MemoryTier};
 use crate::sysprobe::SystemProfile;
+use crate::updater;
 use crate::voice;
 
 /// Fetches live models from the active provider API,
@@ -240,6 +242,230 @@ pub async fn pick_effort_interactive(
     }
 }
 
+async fn pick_mode_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let opts: Vec<PollOption> = AgentMode::ALL
+        .iter()
+        .map(|&m| {
+            let active = if m == cfg.mode { "active · " } else { "" };
+            PollOption {
+                label: m.display_name().to_string(),
+                hint: Some(format!("{active}{}", m.hint())),
+            }
+        })
+        .collect();
+    let initial = AgentMode::ALL
+        .iter()
+        .position(|&m| m == cfg.mode)
+        .unwrap_or(1);
+    match ui
+        .ask_menu_backable("Agent mode".to_string(), opts, initial)
+        .await?
+    {
+        Some(PollAnswer::Selected(idx, _)) => {
+            if let Some(&picked) = AgentMode::ALL.get(idx) {
+                cfg.mode = picked;
+                ui.set_mood(MascotMood::Success);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+async fn pick_voice_language_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let opts: Vec<PollOption> = VOICE_LANGUAGES
+        .iter()
+        .map(|&(code, label)| PollOption {
+            label: label.to_string(),
+            hint: if code == cfg.voice.language {
+                Some("active".to_string())
+            } else {
+                Some(code.to_string())
+            },
+        })
+        .collect();
+    let initial = VOICE_LANGUAGES
+        .iter()
+        .position(|&(code, _)| code == cfg.voice.language)
+        .unwrap_or(0);
+    match ui
+        .ask_menu_backable("Voice language".to_string(), opts, initial)
+        .await?
+    {
+        Some(PollAnswer::Selected(idx, _)) => {
+            if let Some(&(code, _)) = VOICE_LANGUAGES.get(idx) {
+                cfg.voice.language = code.to_string();
+                ui.set_voice_config(cfg.voice.clone());
+                ui.set_mood(MascotMood::Success);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+async fn manage_updates_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let mut changed = false;
+    loop {
+        let toggle_lbl = if cfg.auto_check_updates {
+            "Auto-check on startup: on"
+        } else {
+            "Auto-check on startup: off"
+        };
+        let opts = vec![
+            PollOption {
+                label: toggle_lbl.to_string(),
+                hint: Some("toggle startup update notification".to_string()),
+            },
+            PollOption {
+                label: "Check for updates now".to_string(),
+                hint: Some(format!("current: v{}", env!("CARGO_PKG_VERSION"))),
+            },
+            PollOption {
+                label: "Back".to_string(),
+                hint: None,
+            },
+        ];
+        match ui
+            .ask_menu_backable("Updates".to_string(), opts, 0)
+            .await?
+        {
+            Some(PollAnswer::Selected(0, _)) => {
+                cfg.auto_check_updates = !cfg.auto_check_updates;
+                changed = true;
+            }
+            Some(PollAnswer::Selected(1, _)) => {
+                let res = ui
+                    .run_with_spinner(
+                        MascotMood::Searching,
+                        StepKind::Search,
+                        "checking github releases",
+                        None,
+                        updater::check_latest_release(),
+                    )
+                    .await?;
+                let idx = ui.steps.len().saturating_sub(1);
+                ui.steps.truncate(idx);
+                if let Ok(Some(rel)) = res {
+                    let _ = ui.ask_update_prompt(rel).await?;
+                } else {
+                    ui.push_note(StepKind::Check, StepStatus::Done, "already up to date");
+                }
+            }
+            _ => return Ok(changed),
+        }
+    }
+}
+
+async fn manage_memory_interactive(ui: &mut KikoUi) -> UiResult<()> {
+    let mut store = MemoryStore::load();
+    loop {
+        let mut entries: Vec<(MemoryTier, u64, String, String)> = Vec::new();
+        for e in &store.core {
+            entries.push((MemoryTier::Core, e.id, e.topic.clone(), e.fact.clone()));
+        }
+        for e in &store.notes {
+            entries.push((MemoryTier::Note, e.id, e.topic.clone(), e.fact.clone()));
+        }
+
+        let mut opts = vec![PollOption {
+            label: "+ add core fact".to_string(),
+            hint: Some("injected into every prompt".to_string()),
+        }];
+        for (tier, _id, topic, fact) in &entries {
+            opts.push(PollOption {
+                label: fact.clone(),
+                hint: Some(format!("{} · {topic}", tier.display_name())),
+            });
+        }
+        if !entries.is_empty() {
+            opts.push(PollOption {
+                label: "Clear all memory".to_string(),
+                hint: Some(format!("{} entries", entries.len())),
+            });
+        }
+        opts.push(PollOption {
+            label: "Back".to_string(),
+            hint: None,
+        });
+
+        let back_idx = opts.len() - 1;
+        let clear_idx = if entries.is_empty() { None } else { Some(back_idx - 1) };
+        match ui
+            .ask_menu_backable(
+                format!("Host memory ({} core, {} notes)", store.core.len(), store.notes.len()),
+                opts,
+                0,
+            )
+            .await?
+        {
+            None => return Ok(()),
+            Some(PollAnswer::Selected(0, _)) => {
+                if let Some(fact) = ui
+                    .prompt_text_backable(
+                        "Add core memory fact".to_string(),
+                        "fact ›".to_string(),
+                        String::new(),
+                        false,
+                        "Short machine quirk or preference (e.g. prefer flatpak user installs)".to_string(),
+                    )
+                    .await?
+                {
+                    if !fact.trim().is_empty() {
+                        store.save_fact(&fact, MemoryTier::Core, None);
+                        let _ = store.save();
+                    }
+                }
+            }
+            Some(PollAnswer::Selected(idx, _)) if Some(idx) == clear_idx => {
+                store.clear();
+                let _ = store.save();
+            }
+            Some(PollAnswer::Selected(idx, _)) if idx >= 1 && idx <= entries.len() => {
+                let (tier, id, _, fact) = entries[idx - 1].clone();
+                let toggle_lbl = if tier == MemoryTier::Core {
+                    "Move to extended notes"
+                } else {
+                    "Pin to core prompt"
+                };
+                let act_opts = vec![
+                    PollOption {
+                        label: toggle_lbl.to_string(),
+                        hint: None,
+                    },
+                    PollOption {
+                        label: "Delete".to_string(),
+                        hint: None,
+                    },
+                    PollOption {
+                        label: "Back".to_string(),
+                        hint: None,
+                    },
+                ];
+                if let Some(PollAnswer::Selected(a, _)) = ui
+                    .ask_menu_backable(fact, act_opts, 0)
+                    .await?
+                {
+                    match a {
+                        0 => {
+                            store.toggle_tier(id);
+                            let _ = store.save();
+                        }
+                        1 => {
+                            store.delete(id);
+                            let _ = store.save();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
 /// OpenCode-style interactive settings menu (`kiko settings` CLI subcommand).
 pub async fn run_settings_menu(profile: &SystemProfile, cfg: &mut Config) -> UiResult<bool> {
     run_settings_menu_inner(profile, cfg, true, None).await
@@ -295,15 +521,21 @@ async fn run_settings_menu_inner(
             "on demand"
         };
         let voice_hint = format!(
-            "{} ({voice_ready}) · {}",
+            "{} ({voice_ready}) · {} · {}",
             cfg.voice.model.display_name(),
+            cfg.voice.language,
             hotkey_display(&cfg.voice.hotkey)
         );
+        let mem_count = MemoryStore::load().total_count();
 
         let opts = vec![
             PollOption {
                 label: "Model".to_string(),
                 hint: Some(cfg.model.clone()),
+            },
+            PollOption {
+                label: "Mode".to_string(),
+                hint: Some(format!("{} · {}", cfg.mode.display_name(), cfg.mode.hint())),
             },
             PollOption {
                 label: "Reasoning effort".to_string(),
@@ -312,6 +544,14 @@ async fn run_settings_menu_inner(
                     cfg.reasoning_effort.display_name(),
                     cfg.reasoning_effort.hint()
                 )),
+            },
+            PollOption {
+                label: "Always search".to_string(),
+                hint: Some(if cfg.always_search {
+                    "on · prefetch & verify".to_string()
+                } else {
+                    "off · search when unsure".to_string()
+                }),
             },
             PollOption {
                 label: "Provider & API key".to_string(),
@@ -324,6 +564,18 @@ async fn run_settings_menu_inner(
             PollOption {
                 label: "Voice".to_string(),
                 hint: Some(voice_hint),
+            },
+            PollOption {
+                label: "Memory".to_string(),
+                hint: Some(format!("{mem_count} saved")),
+            },
+            PollOption {
+                label: "Auto-update".to_string(),
+                hint: Some(if cfg.auto_check_updates {
+                    "on · notify on startup".to_string()
+                } else {
+                    "off".to_string()
+                }),
             },
             PollOption {
                 label: "Mascot".to_string(),
@@ -356,13 +608,26 @@ async fn run_settings_menu_inner(
             }
             Some(PollAnswer::Selected(1, _)) => {
                 menu_cursor = 1;
-                if pick_effort_interactive(&mut ui, cfg, &mut effort_cache).await? {
+                if pick_mode_interactive(&mut ui, cfg).await? {
                     let _ = cfg.save();
                     any_changed = true;
                 }
             }
             Some(PollAnswer::Selected(2, _)) => {
                 menu_cursor = 2;
+                if pick_effort_interactive(&mut ui, cfg, &mut effort_cache).await? {
+                    let _ = cfg.save();
+                    any_changed = true;
+                }
+            }
+            Some(PollAnswer::Selected(3, _)) => {
+                menu_cursor = 3;
+                cfg.always_search = !cfg.always_search;
+                let _ = cfg.save();
+                any_changed = true;
+            }
+            Some(PollAnswer::Selected(4, _)) => {
+                menu_cursor = 4;
                 if change_provider_interactive(&mut ui, cfg).await? {
                     effort_cache = None;
                     let _ = pick_model_with_cache(&mut ui, cfg, &mut effort_cache).await?;
@@ -370,28 +635,39 @@ async fn run_settings_menu_inner(
                     any_changed = true;
                 }
             }
-            Some(PollAnswer::Selected(3, _)) => {
-                menu_cursor = 3;
+            Some(PollAnswer::Selected(5, _)) => {
+                menu_cursor = 5;
                 if change_search_interactive(&mut ui, cfg).await? {
                     let _ = cfg.save();
                     any_changed = true;
                 }
             }
-            Some(PollAnswer::Selected(4, _)) => {
-                menu_cursor = 4;
+            Some(PollAnswer::Selected(6, _)) => {
+                menu_cursor = 6;
                 if change_voice_interactive(&mut ui, cfg).await? {
                     let _ = cfg.save();
                     any_changed = true;
                 }
             }
-            Some(PollAnswer::Selected(5, _)) => {
-                menu_cursor = 5;
+            Some(PollAnswer::Selected(7, _)) => {
+                menu_cursor = 7;
+                manage_memory_interactive(&mut ui).await?;
+            }
+            Some(PollAnswer::Selected(8, _)) => {
+                menu_cursor = 8;
+                if manage_updates_interactive(&mut ui, cfg).await? {
+                    let _ = cfg.save();
+                    any_changed = true;
+                }
+            }
+            Some(PollAnswer::Selected(9, _)) => {
+                menu_cursor = 9;
                 cfg.ui.show_mascot = !cfg.ui.show_mascot;
                 let _ = cfg.save();
                 ui.set_mascot_enabled(cfg.ui.show_mascot);
                 any_changed = true;
             }
-            None | Some(PollAnswer::Selected(6, _)) | Some(_) => {
+            None | Some(PollAnswer::Selected(10, _)) | Some(_) => {
                 match cfg.save() {
                     Ok(path) => {
                         if standalone {
@@ -627,6 +903,10 @@ pub async fn change_voice_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiRe
                 )),
             },
             PollOption {
+                label: "Language".to_string(),
+                hint: Some(cfg.voice.language.clone()),
+            },
+            PollOption {
                 label: "Hotkey".to_string(),
                 hint: Some(hotkey_display(&cfg.voice.hotkey)),
             },
@@ -665,12 +945,18 @@ pub async fn change_voice_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiRe
             }
             Some(PollAnswer::Selected(1, _)) => {
                 cursor = 1;
+                if pick_voice_language_interactive(ui, cfg).await? {
+                    changed = true;
+                }
+            }
+            Some(PollAnswer::Selected(2, _)) => {
+                cursor = 2;
                 if pick_voice_hotkey_interactive(ui, cfg).await? {
                     changed = true;
                 }
             }
-            Some(PollAnswer::Selected(2, _)) if back_idx == 3 => {
-                cursor = 2;
+            Some(PollAnswer::Selected(3, _)) if back_idx == 4 => {
+                cursor = 3;
                 if !ready {
                     let ok = ui.download_voice_model_overlay(cfg.voice.model).await?;
                     if ok {
@@ -775,3 +1061,4 @@ async fn pick_voice_hotkey_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiR
         _ => Ok(false),
     }
 }
+

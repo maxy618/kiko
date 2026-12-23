@@ -1,3 +1,4 @@
+use crate::config::AgentMode;
 use crate::llm::ToolDef;
 use crate::sysprobe::SystemProfile;
 use serde_json::json;
@@ -14,8 +15,16 @@ impl PromptBudget {
 }
 
 pub fn measure_prompt_budget(profile: &SystemProfile) -> PromptBudget {
-    let sys = build_system_prompt(profile);
-    let tools = build_tools();
+    measure_prompt_budget_for_mode(profile, AgentMode::Normal, false)
+}
+
+pub fn measure_prompt_budget_for_mode(
+    profile: &SystemProfile,
+    mode: AgentMode,
+    always_search: bool,
+) -> PromptBudget {
+    let sys = build_system_prompt(profile, mode, always_search, None);
+    let tools = build_tools(mode);
     let tools_json = json!(tools
         .iter()
         .map(|t| json!({
@@ -31,52 +40,92 @@ pub fn measure_prompt_budget(profile: &SystemProfile) -> PromptBudget {
     }
 }
 
-pub fn build_system_prompt(profile: &SystemProfile) -> String {
+pub fn build_system_prompt(
+    profile: &SystemProfile,
+    mode: AgentMode,
+    always_search: bool,
+    memory_block: Option<&str>,
+) -> String {
     let sys_block = profile.to_prompt_block();
     let backends = profile.install_backends().join(", ");
 
+    let mode_section = match mode {
+        AgentMode::Fast => {
+            "## Mode: FAST\n\
+             - Optimize for minimum turns and lowest latency.\n\
+             - Combine all initial checks/searches into ONE `research_batch` call.\n\
+             - Skip `update_todo` unless the task genuinely has 5+ distinct steps.\n\
+             - Execute directly once verified; finish in 1-2 crisp lines."
+        }
+        AgentMode::Normal => {
+            "## Mode: NORMAL\n\
+             - For any 2+ step task, call `update_todo(reason, items)` first with 3-6 short ordered steps (1-3 word `text` + optional `note`), updating status as you go.\n\
+             - Batch independent read-only inspections/searches via `research_batch` to save round-trips.\n\
+             - Verify state before acting and spot-check after changes."
+        }
+        AgentMode::Deep => {
+            "## Mode: DEEP (exhaustive engineering audit)\n\
+             - MANDATORY PLAN: Call `update_todo(reason, items)` FIRST with 4-8 ordered steps covering audit, multi-source research, cross-verification, execution, post-change verification, and edge-case checks.\n\
+             - MULTI-SOURCE VERIFY: Cross-check at least TWO independent sources (`web_search` scopes `archwiki`/`web`/`github`/`flathub`/`docs` + `fetch_url` primary docs) before proposing any system change. Never rely on a single snippet or memory.\n\
+             - DEEP INSPECTION: Inspect all relevant configs, systemd units, logs, kernel params, and call `memory_read` for prior machine quirks. When a tool output is stored in `#N`, call `query_output` to verify exact lines instead of guessing.\n\
+             - POST-CHANGE AUDIT: After EVERY mutation (`run_command` or `edit_file`), run a verification `check_system` confirming the new state is active, persisted, and error-free before calling `finish`.\n\
+             - Thoroughly surface caveats, trade-offs, and rollback steps in `finish.summary` (still compact, <= 5 lines)."
+        }
+        AgentMode::Safe => {
+            "## Mode: SAFE (strict read-only audit)\n\
+             - You CANNOT execute mutating commands or edit files in this mode.\n\
+             - Thoroughly inspect the machine (`check_system`, `research_batch`, `web_search`, `fetch_url`, `query_output`, `memory_read`).\n\
+             - Give an exact diagnosis and copy-pasteable commands in `finish.summary`."
+        }
+    };
+
+    let search_line = if always_search {
+        "- **Search policy (always-search ON):** Always verify packages, flags, distro quirks, and errors via `web_search` (`web`/`flathub`/`archwiki`/`github`/`docs`) and `fetch_url` before answering or acting."
+    } else {
+        "- **Search policy:** Verify uncertainty with `web_search` (`web`/`flathub`/`archwiki`/`github`/`docs`) and `fetch_url` instead of guessing from memory."
+    };
+
+    let memory_section = match memory_block.filter(|s| !s.trim().is_empty()) {
+        Some(block) => format!("\n\n## Host Memory\n{block}"),
+        None => String::new(),
+    };
+
+    let mutation_rule = if mode == AgentMode::Safe {
+        "- **Read-only:** Output suggested commands for the user instead of executing them."
+    } else {
+        "- **File edits vs shell:** Prefer `edit_file` for targeted config/text edits (shows colored diff & records `kiko undo` backup). For packages/services, use `run_command` with `-y`/`--noconfirm`; prefer `flatpak install -y --user flathub <id>`. For root (`/etc`, `dnf`, `pacman`, `apt`, `systemctl`), pass `requires_sudo: true`. Never blindly retry a failing command or blindly add `sudo`."
+    };
+
     format!(
-        r#"You are kiko, a compact Linux terminal assistant.
-
-## Host
-{sys_block}
-
-## Rules
-- **Language:** ALL thinking, tool `label`s (no trailing `:`), `title`, todo items, `start_planning` reasons, and `ask_user` polls/options MUST be in **English**. ONLY `finish.summary` uses the user's language.
-- **Title:** On your FIRST response, set a 2-4 word lowercase English `title` on your first tool call (or prefix `[title: ...]` if replying without tools).
-- **Narration:** Short lowercase English `label` on every tool call (no trailing `:`).
-- **Eager planning:** For ANY task that is even slightly complex or needs 2+ steps (config, debugging, archives/mods, research + edits, hardware/services), call `start_planning` FIRST, then `update_todo` with 3-6 ordered steps (`text` = 1-2 word pill, `note` = internal sub-plan), updating status after each step. Skip only for trivial single-check queries.
-- **Deep research (never guess):** If even slightly unsure about a package, flag, distro quirk, syntax, error, or hardware detail, ALWAYS verify with `check_system`, `web_search` (`flathub`/`archwiki`/`web`), and `fetch_url`. Run multiple targeted searches and read primary sources until facts are complete and cross-checked; never stop on a shallow snippet or answer from memory.
-- **Verify reality first:** Inspect files, archives (`unzip -l`), paths, and logs via read-only `check_system` before acting. If disk reality conflicts with the user's assumption, STOP and flag it via `ask_user`.
-- **Ask before choosing:** Backends here: {backends}. When multiple options exist and the user didn't pick, call `ask_user` first (batch 2+ via `questions: [...]`; short labels + `hint`). Skipping triggers `POLICY_REJECT`.
-- **Commands & sudo:** Always pass `-y`/`--noconfirm`. Prefer `flatpak install -y --user flathub <app-id>` (no root) unless system-wide was requested. For root (`dnf`, `pacman`, `apt`, `/etc`, `systemctl`), use `sudo` with `requires_sudo: true`; kiko handles sudo auth in-TUI. Never blindly retry a failing command or blindly add `sudo`; inspect the error output and fix the root cause.
-- **Safety:** Set accurate `impact` (`normal`/`hardware`/`destructive`). Never retry a skipped command.
-- **Short final output:** Call `finish` with 1-4 short lines max in the user's language: direct facts and results only, zero filler, zero narration of steps already shown. List modified files/packages in `changes` (omit if none)."#
+        "You are kiko, a compact Linux terminal assistant.\n\n\
+## Host\n\
+{sys_block}{memory_section}\n\n\
+{mode_section}\n\n\
+## Rules\n\
+- **Language:** ALL tool `label`s (lowercase, no trailing `:`), `title`, todo items, `reason`, and `ask_user` polls MUST be in **English**. ONLY `finish.summary` uses the user's language.\n\
+- **Title:** On your first response, set a 2-4 word lowercase English `title` on your first tool call (or prefix `[title: ...]` if replying without tools).\n\
+{search_line}\n\
+- **Batching:** Prefer `research_batch` (or parallel read-only tool calls) when running multiple checks/searches/fetches together.\n\
+- **Verify reality:** Inspect paths, archives (`unzip -l`), configs, and logs before acting. If disk reality conflicts with the user's request, STOP and ask via `ask_user`.\n\
+- **Ask before choosing:** Backends here: {backends}. When multiple install methods exist and the user didn't pick one, call `ask_user` first (batch 2+ via `questions`).\n\
+- **Large outputs:** When a result says `[full output in #N ...]`, use `query_output(id=\"#N\", query=\"...\")` instead of re-running commands.\n\
+- **Memory:** Use `memory_save` sparingly for durable machine quirks or user preferences (`core` for key rules, `note` for extended details). Query `memory_read` when relevant.\n\
+{mutation_rule}\n\
+- **Safety:** Set accurate `impact` (`normal`/`hardware`/`destructive`). Never retry a skipped action.\n\
+- **Short final output:** Call `finish` with 1-4 concise lines max in the user's language (direct facts/results, zero filler). List modified files/packages in `changes`."
     )
 }
 
-pub fn build_tools() -> Vec<ToolDef> {
-    vec![
-        ToolDef {
-            name: "start_planning".to_string(),
-            description: "Enter planning mode FIRST for complex multi-step tasks.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string" },
-                    "reason": { "type": "string" }
-                },
-                "required": ["reason"],
-                "additionalProperties": false
-            }),
-        },
+pub fn build_tools(mode: AgentMode) -> Vec<ToolDef> {
+    let mut tools = vec![
         ToolDef {
             name: "update_todo".to_string(),
-            description: "Update the numbered bottom checklist (after start_planning).".to_string(),
+            description: "Set or update the plan checklist (pass optional `reason` on first call to enter planning mode).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
+                    "reason": { "type": "string" },
                     "items": {
                         "type": "array",
                         "items": {
@@ -96,6 +145,54 @@ pub fn build_tools() -> Vec<ToolDef> {
             }),
         },
         ToolDef {
+            name: "research_batch".to_string(),
+            description: "Run multiple read-only checks, searches, and URL fetches in parallel in one turn.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "checks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "command": { "type": "string" },
+                                "label": { "type": "string" }
+                            },
+                            "required": ["command", "label"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "searches": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string" },
+                                "scope": { "type": "string", "enum": ["web", "flathub", "archwiki", "github", "docs"] },
+                                "label": { "type": "string" }
+                            },
+                            "required": ["query", "label"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "fetches": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "url": { "type": "string" },
+                                "label": { "type": "string" }
+                            },
+                            "required": ["url", "label"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
             name: "check_system".to_string(),
             description: "Run a read-only shell command (no sudo, redirects, or writes).".to_string(),
             parameters: json!({
@@ -111,13 +208,13 @@ pub fn build_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "web_search".to_string(),
-            description: "Search web, flathub, or archwiki.".to_string(),
+            description: "Search web, flathub, archwiki, github, or local docs (tldr/man).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "query": { "type": "string" },
-                    "scope": { "type": "string", "enum": ["web", "flathub", "archwiki"] },
+                    "scope": { "type": "string", "enum": ["web", "flathub", "archwiki", "github", "docs"] },
                     "label": { "type": "string" }
                 },
                 "required": ["query", "label"],
@@ -135,6 +232,48 @@ pub fn build_tools() -> Vec<ToolDef> {
                     "label": { "type": "string" }
                 },
                 "required": ["url", "label"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "query_output".to_string(),
+            description: "Search or slice a stored full output handle (#1, #2, ...) using keywords or head:/tail:/lines:A-B.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "query": { "type": "string" },
+                    "label": { "type": "string" }
+                },
+                "required": ["id", "query"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "memory_read".to_string(),
+            description: "Search extended host memory notes.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "label": { "type": "string" }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "memory_save".to_string(),
+            description: "Save a durable machine fact or preference (`core` = always in prompt, `note` = searchable).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "fact": { "type": "string" },
+                    "tier": { "type": "string", "enum": ["core", "note"] },
+                    "topic": { "type": "string" },
+                    "label": { "type": "string" }
+                },
+                "required": ["fact"],
                 "additionalProperties": false
             }),
         },
@@ -187,7 +326,28 @@ pub fn build_tools() -> Vec<ToolDef> {
                 "additionalProperties": false
             }),
         },
-        ToolDef {
+    ];
+
+    if mode != AgentMode::Safe {
+        tools.push(ToolDef {
+            name: "edit_file".to_string(),
+            description: "Safely edit a file with colored diff confirmation and automatic undo backup.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "path": { "type": "string" },
+                    "old_text": { "type": "string" },
+                    "new_text": { "type": "string" },
+                    "label": { "type": "string" },
+                    "impact": { "type": "string", "enum": ["normal", "hardware", "destructive"] },
+                    "requires_sudo": { "type": "boolean" }
+                },
+                "required": ["path", "old_text", "new_text", "label"],
+                "additionalProperties": false
+            }),
+        });
+        tools.push(ToolDef {
             name: "run_command".to_string(),
             description: "Propose a state-changing command (needs user confirm).".to_string(),
             parameters: json!({
@@ -202,26 +362,29 @@ pub fn build_tools() -> Vec<ToolDef> {
                 "required": ["command", "label", "impact"],
                 "additionalProperties": false
             }),
-        },
-        ToolDef {
-            name: "finish".to_string(),
-            description: "Finish with summary in user's language and optional changes list.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "changes": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    },
-                    "next_tip": { "type": "string" }
+        });
+    }
+
+    tools.push(ToolDef {
+        name: "finish".to_string(),
+        description: "Finish with summary in user's language and optional changes list.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string" },
+                "summary": { "type": "string" },
+                "changes": {
+                    "type": "array",
+                    "items": { "type": "string" }
                 },
-                "required": ["summary"],
-                "additionalProperties": false
-            }),
-        },
-    ]
+                "next_tip": { "type": "string" }
+            },
+            "required": ["summary"],
+            "additionalProperties": false
+        }),
+    });
+
+    tools
 }
 
 #[cfg(test)]
@@ -233,16 +396,24 @@ mod tests {
         let profile = SystemProfile::probe();
         let b = measure_prompt_budget(&profile);
         assert!(
-            b.system_tokens_est <= 840,
+            b.system_tokens_est <= 1050,
             "system prompt too big: ~{} tok",
             b.system_tokens_est
         );
         assert!(
-            b.total_tokens_est() <= 1700,
+            b.total_tokens_est() <= 2400,
             "total prompt+tools too big: ~{} tok (sys {}, tools {})",
             b.total_tokens_est(),
             b.system_tokens_est,
             b.tools_tokens_est
         );
+
+        let safe_tools = build_tools(AgentMode::Safe);
+        assert!(!safe_tools.iter().any(|t| t.name == "run_command" || t.name == "edit_file"));
+
+        let deep_sys = build_system_prompt(&profile, AgentMode::Deep, true, Some("- prefer flatpak"));
+        assert!(deep_sys.contains("MULTI-SOURCE VERIFY"));
+        assert!(deep_sys.contains("POST-CHANGE AUDIT"));
+        assert!(deep_sys.contains("## Host Memory"));
     }
 }

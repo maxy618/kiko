@@ -1,7 +1,8 @@
-use crate::config::{SearchConfig, SearchProviderKind};
+use crate::config::{AgentMode, SearchConfig, SearchProviderKind};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::process::Stdio;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,12 +27,135 @@ impl WebSearcher {
         Self { client, config }
     }
 
+    pub fn search_config_clone(&self) -> SearchConfig {
+        self.config.clone()
+    }
+
     pub async fn search(&self, query: &str, scope: Option<&str>) -> Result<Vec<SearchResult>> {
         match scope.unwrap_or("web").to_lowercase().as_str() {
             "flathub" => self.search_flathub(query).await,
             "archwiki" | "arch" => self.search_archwiki(query).await,
+            "github" | "gh" => self.search_github(query).await,
+            "docs" | "man" | "tldr" => self.search_local_docs(query).await,
             _ => self.search_web(query).await,
         }
+    }
+
+    async fn search_github(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let encoded = urlencoding::encode(query);
+        let url = format!("https://api.github.com/search/repositories?q={encoded}&per_page=5&sort=stars");
+        let resp = self
+            .client
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await;
+        if let Ok(r) = resp {
+            if r.status().is_success() {
+                if let Ok(json) = r.json::<serde_json::Value>().await {
+                    let mut out = Vec::new();
+                    if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
+                        for item in items.iter().take(5) {
+                            let full_name = item.get("full_name").and_then(|v| v.as_str()).unwrap_or("");
+                            let html_url = item.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
+                            let desc = item.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                            let stars = item.get("stargazers_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if !full_name.is_empty() && !html_url.is_empty() {
+                                out.push(SearchResult {
+                                    title: format!("{full_name} (★{stars})"),
+                                    url: html_url.to_string(),
+                                    snippet: desc.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        self.search_duckduckgo(&format!("site:github.com {query}")).await
+    }
+
+    async fn search_local_docs(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let topic = query
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect::<String>();
+        if topic.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::new();
+
+        // Try `tldr` first for concise examples
+        if let Ok(out) = tokio::process::Command::new("tldr")
+            .arg(&topic)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !text.is_empty() {
+                    results.push(SearchResult {
+                        title: format!("tldr {topic}"),
+                        url: format!("local://tldr/{topic}"),
+                        snippet: truncate_chars(&text, 2000),
+                    });
+                }
+            }
+        }
+
+        // Fall back or supplement with `man -P cat`
+        if results.is_empty() {
+            if let Ok(out) = tokio::process::Command::new("man")
+                .args(["-P", "cat", &topic])
+                .env("MANWIDTH", "100")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .await
+            {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !text.is_empty() {
+                        results.push(SearchResult {
+                            title: format!("man {topic}"),
+                            url: format!("local://man/{topic}"),
+                            snippet: truncate_chars(&text, 2500),
+                        });
+                    }
+                }
+            }
+        }
+
+        if results.is_empty() {
+            if let Ok(out) = tokio::process::Command::new("whatis")
+                .arg(&topic)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .await
+            {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !text.is_empty() {
+                        results.push(SearchResult {
+                            title: format!("whatis {topic}"),
+                            url: format!("local://whatis/{topic}"),
+                            snippet: text,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(results)
     }
 
     async fn search_web(&self, query: &str) -> Result<Vec<SearchResult>> {
@@ -342,6 +466,127 @@ pub fn format_results_for_llm(results: &[SearchResult]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// Plans 0..=2 smart parallel prefetch searches before turn 1.
+/// Skips greetings, tiny chat, and purely local status commands so prefetch never feels wasteful.
+pub fn plan_smart_prefetch(
+    prompt: &str,
+    distro: &str,
+    mode: AgentMode,
+    always_search: bool,
+) -> Vec<(String, String, String)> {
+    if !always_search && mode != AgentMode::Deep {
+        return Vec::new();
+    }
+
+    let lower = prompt.trim().to_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+
+    const GREETINGS: &[&str] = &[
+        "hi", "hey", "hello", "yo", "sup", "thanks", "thank", "ok", "okay", "bye", "test",
+        "привет", "здравствуй", "здравствуйте", "спасибо", "ок", "хорошо", "пока", "тест", "да", "нет",
+    ];
+    if words.len() <= 3 && words.iter().all(|w| {
+        let c = w.trim_matches(|ch: char| !ch.is_alphanumeric());
+        GREETINGS.contains(&c)
+    }) {
+        return Vec::new();
+    }
+
+    const LOCAL_ONLY: &[&str] = &[
+        "uptime", "whoami", "pwd", "ls", "df", "free", "top", "htop", "date", "time", "ip",
+        "disk space", "free space", "ram usage", "memory usage", "cpu usage", "battery level",
+        "сколько места", "место на диске", "оперативк", "время", "аптайм", "мой ip", "кто я",
+    ];
+    if LOCAL_ONLY.iter().any(|p| lower == *p || (words.len() <= 5 && lower.contains(p))) {
+        return Vec::new();
+    }
+
+    let is_install = [
+        "install", "uninstall", "reinstall", "setup", "download", "get ", "add ",
+        "установ", "постав", "переустанов", "скача", "удали",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+
+    let is_troubleshoot = [
+        "fix", "error", "fail", "broken", "crash", "bug", "issue", "not working", "slow",
+        "config", "configure", "enable", "disable", "service", "systemd", "grub", "kernel",
+        "driver", "nvidia", "amd", "wifi", "bluetooth", "audio", "pipewire", "turbo", "battery",
+        "почини", "ошибк", "сломал", "не работ", "медленн", "настро", "включ", "выключ", "отключ",
+        "драйвер", "турбобуст", "звук", "блютуз", "вайфай", "ядро",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+
+    if mode == AgentMode::Fast && !is_install && !is_troubleshoot {
+        return Vec::new();
+    }
+
+    let clean_terms: String = prompt
+        .split_whitespace()
+        .filter(|w| {
+            let l = w.to_lowercase();
+            let c = l.trim_matches(|ch: char| !ch.is_alphanumeric());
+            !matches!(
+                c,
+                "please" | "can" | "could" | "you" | "me" | "my" | "the" | "a" | "an" | "for"
+                    | "on" | "in" | "to" | "of" | "how" | "do" | "i" | "want" | "need" | "hey"
+                    | "install" | "setup" | "установи" | "поставь" | "скачай" | "пожалуйста"
+                    | "мне" | "мой" | "на" | "в" | "как" | "что" | "это" | "тут" | "помоги"
+            )
+        })
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let query_core = if clean_terms.trim().is_empty() {
+        prompt.chars().take(60).collect::<String>()
+    } else {
+        clean_terms
+    };
+
+    let distro_short = distro.split_whitespace().next().unwrap_or("linux");
+
+    if is_install {
+        vec![
+            (
+                "flathub".to_string(),
+                query_core.clone(),
+                format!("flathub {query_core}"),
+            ),
+            (
+                "web".to_string(),
+                format!("{distro_short} install {query_core}"),
+                format!("web {distro_short} {query_core}"),
+            ),
+        ]
+    } else if is_troubleshoot {
+        vec![
+            (
+                "archwiki".to_string(),
+                query_core.clone(),
+                format!("archwiki {query_core}"),
+            ),
+            (
+                "web".to_string(),
+                format!("{distro_short} {query_core}"),
+                format!("web {distro_short} {query_core}"),
+            ),
+        ]
+    } else if words.len() >= 2 {
+        vec![(
+            "web".to_string(),
+            format!("{distro_short} {query_core}"),
+            format!("web {query_core}"),
+        )]
+    } else {
+        Vec::new()
+    }
 }
 
 fn parse_duckduckgo_html(html: &str, max: usize) -> Vec<SearchResult> {
@@ -686,5 +931,24 @@ mod tests {
         let html = "<html><body><style>.x{color:red}</style><script>alert(1)</script><main><p>Hello Linux</p></main></body></html>";
         let text = extract_clean_text(html);
         assert_eq!(text, "Hello Linux");
+    }
+
+    #[test]
+    fn smart_prefetch_skips_greetings_and_local_queries() {
+        assert!(plan_smart_prefetch("hi", "fedora 45", AgentMode::Normal, true).is_empty());
+        assert!(plan_smart_prefetch("привет", "fedora 45", AgentMode::Deep, true).is_empty());
+        assert!(plan_smart_prefetch("check disk space", "fedora 45", AgentMode::Normal, true).is_empty());
+        assert!(plan_smart_prefetch("uptime", "fedora 45", AgentMode::Normal, true).is_empty());
+        assert!(plan_smart_prefetch("install discord", "fedora 45", AgentMode::Normal, false).is_empty());
+
+        let inst = plan_smart_prefetch("install discord", "fedora 45", AgentMode::Normal, true);
+        assert_eq!(inst.len(), 2);
+        assert_eq!(inst[0].0, "flathub");
+        assert_eq!(inst[1].0, "web");
+
+        let fix = plan_smart_prefetch("disable cpu turbo boost", "fedora 45", AgentMode::Deep, false);
+        assert_eq!(fix.len(), 2);
+        assert_eq!(fix[0].0, "archwiki");
+        assert_eq!(fix[1].0, "web");
     }
 }

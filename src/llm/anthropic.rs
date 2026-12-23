@@ -7,19 +7,23 @@ use anyhow::{Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
 
-pub async fn call(
+#[allow(clippy::too_many_arguments)]
+pub async fn call_with_options(
     http: &Client,
     config: &Config,
     api_key: &str,
     system_prompt: &str,
     messages: &[Message],
     tools: &[ToolDef],
+    max_tokens_override: Option<u32>,
+    effort: ReasoningEffort,
 ) -> Result<LlmResponse> {
     let base = config.effective_base_url();
     let url = format!("{base}/messages");
 
-    let mut payload = build_payload(&config.model, system_prompt, messages, tools);
-    apply_reasoning_effort(&mut payload, config.reasoning_effort);
+    let base_max = max_tokens_override.unwrap_or(2048);
+    let mut payload = build_payload_cached(&config.model, system_prompt, messages, tools, base_max, true);
+    apply_reasoning_effort(&mut payload, effort, base_max);
 
     let (mut status, mut body) = send_with_backoff("Anthropic", &url, || {
         http.post(&url)
@@ -29,12 +33,10 @@ pub async fn call(
     })
     .await?;
 
-    if config.reasoning_effort != ReasoningEffort::Default
-        && is_reasoning_param_rejected(status, &body)
-    {
+    if effort != ReasoningEffort::Default && is_reasoning_param_rejected(status, &body) {
         if let Some(obj) = payload.as_object_mut() {
             obj.remove("thinking");
-            obj.insert("max_tokens".to_string(), json!(4096));
+            obj.insert("max_tokens".to_string(), json!(base_max.max(4096)));
         }
         (status, body) = send_with_backoff("Anthropic", &url, || {
             http.post(&url)
@@ -53,7 +55,7 @@ pub async fn call(
     parse_response(&json)
 }
 
-fn apply_reasoning_effort(body: &mut Value, effort: ReasoningEffort) {
+fn apply_reasoning_effort(body: &mut Value, effort: ReasoningEffort, base_max: u32) {
     match effort {
         ReasoningEffort::Default => {}
         ReasoningEffort::Off => {
@@ -70,16 +72,18 @@ fn apply_reasoning_effort(body: &mut Value, effort: ReasoningEffort) {
                 _ => unreachable!(),
             };
             body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
-            body["max_tokens"] = json!(budget + 4096);
+            body["max_tokens"] = json!(budget + base_max.max(4096));
         }
     }
 }
 
-pub fn build_payload(
+pub fn build_payload_cached(
     model: &str,
     system_prompt: &str,
     messages: &[Message],
     tools: &[ToolDef],
+    max_tokens: u32,
+    enable_cache: bool,
 ) -> Value {
     let mut api_messages = Vec::new();
     let mut i = 0;
@@ -137,7 +141,36 @@ pub fn build_payload(
         }
     }
 
-    let api_tools: Vec<Value> = tools
+    // Cache multi-turn history checkpoint on the second-to-last user message when >= 3 messages.
+    if enable_cache && api_messages.len() >= 3 {
+        let mut seen_users = 0usize;
+        for m in api_messages.iter_mut().rev() {
+            if m.get("role").and_then(|r| r.as_str()) == Some("user") {
+                seen_users += 1;
+                if seen_users == 2 {
+                    match m.get_mut("content") {
+                        Some(Value::Array(blocks)) => {
+                            if let Some(last) = blocks.last_mut().and_then(|b| b.as_object_mut()) {
+                                last.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+                            }
+                        }
+                        Some(Value::String(s)) => {
+                            let txt = s.clone();
+                            m["content"] = json!([{
+                                "type": "text",
+                                "text": txt,
+                                "cache_control": { "type": "ephemeral" }
+                            }]);
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut api_tools: Vec<Value> = tools
         .iter()
         .map(|t| {
             json!({
@@ -148,10 +181,26 @@ pub fn build_payload(
         })
         .collect();
 
+    if enable_cache {
+        if let Some(last_tool) = api_tools.last_mut().and_then(|t| t.as_object_mut()) {
+            last_tool.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+        }
+    }
+
+    let system_val = if enable_cache {
+        json!([{
+            "type": "text",
+            "text": system_prompt,
+            "cache_control": { "type": "ephemeral" }
+        }])
+    } else {
+        json!(system_prompt)
+    };
+
     let mut body = json!({
         "model": model,
-        "max_tokens": 2048,
-        "system": system_prompt,
+        "max_tokens": max_tokens,
+        "system": system_val,
         "messages": api_messages,
     });
     if !api_tools.is_empty() {
@@ -237,5 +286,26 @@ mod tests {
         assert_eq!(resp.tool_calls.len(), 1);
         assert_eq!(resp.tool_calls[0].id, "toolu_1");
         assert_eq!(resp.tool_calls[0].name, "check_system");
+    }
+
+    #[test]
+    fn attaches_ephemeral_cache_control_markers() {
+        let msgs = vec![
+            Message::user("first"),
+            Message::assistant("ok", vec![]),
+            Message::user("second"),
+        ];
+        let tools = vec![ToolDef {
+            name: "check_system".into(),
+            description: "read only".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let body = build_payload_cached("claude-sonnet-4", "sys", &msgs, &tools, 2048, true);
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
     }
 }

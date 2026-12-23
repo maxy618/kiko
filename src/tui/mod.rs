@@ -4,8 +4,12 @@ pub mod settings;
 pub mod setup;
 
 use crate::agent::guard::ImpactLevel;
-use crate::config::{format_captured_key, hotkey_badge, matches_hotkey, VoiceConfig, VoiceModelSize};
+use crate::config::{
+    format_captured_key, hotkey_badge, matches_hotkey, AgentMode, VoiceConfig, VoiceModelSize,
+};
 use crate::llm::models::ModelOption;
+use crate::undo::DiffLine;
+use crate::updater::{download_and_apply_update, ReleaseInfo, UpdateProgress};
 use crate::voice::{
     active_engine_path, ensure_voice_ready, is_voice_ready, render_waveform_spans, transcribe_wav,
     AudioRecorder, DownloadProgress,
@@ -39,7 +43,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::interval;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub const INLINE_HEIGHT: u16 = 18;
+pub const INLINE_HEIGHT: u16 = 19;
 pub const MAX_CARD_WIDTH: u16 = 86;
 pub const MIN_MASCOT_TERMINAL_WIDTH: u16 = 56;
 const MODEL_PILL_INNER_W: usize = 16;
@@ -49,6 +53,16 @@ const DIVIDER_COLOR: Color = Color::Rgb(42, 46, 68);
 pub(crate) static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SEARCH_SPINNER_FRAMES: &[&str] = &["◐", "◓", "◑", "◒"];
+const FETCH_SPINNER_FRAMES: &[&str] = &["▹", "▸", "▪", "▸"];
+
+fn step_spinner_glyph(kind: StepKind, tick: usize) -> &'static str {
+    match kind {
+        StepKind::Search => SEARCH_SPINNER_FRAMES[(tick / 2) % SEARCH_SPINNER_FRAMES.len()],
+        StepKind::Fetch => FETCH_SPINNER_FRAMES[(tick / 2) % FETCH_SPINNER_FRAMES.len()],
+        _ => SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
+    }
+}
 
 // Signature pill-chip palette over calm rounded dark card
 const INK_DARK: Color = Color::Rgb(15, 23, 42);
@@ -88,6 +102,8 @@ pub enum StepKind {
     Fetch,
     Ask,
     Run,
+    Edit,
+    Memory,
     Todo,
     Guard,
 }
@@ -98,9 +114,11 @@ impl StepKind {
             StepKind::Think => ("think", Color::Rgb(196, 181, 253), Color::Rgb(42, 35, 64)),
             StepKind::Check => ("check", Color::Rgb(56, 189, 248), Color::Rgb(30, 58, 76)),
             StepKind::Search => ("web", Color::Rgb(125, 211, 252), Color::Rgb(30, 51, 70)),
-            StepKind::Fetch => ("read", Color::Rgb(125, 211, 252), Color::Rgb(30, 51, 70)),
+            StepKind::Fetch => ("read", Color::Rgb(103, 232, 249), Color::Rgb(24, 54, 66)),
             StepKind::Ask => ("ask", Color::Rgb(192, 132, 252), Color::Rgb(42, 35, 64)),
             StepKind::Run => ("run", Color::Rgb(74, 222, 128), Color::Rgb(24, 52, 42)),
+            StepKind::Edit => ("edit", Color::Rgb(251, 191, 36), Color::Rgb(58, 43, 22)),
+            StepKind::Memory => ("mem", Color::Rgb(196, 181, 253), Color::Rgb(42, 35, 64)),
             StepKind::Todo => ("plan", Color::Rgb(196, 181, 253), Color::Rgb(42, 35, 64)),
             StepKind::Guard => ("guard", Color::Rgb(245, 158, 11), Color::Rgb(58, 43, 22)),
         }
@@ -109,7 +127,12 @@ impl StepKind {
     fn visible_when_compact(self) -> bool {
         matches!(
             self,
-            StepKind::Check | StepKind::Search | StepKind::Fetch | StepKind::Ask | StepKind::Run
+            StepKind::Check
+                | StepKind::Search
+                | StepKind::Fetch
+                | StepKind::Ask
+                | StepKind::Run
+                | StepKind::Edit
         )
     }
 }
@@ -121,6 +144,7 @@ pub struct StepEntry {
     pub label: String,
     pub detail: Option<String>,
     pub invocation: Option<String>,
+    pub full_output: Option<String>,
     pub started_at: Instant,
     pub elapsed_ms: Option<u128>,
 }
@@ -343,6 +367,24 @@ enum ActivePanel {
         editing: bool,
         edit_input: PromptLineState,
     },
+    ConfirmDiff {
+        path: String,
+        description: String,
+        impact: ImpactLevel,
+        diff_lines: Vec<DiffLine>,
+        added: usize,
+        removed: usize,
+        scroll: usize,
+        selected: usize, // 0 = Apply, 1 = Edit, 2 = Skip
+        editing: bool,
+        edit_input: PromptLineState,
+    },
+    UpdatePrompt {
+        from_version: String,
+        to_version: String,
+        selected: usize, // 0 = Update, 1 = Skip
+        stage: UpdateUiStage,
+    },
     FollowUp {
         summary: String,
         next_tip: Option<String>,
@@ -364,6 +406,19 @@ enum ActivePanel {
     KeyCapture {
         status: Option<String>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateUiStage {
+    Prompt,
+    Downloading { pct: u8, detail: String },
+    Notice(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatePromptOutcome {
+    Updated(String),
+    Skipped,
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +445,8 @@ pub struct KikoUi {
     anchor_origin_y: Option<u16>,
     distro_tag: String,
     model_tag: String,
+    mode_tag: Option<String>,
+    pipe_tag: Option<String>,
     session_title: Option<String>,
     scramble_title: bool,
     show_mascot: bool,
@@ -399,6 +456,11 @@ pub struct KikoUi {
     trace_age: usize,
     trace_scroll: Option<usize>,
     trace_max_scroll: usize,
+    trace_cursor: usize,
+    trace_detail_open: bool,
+    trace_detail_scroll: usize,
+    trace_detail_max_scroll: usize,
+    diff_max_scroll: usize,
     scroll_glow: usize,
     followup_max_scroll: usize,
     anim_seed: usize,
@@ -455,6 +517,8 @@ impl KikoUi {
             anchor_origin_y,
             distro_tag,
             model_tag,
+            mode_tag: None,
+            pipe_tag: None,
             session_title: query_text
                 .filter(|q| !q.trim().is_empty())
                 .map(|q| compact_fallback_title(&q, 28)),
@@ -466,6 +530,11 @@ impl KikoUi {
             trace_age: 0,
             trace_scroll: None,
             trace_max_scroll: 0,
+            trace_cursor: 0,
+            trace_detail_open: false,
+            trace_detail_scroll: 0,
+            trace_detail_max_scroll: 0,
+            diff_max_scroll: 0,
             scroll_glow: 0,
             followup_max_scroll: 0,
             anim_seed: initial_seed(),
@@ -483,6 +552,18 @@ impl KikoUi {
 
     pub fn set_voice_config(&mut self, cfg: VoiceConfig) {
         self.voice_cfg = cfg;
+    }
+
+    pub fn set_mode_badge(&mut self, mode: AgentMode) {
+        self.mode_tag = if mode == AgentMode::Normal {
+            None
+        } else {
+            Some(mode.short_badge().to_string())
+        };
+    }
+
+    pub fn set_pipe_badge(&mut self, lines: Option<usize>) {
+        self.pipe_tag = lines.map(|n| format!("pipe:{n}L"));
     }
 
     pub fn set_model_tag(&mut self, tag: String) {
@@ -805,6 +886,7 @@ impl KikoUi {
             label: clean_step_label(&label.into()),
             detail: None,
             invocation,
+            full_output: None,
             started_at: Instant::now(),
             elapsed_ms: None,
         });
@@ -821,12 +903,25 @@ impl KikoUi {
         invocation: Option<String>,
         detail: Option<String>,
     ) {
+        self.push_completed_step_with_output(kind, status, label, invocation, detail, None);
+    }
+
+    pub fn push_completed_step_with_output(
+        &mut self,
+        kind: StepKind,
+        status: StepStatus,
+        label: impl Into<String>,
+        invocation: Option<String>,
+        detail: Option<String>,
+        full_output: Option<String>,
+    ) {
         self.steps.push(StepEntry {
             kind,
             status,
             label: clean_step_label(&label.into()),
             detail,
             invocation,
+            full_output,
             started_at: Instant::now(),
             elapsed_ms: Some(0),
         });
@@ -840,12 +935,26 @@ impl KikoUi {
         label: Option<String>,
         detail: Option<String>,
     ) {
+        self.update_step_with_output(idx, status, label, detail, None);
+    }
+
+    pub fn update_step_with_output(
+        &mut self,
+        idx: usize,
+        status: StepStatus,
+        label: Option<String>,
+        detail: Option<String>,
+        full_output: Option<String>,
+    ) {
         if let Some(step) = self.steps.get_mut(idx) {
             step.status = status;
             if let Some(l) = label {
                 step.label = clean_step_label(&l);
             }
             step.detail = detail;
+            if full_output.is_some() {
+                step.full_output = full_output;
+            }
             step.elapsed_ms = Some(step.started_at.elapsed().as_millis());
         }
         let _ = self.render();
@@ -858,6 +967,7 @@ impl KikoUi {
             label: clean_step_label(&label.into()),
             detail: None,
             invocation: None,
+            full_output: None,
             started_at: Instant::now(),
             elapsed_ms: None,
         });
@@ -872,12 +982,24 @@ impl KikoUi {
         label: impl Into<String>,
         invocation: Option<String>,
     ) {
+        self.push_trace_with_output(kind, status, label, invocation, None);
+    }
+
+    pub fn push_trace_with_output(
+        &mut self,
+        kind: StepKind,
+        status: StepStatus,
+        label: impl Into<String>,
+        invocation: Option<String>,
+        full_output: Option<String>,
+    ) {
         self.steps.push(StepEntry {
             kind,
             status,
             label: clean_step_label(&label.into()),
             detail: None,
             invocation,
+            full_output,
             started_at: Instant::now(),
             elapsed_ms: None,
         });
@@ -891,6 +1013,40 @@ impl KikoUi {
         if self.expanded_thinking {
             self.trace_age = 0;
             self.trace_scroll = None;
+            self.trace_detail_open = false;
+            self.trace_detail_scroll = 0;
+            self.trace_cursor = self.steps.len().saturating_sub(1);
+        } else {
+            self.trace_detail_open = false;
+            self.trace_detail_scroll = 0;
+        }
+    }
+
+    pub(crate) fn poll_trace_events(&mut self) -> UiResult<()> {
+        while let Some(ev) = poll_event_immediate() {
+            if let Event::Key(key) = ev {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                if is_ctrl(&key, 'c') {
+                    self.cancel_and_restore();
+                    return Err(UiError::Cancelled);
+                }
+                if is_toggle_trace(&key) {
+                    self.toggle_trace();
+                } else if self.expanded_thinking {
+                    let _ = self.handle_trace_scroll_key(&key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn advance_tick(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        self.scroll_glow = self.scroll_glow.saturating_sub(1);
+        if self.expanded_thinking {
+            self.trace_age = self.trace_age.saturating_add(1);
         }
     }
 
@@ -898,57 +1054,130 @@ impl KikoUi {
         if !self.expanded_thinking {
             return false;
         }
-        let max = self.trace_max_scroll;
-        let cur = self.trace_scroll.unwrap_or(max).min(max);
-        let apply = |next: usize| -> Option<usize> {
-            if max == 0 || next >= max {
-                None
-            } else {
-                Some(next)
+        if self.trace_detail_open {
+            let max = self.trace_detail_max_scroll;
+            let cur = self.trace_detail_scroll.min(max);
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.trace_detail_scroll = cur.saturating_sub(1);
+                    self.scroll_glow = 14;
+                    true
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.trace_detail_scroll = (cur + 1).min(max);
+                    self.scroll_glow = 14;
+                    true
+                }
+                KeyCode::PageUp => {
+                    self.trace_detail_scroll = cur.saturating_sub(6);
+                    self.scroll_glow = 14;
+                    true
+                }
+                KeyCode::PageDown => {
+                    self.trace_detail_scroll = (cur + 6).min(max);
+                    self.scroll_glow = 14;
+                    true
+                }
+                KeyCode::Home => {
+                    self.trace_detail_scroll = 0;
+                    self.scroll_glow = 14;
+                    true
+                }
+                KeyCode::End => {
+                    self.trace_detail_scroll = max;
+                    self.scroll_glow = 14;
+                    true
+                }
+                KeyCode::Esc | KeyCode::Backspace | KeyCode::Enter => {
+                    self.trace_detail_open = false;
+                    self.trace_detail_scroll = 0;
+                    true
+                }
+                _ => false,
             }
-        };
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.trace_scroll = apply(cur.saturating_sub(1));
-                self.scroll_glow = 14;
-                self.trace_age = 0;
-                true
+        } else {
+            let total = self.steps.len();
+            if total == 0 {
+                if key.code == KeyCode::Esc {
+                    self.expanded_thinking = false;
+                    return true;
+                }
+                return false;
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.trace_scroll = apply((cur + 1).min(max));
-                self.scroll_glow = 14;
-                self.trace_age = 0;
-                true
+            let max = self.trace_max_scroll;
+            let vis = (self.height.saturating_sub(5) as usize).max(1);
+            let cur_scroll = self.trace_scroll.unwrap_or(max).min(max);
+            let ensure_cursor_visible = |cursor: usize, scroll: usize| -> Option<usize> {
+                let next_s = if cursor < scroll {
+                    cursor
+                } else if cursor >= scroll + vis {
+                    cursor + 1 - vis
+                } else {
+                    scroll
+                };
+                if max == 0 || next_s >= max {
+                    None
+                } else {
+                    Some(next_s)
+                }
+            };
+            self.trace_cursor = self.trace_cursor.min(total - 1);
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.trace_cursor = self.trace_cursor.saturating_sub(1);
+                    self.trace_scroll = ensure_cursor_visible(self.trace_cursor, cur_scroll);
+                    self.scroll_glow = 14;
+                    self.trace_age = 0;
+                    true
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.trace_cursor = (self.trace_cursor + 1).min(total - 1);
+                    self.trace_scroll = ensure_cursor_visible(self.trace_cursor, cur_scroll);
+                    self.scroll_glow = 14;
+                    self.trace_age = 0;
+                    true
+                }
+                KeyCode::PageUp => {
+                    self.trace_cursor = self.trace_cursor.saturating_sub(5);
+                    self.trace_scroll = ensure_cursor_visible(self.trace_cursor, cur_scroll);
+                    self.scroll_glow = 14;
+                    self.trace_age = 0;
+                    true
+                }
+                KeyCode::PageDown => {
+                    self.trace_cursor = (self.trace_cursor + 5).min(total - 1);
+                    self.trace_scroll = ensure_cursor_visible(self.trace_cursor, cur_scroll);
+                    self.scroll_glow = 14;
+                    self.trace_age = 0;
+                    true
+                }
+                KeyCode::Home => {
+                    self.trace_cursor = 0;
+                    self.trace_scroll = if max > 0 { Some(0) } else { None };
+                    self.scroll_glow = 14;
+                    self.trace_age = 0;
+                    true
+                }
+                KeyCode::End => {
+                    self.trace_cursor = total - 1;
+                    self.trace_scroll = None;
+                    self.scroll_glow = 14;
+                    self.trace_age = 0;
+                    true
+                }
+                KeyCode::Enter => {
+                    self.trace_detail_open = true;
+                    self.trace_detail_scroll = 0;
+                    self.scroll_glow = 0;
+                    true
+                }
+                KeyCode::Esc => {
+                    self.expanded_thinking = false;
+                    self.trace_detail_open = false;
+                    true
+                }
+                _ => false,
             }
-            KeyCode::PageUp => {
-                self.trace_scroll = apply(cur.saturating_sub(5));
-                self.scroll_glow = 14;
-                self.trace_age = 0;
-                true
-            }
-            KeyCode::PageDown => {
-                self.trace_scroll = apply((cur + 5).min(max));
-                self.scroll_glow = 14;
-                self.trace_age = 0;
-                true
-            }
-            KeyCode::Home => {
-                self.trace_scroll = if max > 0 { Some(0) } else { None };
-                self.scroll_glow = 14;
-                self.trace_age = 0;
-                true
-            }
-            KeyCode::End => {
-                self.trace_scroll = None;
-                self.scroll_glow = 14;
-                self.trace_age = 0;
-                true
-            }
-            KeyCode::Esc => {
-                self.expanded_thinking = false;
-                true
-            }
-            _ => false,
         }
     }
 
@@ -1247,13 +1476,6 @@ impl KikoUi {
                 }
             }
 
-            if trigger_voice {
-                if let Some(txt) = self.run_voice_dictation_overlay().await? {
-                    if let ActivePanel::Poll { custom_input, .. } = &mut self.panel {
-                        custom_input.insert_transcript(&txt);
-                    }
-                }
-            }
             if trigger_voice {
                 if let Some(txt) = self.run_voice_dictation_overlay().await? {
                     if let ActivePanel::Poll { custom_input, .. } = &mut self.panel {
@@ -1587,6 +1809,291 @@ impl KikoUi {
                 return Ok(action);
             }
             self.render()?;
+        }
+    }
+
+    /// Colored diff confirmation panel for `edit_file` tool calls.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn confirm_diff(
+        &mut self,
+        path: String,
+        description: String,
+        impact: ImpactLevel,
+        diff_lines: Vec<DiffLine>,
+        added: usize,
+        removed: usize,
+    ) -> UiResult<ConfirmAction> {
+        self.mood = MascotMood::Confirm;
+        self.selection_age = 0;
+        let default_sel = if impact.is_high_risk() { 2 } else { 0 };
+        self.panel = ActivePanel::ConfirmDiff {
+            path: path.clone(),
+            description: clean_step_label(&description),
+            impact,
+            diff_lines,
+            added,
+            removed,
+            scroll: 0,
+            selected: default_sel,
+            editing: false,
+            edit_input: PromptLineState::default(),
+        };
+        self.render()?;
+
+        loop {
+            let Some(ev) = poll_event_wait(TICK_MS) else {
+                self.tick = self.tick.wrapping_add(1);
+                self.selection_age = self.selection_age.saturating_add(1);
+                self.scroll_glow = self.scroll_glow.saturating_sub(1);
+                if self.expanded_thinking {
+                    self.trace_age = self.trace_age.saturating_add(1);
+                }
+                let _ = self.render();
+                continue;
+            };
+            let Event::Key(key) = ev else {
+                match ev {
+                    Event::Paste(text) => {
+                        if let ActivePanel::ConfirmDiff {
+                            editing: true,
+                            edit_input,
+                            ..
+                        } = &mut self.panel
+                        {
+                            edit_input.insert_paste(text);
+                            let _ = self.render();
+                        }
+                    }
+                    Event::Resize(_, _) => {
+                        let _ = self.render();
+                    }
+                    _ => {}
+                }
+                continue;
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if is_ctrl(&key, 'c') {
+                self.cancel_and_restore();
+                return Err(UiError::Cancelled);
+            }
+            if is_toggle_trace(&key) {
+                self.toggle_trace();
+                let _ = self.render();
+                continue;
+            }
+            if self.expanded_thinking && self.handle_trace_scroll_key(&key) {
+                let _ = self.render();
+                continue;
+            }
+
+            let mut result: Option<ConfirmAction> = None;
+            let mut trigger_voice = false;
+            let mut did_scroll = false;
+            let max_s = self.diff_max_scroll;
+            let v_hotkey = self.voice_cfg.hotkey.clone();
+            if let ActivePanel::ConfirmDiff {
+                scroll,
+                selected,
+                editing,
+                edit_input,
+                ..
+            } = &mut self.panel
+            {
+                if *editing {
+                    if matches_hotkey(&v_hotkey, &key) {
+                        trigger_voice = true;
+                    } else {
+                        match key.code {
+                            KeyCode::Esc => *editing = false,
+                            KeyCode::Enter => {
+                                let trimmed = edit_input.text().trim().to_string();
+                                if !trimmed.is_empty() {
+                                    result = Some(ConfirmAction::Edit(trimmed));
+                                }
+                            }
+                            _ => {
+                                edit_input.handle_key(&key);
+                            }
+                        }
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Left | KeyCode::Char('h') => {
+                            *selected = if *selected == 0 { 2 } else { *selected - 1 };
+                        }
+                        KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
+                            *selected = (*selected + 1) % 3;
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            *scroll = scroll.saturating_sub(1).min(max_s);
+                            if max_s > 0 {
+                                did_scroll = true;
+                            }
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            *scroll = scroll.saturating_add(1).min(max_s);
+                            if max_s > 0 {
+                                did_scroll = true;
+                            }
+                        }
+                        KeyCode::Esc => result = Some(ConfirmAction::Skip),
+                        KeyCode::Enter => match *selected {
+                            0 => result = Some(ConfirmAction::Run(path.clone())),
+                            1 => {
+                                edit_input.clear();
+                                *editing = true;
+                            }
+                            _ => result = Some(ConfirmAction::Skip),
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            if did_scroll {
+                self.scroll_glow = 14;
+            }
+            if trigger_voice {
+                if let Some(txt) = self.run_voice_dictation_overlay().await? {
+                    if let ActivePanel::ConfirmDiff { edit_input, .. } = &mut self.panel {
+                        edit_input.insert_transcript(&txt);
+                    }
+                }
+            }
+            if let Some(action) = result {
+                self.panel = ActivePanel::None;
+                self.render()?;
+                return Ok(action);
+            }
+            self.render()?;
+        }
+    }
+
+    /// Startup update notification banner (`Update` / `Skip`) with live download progress.
+    pub async fn ask_update_prompt(
+        &mut self,
+        release: ReleaseInfo,
+    ) -> UiResult<UpdatePromptOutcome> {
+        let from_v = env!("CARGO_PKG_VERSION").to_string();
+        let to_v = release.version.clone();
+        self.mood = MascotMood::Asking;
+        self.panel = ActivePanel::UpdatePrompt {
+            from_version: from_v.clone(),
+            to_version: to_v.clone(),
+            selected: 0,
+            stage: UpdateUiStage::Prompt,
+        };
+        self.render()?;
+
+        let start_download = loop {
+            let Some(ev) = poll_event_wait(TICK_MS) else {
+                self.tick = self.tick.wrapping_add(1);
+                let _ = self.render();
+                continue;
+            };
+            let Event::Key(key) = ev else {
+                if matches!(ev, Event::Resize(_, _)) {
+                    let _ = self.render();
+                }
+                continue;
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if is_ctrl(&key, 'c') || key.code == KeyCode::Esc {
+                self.panel = ActivePanel::None;
+                return Ok(UpdatePromptOutcome::Skipped);
+            }
+            if let ActivePanel::UpdatePrompt { selected, .. } = &mut self.panel {
+                match key.code {
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h') | KeyCode::Char('l') => {
+                        *selected = 1 - *selected;
+                    }
+                    KeyCode::Enter => {
+                        break *selected == 0;
+                    }
+                    _ => {}
+                }
+            }
+            self.render()?;
+        };
+
+        if !start_download {
+            self.panel = ActivePanel::None;
+            return Ok(UpdatePromptOutcome::Skipped);
+        }
+
+        let progress = Arc::new(UpdateProgress::default());
+        let p_clone = Arc::clone(&progress);
+        let rel_clone = release.clone();
+        let task = tokio::spawn(async move { download_and_apply_update(&rel_clone, p_clone).await });
+        self.mood = MascotMood::Working;
+
+        loop {
+            let (dl, tot, pct) = progress.snapshot();
+            let dl_mb = dl as f64 / (1024.0 * 1024.0);
+            let tot_mb = tot as f64 / (1024.0 * 1024.0);
+            let detail = if tot > 0 {
+                format!("{dl_mb:.1}/{tot_mb:.1} MB")
+            } else {
+                format!("{dl_mb:.1} MB")
+            };
+            self.panel = ActivePanel::UpdatePrompt {
+                from_version: from_v.clone(),
+                to_version: to_v.clone(),
+                selected: 0,
+                stage: UpdateUiStage::Downloading { pct, detail },
+            };
+            self.render()?;
+
+            if task.is_finished() {
+                match task.await {
+                    Ok(Ok(msg)) => {
+                        self.panel = ActivePanel::None;
+                        return Ok(UpdatePromptOutcome::Updated(msg));
+                    }
+                    Ok(Err(e)) => {
+                        self.mood = MascotMood::Error;
+                        self.panel = ActivePanel::UpdatePrompt {
+                            from_version: from_v.clone(),
+                            to_version: to_v.clone(),
+                            selected: 0,
+                            stage: UpdateUiStage::Notice(format!("update failed: {e}")),
+                        };
+                        self.render()?;
+                        let until = Instant::now() + Duration::from_secs(3);
+                        while Instant::now() < until {
+                            if poll_event_wait(TICK_MS).is_some() {
+                                break;
+                            }
+                            self.tick = self.tick.wrapping_add(1);
+                            let _ = self.render();
+                        }
+                        self.panel = ActivePanel::None;
+                        return Ok(UpdatePromptOutcome::Skipped);
+                    }
+                    Err(_) => {
+                        self.panel = ActivePanel::None;
+                        return Ok(UpdatePromptOutcome::Skipped);
+                    }
+                }
+            }
+
+            while let Some(ev) = poll_event_immediate() {
+                if let Event::Key(key) = ev {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    if is_ctrl(&key, 'c') || key.code == KeyCode::Esc {
+                        task.abort();
+                        self.panel = ActivePanel::None;
+                        return Ok(UpdatePromptOutcome::Skipped);
+                    }
+                }
+            }
+            self.tick = self.tick.wrapping_add(1);
+            tokio::time::sleep(Duration::from_millis(TICK_MS)).await;
         }
     }
 
@@ -2036,8 +2543,10 @@ impl KikoUi {
 
         let eng = active_engine_path();
         let mdl = crate::voice::model_path(model_size);
-        let task =
-            tokio::spawn(async move { transcribe_wav(eng.as_deref(), &mdl, &wav_path).await });
+        let lang = self.voice_cfg.language.clone();
+        let task = tokio::spawn(async move {
+            transcribe_wav(eng.as_deref(), &mdl, &wav_path, &lang).await
+        });
         self.mood = MascotMood::Thinking;
         self.panel = ActivePanel::VoiceDictation {
             stage: VoiceUiStage::Transcribing,
@@ -2140,8 +2649,12 @@ impl KikoUi {
         let mut captured_area = None;
         let mut captured_max_scroll: usize = 0;
         let mut captured_trace_max_scroll: usize = 0;
+        let mut captured_trace_detail_max_scroll: usize = 0;
+        let mut captured_diff_max_scroll: usize = 0;
         let distro = self.distro_tag.clone();
         let model = self.model_tag.clone();
+        let mode_tag = self.mode_tag.clone();
+        let pipe_tag = self.pipe_tag.clone();
         let session_title = self.session_title.clone();
         let scramble_title = self.scramble_title;
         let show_mascot = self.show_mascot;
@@ -2150,6 +2663,9 @@ impl KikoUi {
         let sel_age = self.selection_age;
         let trace_age = self.trace_age;
         let trace_scroll = self.trace_scroll;
+        let trace_cursor = self.trace_cursor;
+        let trace_detail_open = self.trace_detail_open;
+        let trace_detail_scroll = self.trace_detail_scroll;
         let scroll_glow = self.scroll_glow;
         let seed = self.anim_seed;
         let steps = self.steps.clone();
@@ -2188,6 +2704,7 @@ impl KikoUi {
             };
 
             let show_todos = !todos.is_empty()
+                && !expanded
                 && !matches!(
                     panel,
                     ActivePanel::FollowUp { .. }
@@ -2195,6 +2712,8 @@ impl KikoUi {
                         | ActivePanel::TextInput { .. }
                         | ActivePanel::VoiceDictation { .. }
                         | ActivePanel::KeyCapture { .. }
+                        | ActivePanel::ConfirmDiff { .. }
+                        | ActivePanel::UpdatePrompt { .. }
                 );
 
             // Top header row, middle body+mascot row, optional full-width todo bar, full-width footer.
@@ -2240,9 +2759,10 @@ impl KikoUi {
                 };
 
             let has_side_buddy = show_mascot
+                && !(expanded && trace_detail_open)
                 && card_w >= MIN_MASCOT_TERMINAL_WIDTH
                 && middle_chunk.height >= MASCOT_HEIGHT + 2;
-            let show_inline_buddy = show_mascot && !has_side_buddy;
+            let show_inline_buddy = show_mascot && !has_side_buddy && !(expanded && trace_detail_open);
 
             let header_w = header_chunk.width as usize;
             let mut h_spans = vec![
@@ -2263,6 +2783,38 @@ impl KikoUi {
                 ),
             ];
             let mut h_used = 6 + 1 + distro.width() + 2;
+
+            if let Some(ref ptag) = pipe_tag {
+                let p_txt = format!(" {ptag} ");
+                if header_w >= h_used + p_txt.width() + 12 {
+                    h_spans.push(Span::raw(" "));
+                    h_spans.push(Span::styled(
+                        p_txt.clone(),
+                        Style::default()
+                            .fg(Color::Rgb(103, 232, 249))
+                            .bg(Color::Rgb(24, 54, 66))
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    h_used += 1 + p_txt.width();
+                }
+            }
+            if let Some(ref mtag) = mode_tag {
+                let m_txt = format!(" {mtag} ");
+                let (mfg, mbg) = match mtag.as_str() {
+                    "fast" => (Color::Rgb(103, 232, 249), Color::Rgb(24, 54, 66)),
+                    "deep" => (Color::Rgb(196, 181, 253), Color::Rgb(45, 43, 72)),
+                    "safe" => (GREEN, Color::Rgb(24, 52, 42)),
+                    _ => (TEXT_MUTED, SURFACE_KEYCAP),
+                };
+                if header_w >= h_used + m_txt.width() + 10 {
+                    h_spans.push(Span::raw(" "));
+                    h_spans.push(Span::styled(
+                        m_txt.clone(),
+                        Style::default().fg(mfg).bg(mbg).add_modifier(Modifier::BOLD),
+                    ));
+                    h_used += 1 + m_txt.width();
+                }
+            }
 
             if show_inline_buddy {
                 // Phone layout: cute face pill + live shimmering verb right beside it!
@@ -2341,6 +2893,8 @@ impl KikoUi {
                 ActivePanel::Poll { .. }
                     | ActivePanel::ModelPicker(_)
                     | ActivePanel::Confirm { .. }
+                    | ActivePanel::ConfirmDiff { .. }
+                    | ActivePanel::UpdatePrompt { .. }
                     | ActivePanel::FollowUp { .. }
                     | ActivePanel::TextInput { .. }
                     | ActivePanel::VoiceDictation { .. }
@@ -2349,33 +2903,64 @@ impl KikoUi {
             let spinner = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
 
             // Three strictly separate, non-overlapping body states:
-            //   State A: expanded `ctrl+o` trace fills all body_h rows (no poll/confirm underneath)
-            //   State B: interactive panel (Poll/Confirm/TextInput/ModelPicker) owns body_h cleanly (zero step rows above)
-            //   State C: chronological compact step stream fills all body_h rows (oldest scrolls off top)
+            //   State A: expanded `ctrl+o` trace list or full-card Enter detail view
+            //   State B: interactive panel (Poll/Confirm/ConfirmDiff/UpdatePrompt/TextInput/ModelPicker)
+            //   State C: chronological compact step stream fills all body_h rows
             let has_trace = !steps.is_empty();
-            let footer_line = if expanded {
+            let footer_line = if expanded && trace_detail_open && !steps.is_empty() {
+                let sel_idx = trace_cursor.min(steps.len() - 1);
+                let step = &steps[sel_idx];
+                let detail_lines = build_trace_detail_lines(step, &todos, left_w.saturating_sub(2).max(16));
+                let overflow = detail_lines.len() > body_h;
+                let max_scroll = detail_lines.len().saturating_sub(body_h);
+                captured_trace_detail_max_scroll = max_scroll;
+                let start = trace_detail_scroll.min(max_scroll);
+                let end = (start + body_h).min(detail_lines.len());
+                for dl in &detail_lines[start..end] {
+                    lines.push(dl.clone());
+                }
+                if overflow {
+                    active_scrollbar = Some((body_h, detail_lines.len(), body_h, start, false));
+                    render_keycap_footer(
+                        &[("↑↓", "scroll"), ("esc", "list"), ("^o", "close"), ("^c", "exit")],
+                        footer_w,
+                    )
+                } else {
+                    render_keycap_footer(
+                        &[("esc", "list"), ("^o", "close"), ("^c", "exit")],
+                        footer_w,
+                    )
+                }
+            } else if expanded {
                 let max_scroll = steps.len().saturating_sub(body_h);
                 captured_trace_max_scroll = max_scroll;
+                let sel_idx = trace_cursor.min(steps.len().saturating_sub(1));
                 let start = trace_scroll.unwrap_or(max_scroll).min(max_scroll);
                 let end = (start + body_h).min(steps.len());
                 let trace_w = left_w
                     .saturating_sub(1 + usize::from(gutter_area.is_none()))
                     .max(10);
-                let last_step_idx = steps.len().saturating_sub(1);
                 for (i, step) in steps[start..end].iter().enumerate() {
+                    let abs_idx = start + i;
                     lines.push(render_expanded_trace_row(
                         step,
                         trace_w,
-                        spinner,
+                        step_spinner_glyph(step.kind, tick),
                         trace_age,
-                        start + i == last_step_idx,
+                        abs_idx == sel_idx,
                     ));
                 }
                 if steps.len() > body_h {
                     active_scrollbar = Some((body_h, steps.len(), body_h, start, false));
-                    render_keycap_footer(&[("↑↓", "scroll"), ("^o", "back"), ("^c", "exit")], footer_w)
+                    render_keycap_footer(
+                        &[("↑↓", "pick"), ("⏎", "detail"), ("esc", "back"), ("^o", "close")],
+                        footer_w,
+                    )
                 } else {
-                    render_keycap_footer(&[("^o", "back"), ("^c", "exit")], footer_w)
+                    render_keycap_footer(
+                        &[("↑↓", "pick"), ("⏎", "detail"), ("esc", "back"), ("^o", "close")],
+                        footer_w,
+                    )
                 }
             } else if !panel_is_interactive {
                 let visible: Vec<&StepEntry> = steps
@@ -2389,7 +2974,7 @@ impl KikoUi {
                     lines.push(render_compact_step_row(
                         step,
                         left_w,
-                        spinner,
+                        step_spinner_glyph(step.kind, tick),
                         tick,
                         i == last_idx,
                         false,
@@ -2869,6 +3454,238 @@ impl KikoUi {
                         )
                     }
                 }
+                ActivePanel::ConfirmDiff {
+                    path,
+                    description,
+                    impact,
+                    diff_lines,
+                    added,
+                    removed,
+                    scroll,
+                    selected,
+                    editing,
+                    edit_input,
+                } => {
+                    let action_col = if *editing {
+                        AMBER
+                    } else {
+                        match *selected {
+                            0 => GREEN,
+                            1 => AMBER,
+                            _ => RED,
+                        }
+                    };
+                    if lines.len() < body_h {
+                        let mut h_spans = vec![Span::styled(
+                            "Confirm",
+                            Style::default().fg(action_col).add_modifier(Modifier::BOLD),
+                        )];
+                        let mut used = 7usize;
+                        match impact {
+                            ImpactLevel::Hardware => {
+                                h_spans.push(Span::raw(" "));
+                                h_spans.push(Span::styled(
+                                    " hw ",
+                                    Style::default()
+                                        .fg(AMBER)
+                                        .bg(Color::Rgb(58, 43, 22))
+                                        .add_modifier(Modifier::BOLD),
+                                ));
+                                used += 5;
+                            }
+                            ImpactLevel::Destructive => {
+                                h_spans.push(Span::raw(" "));
+                                h_spans.push(Span::styled(
+                                    " danger ",
+                                    Style::default()
+                                        .fg(RED)
+                                        .bg(Color::Rgb(62, 26, 32))
+                                        .add_modifier(Modifier::BOLD),
+                                ));
+                                used += 9;
+                            }
+                            ImpactLevel::Normal => {}
+                        }
+                        let stat = format!(" +{added} -{removed} ");
+                        h_spans.push(Span::raw("  "));
+                        used += 2;
+                        let p_avail = left_w.saturating_sub(used + stat.width() + 2);
+                        let p_fit = fit_single_line(path, p_avail.max(8));
+                        let p_w = p_fit.width();
+                        h_spans.push(Span::styled(
+                            p_fit,
+                            Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
+                        ));
+                        let gap = left_w.saturating_sub(used + p_w + stat.width());
+                        if gap >= 1 {
+                            h_spans.push(Span::raw(" ".repeat(gap)));
+                        }
+                        h_spans.push(Span::styled(
+                            stat,
+                            Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP),
+                        ));
+                        lines.push(Line::from(h_spans));
+                    }
+                    if !description.is_empty() && lines.len() < body_h {
+                        lines.push(Line::from(Span::styled(
+                            fit_single_line(description, left_w),
+                            Style::default().fg(TEXT_MUTED),
+                        )));
+                    }
+
+                    // Reserve 2 rows at bottom (blank spacer + buttons/edit input)
+                    let reserve = 2usize;
+                    let diff_budget = body_h.saturating_sub(lines.len() + reserve).max(2);
+                    let max_s = diff_lines.len().saturating_sub(diff_budget);
+                    captured_diff_max_scroll = max_s;
+                    let start = (*scroll).min(max_s);
+                    let end = (start + diff_budget).min(diff_lines.len());
+                    let diff_w = left_w.saturating_sub(usize::from(gutter_area.is_none()));
+                    for dl in &diff_lines[start..end] {
+                        lines.push(render_diff_line(dl, diff_w));
+                    }
+                    if diff_lines.len() > diff_budget {
+                        active_scrollbar = Some((body_h, diff_lines.len(), diff_budget, start, false));
+                    }
+                    if lines.len() < body_h {
+                        lines.push(Line::default());
+                    }
+
+                    if *editing {
+                        if lines.len() < body_h {
+                            lines.push(render_scrolling_input_row(
+                                edit_input,
+                                "» ",
+                                AMBER,
+                                "tell kiko how to adjust the edit...",
+                                left_w,
+                                tick,
+                                SURFACE_ACTIVE,
+                            ));
+                        }
+                        render_keycap_footer(
+                            &[("⏎", "send"), (voice_badge.as_str(), "voice"), ("esc", "back"), ("^c", "exit")],
+                            footer_w,
+                        )
+                    } else {
+                        if lines.len() < body_h {
+                            let labels = ["Apply", "Edit", "Skip"];
+                            let mut spans = Vec::new();
+                            for (i, label) in labels.iter().enumerate() {
+                                let active = i == *selected;
+                                let style = if active {
+                                    let bg = match i {
+                                        0 => GREEN,
+                                        1 => AMBER,
+                                        _ => RED,
+                                    };
+                                    Style::default().fg(INK_DARK).bg(bg).add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP)
+                                };
+                                spans.push(Span::styled(format!(" {label} "), style));
+                                if i < 2 {
+                                    spans.push(Span::raw("  "));
+                                }
+                            }
+                            lines.push(Line::from(spans));
+                        }
+                        let mut caps = vec![("←→", "pick"), ("⏎", "ok")];
+                        if max_s > 0 {
+                            caps.push(("↑↓", "scroll"));
+                        }
+                        if has_trace {
+                            caps.push(("^o", "trace"));
+                        }
+                        caps.push(("^c", "exit"));
+                        render_keycap_footer(&caps, footer_w)
+                    }
+                }
+                ActivePanel::UpdatePrompt {
+                    from_version,
+                    to_version,
+                    selected,
+                    stage,
+                } => {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            " update ",
+                            Style::default()
+                                .fg(INK_DARK)
+                                .bg(ACCENT)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(" "),
+                        Span::styled(
+                            format!("v{from_version} → v{to_version}"),
+                            Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    if lines.len() < body_h {
+                        lines.push(Line::default());
+                    }
+                    match stage {
+                        UpdateUiStage::Prompt => {
+                            if lines.len() < body_h {
+                                lines.push(Line::from(Span::styled(
+                                    "A new kiko release is available on GitHub.",
+                                    Style::default().fg(TEXT_MAIN),
+                                )));
+                            }
+                            if lines.len() < body_h {
+                                lines.push(Line::default());
+                            }
+                            if lines.len() < body_h {
+                                let labels = ["Update", "Skip"];
+                                let mut spans = Vec::new();
+                                for (i, lbl) in labels.iter().enumerate() {
+                                    let active = i == *selected;
+                                    let style = if active {
+                                        let bg = if i == 0 { GREEN } else { TEXT_MUTED };
+                                        Style::default().fg(INK_DARK).bg(bg).add_modifier(Modifier::BOLD)
+                                    } else {
+                                        Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP)
+                                    };
+                                    spans.push(Span::styled(format!(" {lbl} "), style));
+                                    if i == 0 {
+                                        spans.push(Span::raw("  "));
+                                    }
+                                }
+                                lines.push(Line::from(spans));
+                            }
+                            if lines.len() < body_h {
+                                lines.push(Line::default());
+                            }
+                            if lines.len() < body_h {
+                                lines.push(Line::from(Span::styled(
+                                    "Disable anytime in kiko settings → Auto-update",
+                                    Style::default().fg(TEXT_DIM),
+                                )));
+                            }
+                            render_keycap_footer(&[("←→", "pick"), ("⏎", "ok"), ("esc", "skip")], footer_w)
+                        }
+                        UpdateUiStage::Downloading { pct, detail } => {
+                            let filled = (*pct as usize * 18) / 100;
+                            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(18 - filled));
+                            if lines.len() < body_h {
+                                lines.push(Line::from(vec![
+                                    Span::styled(bar, Style::default().fg(ACCENT)),
+                                    Span::styled(format!("  {pct}%  {detail}"), Style::default().fg(TEXT_MUTED)),
+                                ]));
+                            }
+                            render_keycap_footer(&[("esc", "skip")], footer_w)
+                        }
+                        UpdateUiStage::Notice(msg) => {
+                            if lines.len() < body_h {
+                                lines.push(Line::from(Span::styled(
+                                    fit_single_line(msg, left_w),
+                                    Style::default().fg(RED),
+                                )));
+                            }
+                            render_keycap_footer(&[("⏎", "continue")], footer_w)
+                        }
+                    }
+                }
                 ActivePanel::FollowUp {
                     summary,
                     next_tip,
@@ -3261,6 +4078,8 @@ impl KikoUi {
         }
         self.followup_max_scroll = captured_max_scroll;
         self.trace_max_scroll = captured_trace_max_scroll;
+        self.trace_detail_max_scroll = captured_trace_detail_max_scroll;
+        self.diff_max_scroll = captured_diff_max_scroll;
         Ok(())
     }
 }
@@ -3952,14 +4771,131 @@ fn render_compact_step_row(
     Line::from(spans)
 }
 
+fn render_diff_line(dl: &DiffLine, width: usize) -> Line<'static> {
+    let (prefix, text, fg, bg) = match dl {
+        DiffLine::Hunk(s) => ("", s.as_str(), ACCENT_SOFT, SURFACE_TRACE),
+        DiffLine::Context(s) => ("  ", s.as_str(), TEXT_DIM, Color::Reset),
+        DiffLine::Removed(s) => ("- ", s.as_str(), Color::Rgb(254, 202, 202), Color::Rgb(56, 24, 30)),
+        DiffLine::Added(s) => ("+ ", s.as_str(), Color::Rgb(187, 247, 208), Color::Rgb(20, 48, 36)),
+    };
+    let body = fit_single_line(&format!("{prefix}{text}"), width);
+    let spans = vec![Span::styled(body, Style::default().fg(fg).bg(bg))];
+    if bg != Color::Reset {
+        pad_card_line(spans, width, bg)
+    } else {
+        Line::from(spans)
+    }
+}
+
+fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let (tag, tag_fg, tag_bg) = step.kind.pill();
+    let (status_txt, s_col) = match step.status {
+        StepStatus::Active => ("active", ACCENT),
+        StepStatus::Done => ("done", GREEN),
+        StepStatus::Warn => ("warn", AMBER),
+        StepStatus::Error => ("error", RED),
+    };
+    let mut header = vec![
+        Span::styled(
+            format!(" {tag} "),
+            Style::default().fg(tag_fg).bg(tag_bg).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(status_txt, Style::default().fg(s_col).add_modifier(Modifier::BOLD)),
+    ];
+    if let Some(ms) = step.elapsed_ms {
+        header.push(Span::styled(format!(" · {ms}ms"), Style::default().fg(TEXT_DIM)));
+    }
+    if let Some(ref det) = step.detail {
+        if !det.trim().is_empty() {
+            header.push(Span::styled(format!(" · {det}"), Style::default().fg(TEXT_MUTED)));
+        }
+    }
+    out.push(Line::from(header));
+    out.push(Line::from(Span::styled(
+        fit_single_line(&step.label, width),
+        Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
+    )));
+    if let Some(ref inv) = step.invocation {
+        if !inv.trim().is_empty() {
+            out.push(Line::default());
+            for line in wrap_words(inv, width.saturating_sub(2).max(10)) {
+                out.push(Line::from(vec![
+                    Span::styled("▌ ", Style::default().fg(ACCENT).bg(SURFACE_CARD)),
+                    Span::styled(line, Style::default().fg(TEXT_MAIN).bg(SURFACE_CARD)),
+                ]));
+            }
+        }
+    }
+
+    if let Some(ref raw) = step.full_output {
+        if !raw.trim().is_empty() {
+            out.push(Line::default());
+            for line in raw.lines() {
+                if line.trim().is_empty() {
+                    out.push(Line::default());
+                    continue;
+                }
+                for wl in wrap_words(line, width.max(12)) {
+                    let style = if wl.starts_with("+ ") {
+                        Style::default().fg(Color::Rgb(187, 247, 208)).bg(Color::Rgb(20, 48, 36))
+                    } else if wl.starts_with("- ") {
+                        Style::default().fg(Color::Rgb(254, 202, 202)).bg(Color::Rgb(56, 24, 30))
+                    } else if wl.starts_with("@@") {
+                        Style::default().fg(ACCENT_SOFT)
+                    } else {
+                        Style::default().fg(TEXT_MAIN)
+                    };
+                    out.push(Line::from(Span::styled(wl, style)));
+                }
+            }
+        }
+    } else if step.kind == StepKind::Todo && !todos.is_empty() {
+        out.push(Line::default());
+        for (i, t) in todos.iter().enumerate() {
+            let (g, col) = match t.status {
+                TodoStatus::Done => ("✓", GREEN),
+                TodoStatus::InProgress => ("●", ACCENT),
+                TodoStatus::Skipped => ("-", TEXT_DIM),
+                TodoStatus::Pending => ("○", TEXT_MUTED),
+            };
+            out.push(Line::from(vec![
+                Span::styled(format!("{g} {}. ", i + 1), Style::default().fg(col)),
+                Span::styled(
+                    fit_single_line(&t.text, width.saturating_sub(6)),
+                    Style::default().fg(if t.status == TodoStatus::Done {
+                        TEXT_DIM
+                    } else {
+                        TEXT_BRIGHT
+                    }),
+                ),
+            ]));
+        }
+    } else {
+        out.push(Line::default());
+        out.push(Line::from(Span::styled(
+            "(no extra output captured)",
+            Style::default().fg(TEXT_DIM),
+        )));
+    }
+    out
+}
+
 fn render_expanded_trace_row(
     step: &StepEntry,
     width: usize,
     spinner: &str,
     trace_age: usize,
-    is_latest: bool,
+    is_selected: bool,
 ) -> Line<'static> {
-    let (glyph, g_col) = if is_latest {
+    let row_bg = if is_selected { SURFACE_ACTIVE } else { SURFACE_TRACE };
+    let rail = if is_selected {
+        Span::styled("▌ ", Style::default().fg(ACCENT).bg(row_bg))
+    } else {
+        Span::styled("  ", Style::default().bg(row_bg))
+    };
+    let (glyph, g_col) = if is_selected {
         match step.status {
             StepStatus::Active => (spinner, ACCENT),
             StepStatus::Done => ("✓", GREEN),
@@ -3980,14 +4916,14 @@ fn render_expanded_trace_row(
         };
         (g, gc)
     };
-    let (tag, tag_fg, tag_bg) = if is_latest {
+    let (tag, tag_fg, tag_bg) = if is_selected {
         step.kind.pill()
     } else {
         let (t, _, _) = step.kind.pill();
         (t, TEXT_DIM, SURFACE_KEYCAP)
     };
     let tag_chip = format!(" {tag} ");
-    let prefix_w = 2 + tag_chip.width() + 1;
+    let prefix_w = 2 + 2 + tag_chip.width() + 1;
     let avail = width.saturating_sub(prefix_w);
 
     let inv_clean = step
@@ -4001,17 +4937,11 @@ fn render_expanded_trace_row(
         .filter(|s| !s.trim().is_empty())
         .map(|s| format!("  {s}"));
 
-    let lbl_col = if is_latest {
-        if step.status == StepStatus::Active {
-            TEXT_BRIGHT
-        } else {
-            TEXT_MAIN
-        }
-    } else {
-        TEXT_DIM
-    };
-    let lbl_style = Style::default().fg(lbl_col).bg(SURFACE_TRACE);
-    let extra_style = Style::default().fg(TEXT_DIM).bg(SURFACE_TRACE);
+    let lbl_col = if is_selected { TEXT_BRIGHT } else { TEXT_DIM };
+    let lbl_style = Style::default().fg(lbl_col).bg(row_bg);
+    let extra_style = Style::default()
+        .fg(if is_selected { TEXT_MUTED } else { TEXT_DIM })
+        .bg(row_bg);
 
     let mut parts: Vec<(&str, Style)> = vec![(step.label.as_str(), lbl_style)];
     if let Some(ref inv) = inv_clean {
@@ -4021,29 +4951,30 @@ fn render_expanded_trace_row(
     }
 
     let mut spans = vec![
-        Span::styled(format!("{glyph} "), Style::default().fg(g_col).bg(SURFACE_TRACE)),
+        rail,
+        Span::styled(format!("{glyph} "), Style::default().fg(g_col).bg(row_bg)),
         Span::styled(
             tag_chip,
             Style::default()
                 .fg(tag_fg)
                 .bg(tag_bg)
-                .add_modifier(if is_latest {
+                .add_modifier(if is_selected {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
                 }),
         ),
-        Span::styled(" ", Style::default().bg(SURFACE_TRACE)),
+        Span::styled(" ", Style::default().bg(row_bg)),
     ];
     spans.extend(marquee_styled_spans(
         &parts,
         avail,
         trace_age,
-        SURFACE_TRACE,
+        row_bg,
         TEXT_DIM,
     ));
 
-    pad_card_line(spans, width, SURFACE_TRACE)
+    pad_card_line(spans, width, row_bg)
 }
 
 fn render_keycap_footer(items: &[(&str, &str)], width: usize) -> Line<'static> {
@@ -4085,193 +5016,119 @@ fn pad_card_line(mut spans: Vec<Span<'static>>, width: usize, bg: Color) -> Line
     Line::from(spans)
 }
 
-/// Single-line full-width Todo strip with strictly equal spacing (`space-evenly`) across
-/// `todo:`, each visible numbered pill, and `done/total`.
-fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, _tick: usize) -> Line<'static> {
+/// Reworked single-item Todo focus bar unmistakably separated from step lines.
+/// Displays: ` plan ` badge + ` done/total ` + compact dots + active item + `^o plan` hint (wide).
+fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Line<'static> {
     if todos.is_empty() || width == 0 {
         return Line::default();
     }
-    const ITEM_MAX_TEXT: usize = 22;
-    let pending_fg = Color::Rgb(110, 122, 148);
-    let skipped_fg = Color::Rgb(86, 98, 122);
-
     let done_count = todos
         .iter()
         .filter(|t| matches!(t.status, TodoStatus::Done | TodoStatus::Skipped))
         .count();
+    let total = todos.len();
     let active_idx = todos
         .iter()
         .position(|t| t.status == TodoStatus::InProgress)
         .or_else(|| todos.iter().position(|t| t.status == TodoStatus::Pending))
-        .unwrap_or(todos.len() - 1);
+        .unwrap_or(total - 1);
+    let active = &todos[active_idx];
 
-    let prefix_txt = "todo:";
-    let count_txt = format!(" {done_count}/{} ", todos.len());
-    let prefix_w = prefix_txt.width();
-    let count_w = count_txt.width();
-    let avail = width.saturating_sub(prefix_w + count_w);
+    let bar_bg = SURFACE_CARD;
+    let badge_txt = " plan ";
+    let count_txt = format!(" {done_count}/{total} ");
 
-    if avail < 8 {
-        let compact = fit_single_line(&format!("{prefix_txt} {done_count}/{}", todos.len()), width);
-        return Line::from(Span::styled(
-            compact,
+    let mut spans: Vec<Span<'static>> = vec![
+        Span::styled(
+            badge_txt,
             Style::default()
-                .fg(ACCENT_SOFT)
+                .fg(INK_DARK)
+                .bg(ACCENT_SOFT)
                 .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            count_txt.clone(),
+            Style::default()
+                .fg(TEXT_BRIGHT)
+                .bg(SURFACE_ACTIVE)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let mut used = badge_txt.width() + count_txt.width();
+
+    // Compact progress dots when space permits
+    let dots_str = todos
+        .iter()
+        .map(|t| match t.status {
+            TodoStatus::Done => ("●", GREEN),
+            TodoStatus::InProgress => ("◉", ACCENT),
+            TodoStatus::Skipped => ("·", TEXT_DIM),
+            TodoStatus::Pending => ("○", Color::Rgb(78, 86, 118)),
+        })
+        .collect::<Vec<_>>();
+    let dots_w = dots_str.len() * 2;
+    if width >= used + dots_w + 18 && total <= 8 {
+        spans.push(Span::styled("  ", Style::default().bg(bar_bg)));
+        used += 2;
+        for (i, (g, col)) in dots_str.into_iter().enumerate() {
+            spans.push(Span::styled(g, Style::default().fg(col).bg(bar_bg)));
+            if i + 1 < total {
+                spans.push(Span::styled(" ", Style::default().bg(bar_bg)));
+            }
+        }
+        used += dots_w.saturating_sub(1);
+    }
+
+    let right_hint = " ^o plan ";
+    let show_hint = width >= used + right_hint.width() + 20;
+    let right_w = if show_hint { right_hint.width() } else { 0 };
+
+    let text_avail = width.saturating_sub(used + right_w + 4);
+    if text_avail >= 4 {
+        let arrow_col = match active.status {
+            TodoStatus::Done => GREEN,
+            TodoStatus::Skipped => TEXT_DIM,
+            _ => ACCENT,
+        };
+        let arrow = match active.status {
+            TodoStatus::Done => "✓",
+            TodoStatus::Skipped => "-",
+            _ => "▸",
+        };
+        spans.push(Span::styled(
+            format!("  {arrow} "),
+            Style::default().fg(arrow_col).bg(bar_bg).add_modifier(Modifier::BOLD),
+        ));
+        let lbl_style = Style::default()
+            .fg(if active.status == TodoStatus::Done {
+                TEXT_MUTED
+            } else {
+                TEXT_BRIGHT
+            })
+            .bg(bar_bg)
+            .add_modifier(Modifier::BOLD);
+        spans.extend(marquee_styled_spans(
+            &[(active.text.as_str(), lbl_style)],
+            text_avail,
+            tick,
+            bar_bg,
+            TEXT_DIM,
         ));
     }
 
-    let make_pill = |idx: usize, max_text: usize| -> (Vec<Span<'static>>, usize) {
-        let item = &todos[idx];
-        let num = idx + 1;
-        let short_txt = fit_single_line(&item.text, max_text);
-        let spans = match item.status {
-            TodoStatus::Done => vec![
-                Span::styled(
-                    format!(" ✓ {num} "),
-                    Style::default().fg(TEXT_DIM).bg(SURFACE_TRACE),
-                ),
-                Span::styled(
-                    short_txt,
-                    Style::default()
-                        .fg(TEXT_DIM)
-                        .bg(SURFACE_TRACE)
-                        .add_modifier(Modifier::CROSSED_OUT),
-                ),
-                Span::styled(" ", Style::default().bg(SURFACE_TRACE)),
-            ],
-            TodoStatus::Skipped => vec![
-                Span::styled(
-                    format!(" - {num} "),
-                    Style::default().fg(skipped_fg).bg(SURFACE_TRACE),
-                ),
-                Span::styled(
-                    short_txt,
-                    Style::default()
-                        .fg(skipped_fg)
-                        .bg(SURFACE_TRACE)
-                        .add_modifier(Modifier::CROSSED_OUT),
-                ),
-                Span::styled(" ", Style::default().bg(SURFACE_TRACE)),
-            ],
-            TodoStatus::InProgress => vec![
-                Span::styled(
-                    " ● ".to_string(),
-                    Style::default()
-                        .fg(ACCENT)
-                        .bg(SURFACE_ACTIVE)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{num} "),
-                    Style::default()
-                        .fg(ACCENT_SOFT)
-                        .bg(SURFACE_ACTIVE)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{short_txt} "),
-                    Style::default()
-                        .fg(TEXT_BRIGHT)
-                        .bg(SURFACE_ACTIVE)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ],
-            TodoStatus::Pending => vec![Span::styled(
-                format!(" ○ {num} {short_txt} "),
-                Style::default().fg(pending_fg).bg(SURFACE_CARD),
-            )],
-        };
-        let w: usize = spans.iter().map(|s| s.content.width()).sum();
-        (spans, w)
-    };
-
-    let widths: Vec<usize> = (0..todos.len()).map(|i| make_pill(i, ITEM_MAX_TEXT).1).collect();
-
-    // Select largest contiguous window containing `active_idx` where every gap has >= 1 space.
-    let mut win_start = active_idx;
-    let mut win_end = active_idx;
-    let mut items_w = widths[active_idx];
-    let mut active_max_text = ITEM_MAX_TEXT;
-
-    if items_w + 2 > avail {
-        let num_w = (active_idx + 1).to_string().len();
-        active_max_text = avail.saturating_sub(2 + 5 + num_w);
-        items_w = make_pill(active_idx, active_max_text).1;
-    } else {
-        // Priority 1: keep just-finished item on the left when it fits with equal gaps.
-        if active_idx > 0 {
-            let count = win_end - win_start + 1;
-            if items_w + widths[active_idx - 1] + (count + 2) <= avail {
-                win_start = active_idx - 1;
-                items_w += widths[win_start];
-            }
+    if show_hint {
+        let cur_w: usize = spans.iter().map(|s| s.content.width()).sum();
+        let gap = width.saturating_sub(cur_w + right_w);
+        if gap > 0 {
+            spans.push(Span::styled(" ".repeat(gap), Style::default().bg(bar_bg)));
         }
-        // Priority 2: fill upcoming items to the right.
-        while win_end + 1 < todos.len() {
-            let count = win_end - win_start + 1;
-            if items_w + widths[win_end + 1] + (count + 2) <= avail {
-                win_end += 1;
-                items_w += widths[win_end];
-            } else {
-                break;
-            }
-        }
-        // Priority 3: backfill earlier items to the left if room remains.
-        while win_start > 0 {
-            let count = win_end - win_start + 1;
-            if items_w + widths[win_start - 1] + (count + 2) <= avail {
-                win_start -= 1;
-                items_w += widths[win_start];
-            } else {
-                break;
-            }
-        }
+        spans.push(Span::styled(
+            right_hint,
+            Style::default().fg(TEXT_DIM).bg(bar_bg),
+        ));
     }
 
-    let k = win_end - win_start + 1;
-    let num_gaps = k + 1;
-    let free = avail.saturating_sub(items_w);
-    let base = free / num_gaps;
-    let rem = free % num_gaps;
-    let mut gaps = vec![base; num_gaps];
-    let mut order: Vec<usize> = (0..num_gaps).collect();
-    order.sort_by_key(|&i| {
-        let d = (2 * i + 1) as isize - num_gaps as isize;
-        (d.abs(), i)
-    });
-    for &idx in order.iter().take(rem) {
-        gaps[idx] += 1;
-    }
-
-    let mut out: Vec<Span<'static>> = Vec::with_capacity(num_gaps * 2 + 2);
-    out.push(Span::styled(
-        prefix_txt,
-        Style::default()
-            .fg(ACCENT_SOFT)
-            .add_modifier(Modifier::BOLD),
-    ));
-
-    for (pos, idx) in (win_start..=win_end).enumerate() {
-        if gaps[pos] > 0 {
-            out.push(Span::raw(" ".repeat(gaps[pos])));
-        }
-        let max_t = if idx == active_idx {
-            active_max_text
-        } else {
-            ITEM_MAX_TEXT
-        };
-        out.extend(make_pill(idx, max_t).0);
-    }
-
-    if gaps[num_gaps - 1] > 0 {
-        out.push(Span::raw(" ".repeat(gaps[num_gaps - 1])));
-    }
-    out.push(Span::styled(
-        count_txt,
-        Style::default().fg(TEXT_MUTED).bg(SURFACE_TRACE),
-    ));
-    Line::from(out)
+    pad_card_line(spans, width, bar_bg)
 }
 
 /// Truncates any string cleanly to `max_cols` terminal display columns with `…` — never wraps.
@@ -4405,7 +5262,7 @@ mod tests {
     }
 
     #[test]
-    fn sliding_todo_strip_numbers_crosses_out_and_slides_window() {
+    fn reworked_todo_focus_bar_shows_single_active_item_and_dots() {
         let make_items = |labels: &[&str], active: usize| -> Vec<TodoItem> {
             labels
                 .iter()
@@ -4429,57 +5286,58 @@ mod tests {
         let line_width = |line: &Line<'_>| -> usize {
             line.spans.iter().map(|s| s.content.width()).sum()
         };
-        let gap_widths = |line: &Line<'_>| -> Vec<usize> {
-            line.spans
-                .iter()
-                .filter(|s| s.style.bg.is_none() && !s.content.is_empty() && s.content.chars().all(|c| c == ' '))
-                .map(|s| s.content.width())
-                .collect()
-        };
-        let assert_even_gaps = |gaps: &[usize], expected_count: usize| {
-            assert_eq!(gaps.len(), expected_count, "gaps={gaps:?}");
-            let min_g = *gaps.iter().min().unwrap();
-            let max_g = *gaps.iter().max().unwrap();
-            assert!(max_g - min_g <= 1, "gaps uneven: {gaps:?}");
-        };
 
-        // 3 items all fit -> 4 strictly even gaps (`todo:`, p1, p2, p3, `1/3`)
         let labels3 = ["uninstall discord", "install discord", "verify discord"];
-        let l3 = render_bottom_todo_strip(&make_items(&labels3, 1), 82, 0);
-        let t3 = line_text(&l3);
-        assert!(t3.starts_with("todo:"));
-        assert!(t3.ends_with(" 1/3 "));
-        assert_eq!(line_width(&l3), 82);
-        assert!(t3.contains("✓ 1 uninstall discord"));
-        assert!(t3.contains("● 2 install discord"));
-        assert!(t3.contains("○ 3 verify discord"));
-        assert!(l3
-            .spans
+        let wide = render_bottom_todo_strip(&make_items(&labels3, 1), 82, 0);
+        let tw = line_text(&wide);
+        assert_eq!(line_width(&wide), 82);
+        assert!(tw.starts_with(" plan  1/3 "));
+        assert!(tw.contains("● ◉ ○"));
+        assert!(tw.contains("▸ install discord"));
+        assert!(!tw.contains("uninstall discord"));
+        assert!(tw.ends_with(" ^o plan "));
+
+        let narrow = render_bottom_todo_strip(&make_items(&labels3, 1), 38, 0);
+        let tn = line_text(&narrow);
+        assert_eq!(line_width(&narrow), 38);
+        assert!(tn.contains("1/3"));
+        assert!(tn.contains("install discord"));
+
+        let tiny = render_bottom_todo_strip(&make_items(&labels3, 2), 16, 0);
+        assert!(line_width(&tiny) <= 16);
+    }
+
+    #[test]
+    fn diff_line_and_trace_detail_render_cleanly() {
+        let added = render_diff_line(&DiffLine::Added("no_turbo = 1".into()), 40);
+        let a_txt: String = added.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(a_txt.starts_with("+ no_turbo = 1"));
+        assert_eq!(a_txt.width(), 40);
+
+        let removed = render_diff_line(&DiffLine::Removed("no_turbo = 0".into()), 40);
+        let r_txt: String = removed.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(r_txt.starts_with("- no_turbo = 0"));
+
+        let step = StepEntry {
+            kind: StepKind::Check,
+            status: StepStatus::Done,
+            label: "check turbo".into(),
+            detail: Some("1".into()),
+            invocation: Some("cat /sys/devices/system/cpu/intel_pstate/no_turbo".into()),
+            full_output: Some("exit_code: 0\nstdout:\n1\n".into()),
+            started_at: Instant::now(),
+            elapsed_ms: Some(12),
+        };
+        let detail = build_trace_detail_lines(&step, &[], 60);
+        let joined: String = detail
             .iter()
-            .any(|sp| sp.content == "uninstall discord" && sp.style.add_modifier.contains(Modifier::CROSSED_OUT)));
-        assert_even_gaps(&gap_widths(&l3), 4);
-
-        // Tighter width fits only 2 items -> 3 strictly even gaps (`todo:`, p1, p2, `1/3`)
-        let l2 = render_bottom_todo_strip(&make_items(&labels3, 1), 60, 0);
-        let t2 = line_text(&l2);
-        assert_eq!(line_width(&l2), 60);
-        assert!(t2.contains("✓ 1 uninstall discord"));
-        assert!(t2.contains("● 2 install discord"));
-        assert!(!t2.contains("verify discord"));
-        assert_even_gaps(&gap_widths(&l2), 3);
-
-        // Narrow width fits only 1 active item -> 2 strictly even outer gaps
-        let l1 = render_bottom_todo_strip(&make_items(&labels3, 1), 36, 0);
-        let t1 = line_text(&l1);
-        assert_eq!(line_width(&l1), 36);
-        assert!(t1.contains("● 2 install discord"));
-        assert!(!t1.contains("uninstall discord"));
-        assert_even_gaps(&gap_widths(&l1), 2);
-
-        // Tiny terminal degrades cleanly without overflowing width
-        let tiny = render_bottom_todo_strip(&make_items(&labels3, 2), 12, 0);
-        assert!(line_width(&tiny) <= 12);
-        assert!(line_text(&tiny).contains("todo:"));
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("check"));
+        assert!(joined.contains("12ms"));
+        assert!(joined.contains("intel_pstate/no_turbo"));
+        assert!(joined.contains("exit_code: 0"));
     }
 
     #[test]
@@ -4545,7 +5403,7 @@ mod tests {
     #[test]
     fn compute_resize_anchor_stays_monotonic_and_in_bounds() {
         let (a1, h1) = compute_resize_anchor(8, 24);
-        assert_eq!((a1, h1), (6, 18));
+        assert_eq!((a1, h1), (5, 19));
         assert!(a1 + h1 <= 24);
 
         // Zooming in (fewer rows) clamps anchor cleanly so card stays fully visible
@@ -4562,7 +5420,7 @@ mod tests {
 
         // Zooming back out preserves the smaller anchor (never smears downward over stale lines)
         let (a4, h4) = compute_resize_anchor(a3, 30);
-        assert_eq!(h4, 18);
+        assert_eq!(h4, 19);
         assert_eq!(a4, 2);
         assert!(a4 + h4 <= 30);
     }
