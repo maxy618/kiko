@@ -46,3 +46,53 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+
+  build-whisper-cli:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git cmake g++ libvulkan-dev glslc
+
+      - name: Clone whisper.cpp v1.8.3
+        run: git clone --depth 1 --branch v1.8.3 https://github.com/ggml-org/whisper.cpp.git
+
+      - name: Build CPU AVX2+FMA+F16C whisper-cli
+        run: |
+          cmake -S whisper.cpp -B build-cpu \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_AVX=ON \
+            -DGGML_AVX2=ON \
+            -DGGML_FMA=ON \
+            -DGGML_F16C=ON \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_EXAMPLES=ON
+          cmake --build build-cpu --target whisper-cli -j"$(nproc)"
+          strip build-cpu/bin/whisper-cli
+          mkdir -p dist
+          tar -czf dist/whisper-cli-x86_64-linux.tar.gz -C build-cpu/bin whisper-cli
+
+      - name: Build Vulkan + AVX2 whisper-cli
+        run: |
+          cmake -S whisper.cpp -B build-vulkan \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_AVX=ON \
+            -DGGML_AVX2=ON \
+            -DGGML_FMA=ON \
+            -DGGML_F16C=ON \
+            -DGGML_VULKAN=ON \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_EXAMPLES=ON
+          cmake --build build-vulkan --target whisper-cli -j"$(nproc)"
+          strip build-vulkan/bin/whisper-cli
+          tar -czf dist/whisper-cli-x86_64-linux-vulkan.tar.gz -C build-vulkan/bin whisper-cli
+
+      - name: Upload whisper-cli release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

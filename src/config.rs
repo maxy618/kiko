@@ -463,6 +463,38 @@ pub fn format_captured_key(key: &crossterm::event::KeyEvent) -> Option<String> {
     }
 }
 
+fn cyrillic_to_latin_qwerty(c: char) -> char {
+    match c.to_ascii_lowercase() {
+        'й' => 'q',
+        'ц' => 'w',
+        'у' => 'e',
+        'к' => 'r',
+        'е' => 't',
+        'н' => 'y',
+        'г' => 'u',
+        'ш' => 'i',
+        'щ' => 'o',
+        'з' => 'p',
+        'ф' => 'a',
+        'ы' => 's',
+        'в' => 'd',
+        'а' => 'f',
+        'п' => 'g',
+        'р' => 'h',
+        'о' => 'j',
+        'л' => 'k',
+        'д' => 'l',
+        'я' => 'z',
+        'ч' => 'x',
+        'с' => 'c',
+        'м' => 'v',
+        'и' => 'b',
+        'т' => 'n',
+        'ь' => 'm',
+        other => other.to_lowercase().next().unwrap_or(other),
+    }
+}
+
 pub fn matches_hotkey(spec: &str, key: &crossterm::event::KeyEvent) -> bool {
     use crossterm::event::{KeyCode, KeyModifiers};
     let s = spec.trim().to_lowercase();
@@ -470,14 +502,14 @@ pub fn matches_hotkey(spec: &str, key: &crossterm::event::KeyEvent) -> bool {
         if let Some(target) = rest.chars().next() {
             if rest.chars().count() == 1 {
                 return key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&target));
+                    && matches!(key.code, KeyCode::Char(c) if cyrillic_to_latin_qwerty(c).eq_ignore_ascii_case(&target));
             }
         }
     } else if let Some(rest) = s.strip_prefix("alt+") {
         if let Some(target) = rest.chars().next() {
             if rest.chars().count() == 1 {
                 return key.modifiers.contains(KeyModifiers::ALT)
-                    && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&target));
+                    && matches!(key.code, KeyCode::Char(c) if cyrillic_to_latin_qwerty(c).eq_ignore_ascii_case(&target));
             }
         }
     } else if let Some(num_str) = s.strip_prefix('f') {
@@ -666,10 +698,12 @@ mod tests {
         assert_eq!(hotkey_display("f2"), "F2");
 
         let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let ctrl_u_ru = KeyEvent::new(KeyCode::Char('г'), KeyModifiers::CONTROL);
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
         let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
         assert!(matches_hotkey("ctrl+u", &ctrl_u));
+        assert!(matches_hotkey("ctrl+u", &ctrl_u_ru));
         assert!(!matches_hotkey("ctrl+r", &ctrl_u));
         assert!(matches_hotkey("f2", &f2));
         assert!(matches_hotkey("alt+v", &alt_v));

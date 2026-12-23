@@ -7,8 +7,8 @@ use crate::agent::guard::ImpactLevel;
 use crate::config::{format_captured_key, hotkey_badge, matches_hotkey, VoiceConfig, VoiceModelSize};
 use crate::llm::models::ModelOption;
 use crate::voice::{
-    ensure_voice_ready, is_voice_ready, render_equalizer_bars, transcribe_wav, AudioRecorder,
-    DownloadProgress,
+    active_engine_path, ensure_voice_ready, is_voice_ready, render_waveform_spans, transcribe_wav,
+    AudioRecorder, DownloadProgress,
 };
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
@@ -397,6 +397,8 @@ pub struct KikoUi {
     tick: usize,
     selection_age: usize,
     trace_age: usize,
+    trace_scroll: Option<usize>,
+    trace_max_scroll: usize,
     scroll_glow: usize,
     followup_max_scroll: usize,
     anim_seed: usize,
@@ -462,6 +464,8 @@ impl KikoUi {
             tick: 0,
             selection_age: 0,
             trace_age: 0,
+            trace_scroll: None,
+            trace_max_scroll: 0,
             scroll_glow: 0,
             followup_max_scroll: 0,
             anim_seed: initial_seed(),
@@ -882,6 +886,72 @@ impl KikoUi {
         }
     }
 
+    fn toggle_trace(&mut self) {
+        self.expanded_thinking = !self.expanded_thinking;
+        if self.expanded_thinking {
+            self.trace_age = 0;
+            self.trace_scroll = None;
+        }
+    }
+
+    fn handle_trace_scroll_key(&mut self, key: &KeyEvent) -> bool {
+        if !self.expanded_thinking {
+            return false;
+        }
+        let max = self.trace_max_scroll;
+        let cur = self.trace_scroll.unwrap_or(max).min(max);
+        let apply = |next: usize| -> Option<usize> {
+            if max == 0 || next >= max {
+                None
+            } else {
+                Some(next)
+            }
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.trace_scroll = apply(cur.saturating_sub(1));
+                self.scroll_glow = 14;
+                self.trace_age = 0;
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.trace_scroll = apply((cur + 1).min(max));
+                self.scroll_glow = 14;
+                self.trace_age = 0;
+                true
+            }
+            KeyCode::PageUp => {
+                self.trace_scroll = apply(cur.saturating_sub(5));
+                self.scroll_glow = 14;
+                self.trace_age = 0;
+                true
+            }
+            KeyCode::PageDown => {
+                self.trace_scroll = apply((cur + 5).min(max));
+                self.scroll_glow = 14;
+                self.trace_age = 0;
+                true
+            }
+            KeyCode::Home => {
+                self.trace_scroll = if max > 0 { Some(0) } else { None };
+                self.scroll_glow = 14;
+                self.trace_age = 0;
+                true
+            }
+            KeyCode::End => {
+                self.trace_scroll = None;
+                self.scroll_glow = 14;
+                self.trace_age = 0;
+                true
+            }
+            KeyCode::Esc => {
+                self.expanded_thinking = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub async fn run_with_spinner<F, T>(
         &mut self,
         mood: MascotMood,
@@ -918,14 +988,14 @@ impl KikoUi {
                                 return Err(UiError::Cancelled);
                             }
                             if is_toggle_trace(&key) {
-                                self.expanded_thinking = !self.expanded_thinking;
-                                if self.expanded_thinking {
-                                    self.trace_age = 0;
-                                }
+                                self.toggle_trace();
+                            } else if self.expanded_thinking {
+                                let _ = self.handle_trace_scroll_key(&key);
                             }
                         }
                     }
                     self.tick = self.tick.wrapping_add(1);
+                    self.scroll_glow = self.scroll_glow.saturating_sub(1);
                     if self.expanded_thinking {
                         self.trace_age = self.trace_age.saturating_add(1);
                     }
@@ -947,14 +1017,14 @@ impl KikoUi {
                         return Err(UiError::Cancelled);
                     }
                     if is_toggle_trace(&key) {
-                        self.expanded_thinking = !self.expanded_thinking;
-                        if self.expanded_thinking {
-                            self.trace_age = 0;
-                        }
+                        self.toggle_trace();
+                    } else if self.expanded_thinking {
+                        let _ = self.handle_trace_scroll_key(&key);
                     }
                 }
             }
             self.tick = self.tick.wrapping_add(1);
+            self.scroll_glow = self.scroll_glow.saturating_sub(1);
             if self.expanded_thinking {
                 self.trace_age = self.trace_age.saturating_add(1);
             }
@@ -1042,6 +1112,7 @@ impl KikoUi {
             let Some(ev) = poll_event_wait(TICK_MS) else {
                 self.tick = self.tick.wrapping_add(1);
                 self.selection_age = self.selection_age.saturating_add(1);
+                self.scroll_glow = self.scroll_glow.saturating_sub(1);
                 if self.expanded_thinking {
                     self.trace_age = self.trace_age.saturating_add(1);
                 }
@@ -1076,10 +1147,11 @@ impl KikoUi {
                 return Err(UiError::Cancelled);
             }
             if is_toggle_trace(&key) {
-                self.expanded_thinking = !self.expanded_thinking;
-                if self.expanded_thinking {
-                    self.trace_age = 0;
-                }
+                self.toggle_trace();
+                let _ = self.render();
+                continue;
+            }
+            if self.expanded_thinking && self.handle_trace_scroll_key(&key) {
                 let _ = self.render();
                 continue;
             }
@@ -1401,6 +1473,7 @@ impl KikoUi {
             let Some(ev) = poll_event_wait(TICK_MS) else {
                 self.tick = self.tick.wrapping_add(1);
                 self.selection_age = self.selection_age.saturating_add(1);
+                self.scroll_glow = self.scroll_glow.saturating_sub(1);
                 if self.expanded_thinking {
                     self.trace_age = self.trace_age.saturating_add(1);
                 }
@@ -1435,10 +1508,11 @@ impl KikoUi {
                 return Err(UiError::Cancelled);
             }
             if is_toggle_trace(&key) {
-                self.expanded_thinking = !self.expanded_thinking;
-                if self.expanded_thinking {
-                    self.trace_age = 0;
-                }
+                self.toggle_trace();
+                let _ = self.render();
+                continue;
+            }
+            if self.expanded_thinking && self.handle_trace_scroll_key(&key) {
                 let _ = self.render();
                 continue;
             }
@@ -1571,10 +1645,11 @@ impl KikoUi {
                 return Ok(None);
             }
             if is_toggle_trace(&key) {
-                self.expanded_thinking = !self.expanded_thinking;
-                if self.expanded_thinking {
-                    self.trace_age = 0;
-                }
+                self.toggle_trace();
+                let _ = self.render();
+                continue;
+            }
+            if self.expanded_thinking && self.handle_trace_scroll_key(&key) {
                 let _ = self.render();
                 continue;
             }
@@ -1931,7 +2006,7 @@ impl KikoUi {
                         self.cancel_and_restore();
                         return Err(UiError::Cancelled);
                     }
-                    if key.code == KeyCode::Esc {
+                    if key.code == KeyCode::Esc || matches_hotkey(&v_hotkey, &key) {
                         if let Some(r) = active_rec.take() {
                             r.cancel();
                         }
@@ -1940,7 +2015,7 @@ impl KikoUi {
                         self.render()?;
                         return Ok(None);
                     }
-                    if key.code == KeyCode::Enter || matches_hotkey(&v_hotkey, &key) {
+                    if key.code == KeyCode::Enter {
                         if let Some(r) = active_rec.take() {
                             match r.stop_and_write_wav() {
                                 Ok((p, _)) => break p,
@@ -1959,11 +2034,7 @@ impl KikoUi {
             self.tick = self.tick.wrapping_add(1);
         };
 
-        let eng = if crate::voice::engine_path().is_file() {
-            Some(crate::voice::engine_path())
-        } else {
-            None
-        };
+        let eng = active_engine_path();
         let mdl = crate::voice::model_path(model_size);
         let task =
             tokio::spawn(async move { transcribe_wav(eng.as_deref(), &mdl, &wav_path).await });
@@ -2068,6 +2139,7 @@ impl KikoUi {
         };
         let mut captured_area = None;
         let mut captured_max_scroll: usize = 0;
+        let mut captured_trace_max_scroll: usize = 0;
         let distro = self.distro_tag.clone();
         let model = self.model_tag.clone();
         let session_title = self.session_title.clone();
@@ -2077,6 +2149,7 @@ impl KikoUi {
         let tick = self.tick;
         let sel_age = self.selection_age;
         let trace_age = self.trace_age;
+        let trace_scroll = self.trace_scroll;
         let scroll_glow = self.scroll_glow;
         let seed = self.anim_seed;
         let steps = self.steps.clone();
@@ -2257,7 +2330,7 @@ impl KikoUi {
             } else {
                 (middle_chunk, None, None)
             };
-            let mut followup_scrollbar: Option<(usize, usize, usize, bool)> = None;
+            let mut active_scrollbar: Option<(usize, usize, usize, usize, bool)> = None;
 
             let left_w = body_chunk.width as usize;
             let body_h = body_chunk.height as usize;
@@ -2281,19 +2354,29 @@ impl KikoUi {
             //   State C: chronological compact step stream fills all body_h rows (oldest scrolls off top)
             let has_trace = !steps.is_empty();
             let footer_line = if expanded {
-                let start = steps.len().saturating_sub(body_h);
-                let visible_slice = &steps[start..];
-                let last_idx = visible_slice.len().saturating_sub(1);
-                for (i, step) in visible_slice.iter().enumerate() {
+                let max_scroll = steps.len().saturating_sub(body_h);
+                captured_trace_max_scroll = max_scroll;
+                let start = trace_scroll.unwrap_or(max_scroll).min(max_scroll);
+                let end = (start + body_h).min(steps.len());
+                let trace_w = left_w
+                    .saturating_sub(1 + usize::from(gutter_area.is_none()))
+                    .max(10);
+                let last_step_idx = steps.len().saturating_sub(1);
+                for (i, step) in steps[start..end].iter().enumerate() {
                     lines.push(render_expanded_trace_row(
                         step,
-                        left_w,
+                        trace_w,
                         spinner,
                         trace_age,
-                        i == last_idx,
+                        start + i == last_step_idx,
                     ));
                 }
-                render_keycap_footer(&[("^o", "back"), ("^c", "exit")], footer_w)
+                if steps.len() > body_h {
+                    active_scrollbar = Some((body_h, steps.len(), body_h, start, false));
+                    render_keycap_footer(&[("↑↓", "scroll"), ("^o", "back"), ("^c", "exit")], footer_w)
+                } else {
+                    render_keycap_footer(&[("^o", "back"), ("^c", "exit")], footer_w)
+                }
             } else if !panel_is_interactive {
                 let visible: Vec<&StepEntry> = steps
                     .iter()
@@ -2885,7 +2968,7 @@ impl KikoUi {
                             }
                         }
                         if overflow {
-                            followup_scrollbar = Some((take_n, wrapped.len(), start, false));
+                            active_scrollbar = Some((take_n, wrapped.len(), take_n, start, false));
                         }
                         if let Some(tip) = show_tip {
                             let clean_tip = tip.trim().replace('`', "");
@@ -3014,8 +3097,8 @@ impl KikoUi {
                             render_keycap_footer(&[("esc", "cancel"), ("^c", "exit")], footer_w)
                         }
                         VoiceUiStage::Recording { elapsed_secs, bars } => {
-                            let dot = if (tick / 4) % 2 == 0 { "●" } else { "○" };
-                            let eq = render_equalizer_bars(bars, tick);
+                            let dot = if (tick / 5) % 2 == 0 { "●" } else { "○" };
+                            let dots = ".".repeat((tick / 6) % 4);
                             let time_str = format!("{}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
                             lines.push(pad_card_line(
                                 vec![
@@ -3024,23 +3107,18 @@ impl KikoUi {
                                         format!(" {dot} rec {time_str} "),
                                         Style::default().fg(Color::Rgb(255, 241, 242)).bg(rose_pill_bg).add_modifier(Modifier::BOLD),
                                     ),
-                                    Span::styled("  speak now", Style::default().fg(TEXT_MUTED).bg(rose_bg)),
+                                    Span::styled(format!("  listening{dots:<3}"), Style::default().fg(TEXT_MUTED).bg(rose_bg)),
                                 ],
                                 left_w,
                                 rose_bg,
                             ));
                             if lines.len() < body_h {
-                                lines.push(pad_card_line(
-                                    vec![
-                                        Span::styled("▌ ", Style::default().fg(rose).bg(rose_bg)),
-                                        Span::styled(eq, Style::default().fg(rose).bg(rose_bg).add_modifier(Modifier::BOLD)),
-                                    ],
-                                    left_w,
-                                    rose_bg,
-                                ));
+                                let mut wf_spans = vec![Span::styled("▌ ", Style::default().fg(rose).bg(rose_bg))];
+                                wf_spans.extend(render_waveform_spans(bars, tick, Some(rose_bg)));
+                                lines.push(pad_card_line(wf_spans, left_w, rose_bg));
                             }
                             render_keycap_footer(
-                                &[("⏎", "stop"), (voice_badge.as_str(), "stop"), ("esc", "cancel")],
+                                &[("⏎", "transcribe"), ("esc", "cancel"), (voice_badge.as_str(), "cancel")],
                                 footer_w,
                             )
                         }
@@ -3111,58 +3189,57 @@ impl KikoUi {
             }
             frame.render_widget(Paragraph::new(footer_line), footer_chunk);
 
-            // Proportional 1-col scrollbar in the gutter between text and mascot (or right edge on narrow screens).
-            if let Some((track_h, total_lines, scroll_pos, err_mode)) = followup_scrollbar {
-                if let Some((thumb_top, thumb_len)) =
-                    compute_scrollbar(track_h, total_lines, track_h, scroll_pos)
-                {
+            // Proportional 1-col scrollbar with top ▲ / bottom ▼ arrows on the right edge of the text column.
+            if let Some((track_h, total_lines, visible_lines, scroll_pos, err_mode)) =
+                active_scrollbar
+            {
+                let sb_h = track_h.min(body_chunk.height as usize);
+                if let Some(sb_lines) = render_scrollbar_lines(
+                    sb_h,
+                    total_lines,
+                    visible_lines,
+                    scroll_pos,
+                    err_mode,
+                    scroll_glow > 0,
+                ) {
                     let sb_rect = match gutter_area {
                         Some(g) => Rect {
                             x: g.x,
                             y: body_chunk.y,
                             width: 1,
-                            height: track_h.min(body_chunk.height as usize) as u16,
+                            height: sb_h as u16,
                         },
                         None => Rect {
                             x: body_chunk.x + body_chunk.width.saturating_sub(1),
                             y: body_chunk.y,
                             width: 1,
-                            height: track_h.min(body_chunk.height as usize) as u16,
+                            height: sb_h as u16,
                         },
                     };
-                    let active_col = if err_mode { RED } else { ACCENT };
-                    let idle_col = if err_mode {
-                        Color::Rgb(168, 72, 72)
-                    } else {
-                        Color::Rgb(118, 102, 166)
-                    };
-                    let thumb_style = if scroll_glow > 0 {
-                        Style::default().fg(active_col).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(idle_col)
-                    };
-                    let track_style = Style::default().fg(DIVIDER_COLOR);
-                    let sb_lines: Vec<Line<'static>> = (0..sb_rect.height as usize)
-                        .map(|r| {
-                            if r >= thumb_top && r < thumb_top + thumb_len {
-                                Line::from(Span::styled("┃", thumb_style))
-                            } else {
-                                Line::from(Span::styled("│", track_style))
-                            }
-                        })
-                        .collect();
                     frame.render_widget(Paragraph::new(sb_lines), sb_rect);
                 }
             }
 
             // Centered mini-buddy + shimmering synonym hugging right edge inside the rounded frame
             if let Some(m_area) = mascot_area {
+                let active_mood = matches!(
+                    mood,
+                    MascotMood::Thinking
+                        | MascotMood::Planning
+                        | MascotMood::Searching
+                        | MascotMood::Working
+                );
+                let mascot_seed = if active_mood {
+                    seed.wrapping_add(steps.len().wrapping_mul(17))
+                } else {
+                    seed
+                };
                 let top_pad = m_area.height.saturating_sub(MASCOT_HEIGHT) / 2;
                 let mut m_lines: Vec<Line<'static>> = Vec::with_capacity(m_area.height as usize);
                 for r in 0..top_pad as usize {
                     m_lines.push(render_buddy_margin_stars(r, m_area.width as usize, tick, seed, mood));
                 }
-                m_lines.extend(render_mascot_lines(mood, tick, seed));
+                m_lines.extend(render_mascot_lines(mood, tick, mascot_seed));
                 let mut r_idx = (top_pad + MASCOT_HEIGHT) as usize;
                 while m_lines.len() < m_area.height as usize {
                     m_lines.push(render_buddy_margin_stars(r_idx, m_area.width as usize, tick, seed, mood));
@@ -3183,6 +3260,7 @@ impl KikoUi {
             self.last_area = Some(a);
         }
         self.followup_max_scroll = captured_max_scroll;
+        self.trace_max_scroll = captured_trace_max_scroll;
         Ok(())
     }
 }
@@ -3217,6 +3295,76 @@ pub fn compute_scrollbar(
     let travel = track_h - thumb_len;
     let thumb_top = (clamped * travel + max_scroll / 2) / max_scroll;
     Some((thumb_top.min(travel), thumb_len))
+}
+
+/// Renders a 1-col vertical proportional scrollbar with `▲` top and `▼` bottom arrows when `height >= 4`.
+pub fn render_scrollbar_lines(
+    height: usize,
+    total_lines: usize,
+    visible_lines: usize,
+    scroll_pos: usize,
+    err_mode: bool,
+    glowing: bool,
+) -> Option<Vec<Line<'static>>> {
+    if height == 0 || total_lines <= visible_lines {
+        return None;
+    }
+    let max_scroll = total_lines - visible_lines;
+    let clamped = scroll_pos.min(max_scroll);
+    let can_up = clamped > 0;
+    let can_down = clamped < max_scroll;
+
+    let active_col = if err_mode { RED } else { ACCENT };
+    let idle_col = if err_mode {
+        Color::Rgb(168, 72, 72)
+    } else {
+        Color::Rgb(118, 102, 166)
+    };
+    let thumb_style = if glowing {
+        Style::default().fg(active_col).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(idle_col)
+    };
+    let track_style = Style::default().fg(DIVIDER_COLOR);
+    let arrow_style = |enabled: bool| {
+        if !enabled {
+            Style::default().fg(DIVIDER_COLOR)
+        } else if glowing {
+            Style::default().fg(active_col).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT_MUTED)
+        }
+    };
+
+    if height >= 4 {
+        let inner_h = height - 2;
+        let (thumb_top, thumb_len) =
+            compute_scrollbar(inner_h, total_lines, visible_lines, clamped)?;
+        let mut out = Vec::with_capacity(height);
+        out.push(Line::from(Span::styled("▲", arrow_style(can_up))));
+        for r in 0..inner_h {
+            if r >= thumb_top && r < thumb_top + thumb_len {
+                out.push(Line::from(Span::styled("┃", thumb_style)));
+            } else {
+                out.push(Line::from(Span::styled("│", track_style)));
+            }
+        }
+        out.push(Line::from(Span::styled("▼", arrow_style(can_down))));
+        Some(out)
+    } else {
+        let (thumb_top, thumb_len) =
+            compute_scrollbar(height, total_lines, visible_lines, clamped)?;
+        let out = (0..height)
+            .map(|r| {
+                if r >= thumb_top && r < thumb_top + thumb_len {
+                    Line::from(Span::styled("┃", thumb_style))
+                } else {
+                    Line::from(Span::styled("│", track_style))
+                }
+            })
+            .collect();
+        Some(out)
+    }
 }
 
 /// Renders a sleek cycling random-character placeholder while waiting for the LLM's turn-1 title.
@@ -3937,9 +4085,9 @@ fn pad_card_line(mut spans: Vec<Span<'static>>, width: usize, bg: Color) -> Line
     Line::from(spans)
 }
 
-/// Single-line full-width Todo strip: `todo: <smooth scrolling pills>   done/total`.
-/// Zero separator lines above it; active item pops bright while completed ones stay crossed out.
-fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Line<'static> {
+/// Single-line full-width Todo strip with strictly equal spacing (`space-evenly`) across
+/// `todo:`, each visible numbered pill, and `done/total`.
+fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, _tick: usize) -> Line<'static> {
     if todos.is_empty() || width == 0 {
         return Line::default();
     }
@@ -3961,9 +4109,9 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
     let count_txt = format!(" {done_count}/{} ", todos.len());
     let prefix_w = prefix_txt.width();
     let count_w = count_txt.width();
-    let mid_w = width.saturating_sub(prefix_w + 1 + 1 + count_w);
+    let avail = width.saturating_sub(prefix_w + count_w);
 
-    if mid_w < 6 {
+    if avail < 8 {
         let compact = fit_single_line(&format!("{prefix_txt} {done_count}/{}", todos.len()), width);
         return Line::from(Span::styled(
             compact,
@@ -3973,172 +4121,152 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
         ));
     }
 
-    let win_start = active_idx.saturating_sub(1);
-    let mut raw_spans: Vec<Span<'static>> = Vec::new();
-    for idx in win_start..todos.len() {
-        if idx > win_start {
-            raw_spans.push(Span::raw(" "));
-        }
+    let make_pill = |idx: usize, max_text: usize| -> (Vec<Span<'static>>, usize) {
         let item = &todos[idx];
         let num = idx + 1;
-        let short_txt = fit_single_line(&item.text, ITEM_MAX_TEXT);
-        match item.status {
-            TodoStatus::Done => {
-                raw_spans.push(Span::styled(
+        let short_txt = fit_single_line(&item.text, max_text);
+        let spans = match item.status {
+            TodoStatus::Done => vec![
+                Span::styled(
                     format!(" ✓ {num} "),
                     Style::default().fg(TEXT_DIM).bg(SURFACE_TRACE),
-                ));
-                raw_spans.push(Span::styled(
+                ),
+                Span::styled(
                     short_txt,
                     Style::default()
                         .fg(TEXT_DIM)
                         .bg(SURFACE_TRACE)
                         .add_modifier(Modifier::CROSSED_OUT),
-                ));
-                raw_spans.push(Span::styled(" ", Style::default().bg(SURFACE_TRACE)));
-            }
-            TodoStatus::Skipped => {
-                raw_spans.push(Span::styled(
+                ),
+                Span::styled(" ", Style::default().bg(SURFACE_TRACE)),
+            ],
+            TodoStatus::Skipped => vec![
+                Span::styled(
                     format!(" - {num} "),
                     Style::default().fg(skipped_fg).bg(SURFACE_TRACE),
-                ));
-                raw_spans.push(Span::styled(
+                ),
+                Span::styled(
                     short_txt,
                     Style::default()
                         .fg(skipped_fg)
                         .bg(SURFACE_TRACE)
                         .add_modifier(Modifier::CROSSED_OUT),
-                ));
-                raw_spans.push(Span::styled(" ", Style::default().bg(SURFACE_TRACE)));
-            }
-            TodoStatus::InProgress => {
-                raw_spans.push(Span::styled(
+                ),
+                Span::styled(" ", Style::default().bg(SURFACE_TRACE)),
+            ],
+            TodoStatus::InProgress => vec![
+                Span::styled(
                     " ● ".to_string(),
                     Style::default()
                         .fg(ACCENT)
                         .bg(SURFACE_ACTIVE)
                         .add_modifier(Modifier::BOLD),
-                ));
-                raw_spans.push(Span::styled(
+                ),
+                Span::styled(
                     format!("{num} "),
                     Style::default()
                         .fg(ACCENT_SOFT)
                         .bg(SURFACE_ACTIVE)
                         .add_modifier(Modifier::BOLD),
-                ));
-                raw_spans.push(Span::styled(
+                ),
+                Span::styled(
                     format!("{short_txt} "),
                     Style::default()
                         .fg(TEXT_BRIGHT)
                         .bg(SURFACE_ACTIVE)
                         .add_modifier(Modifier::BOLD),
-                ));
-            }
-            TodoStatus::Pending => {
-                raw_spans.push(Span::styled(
-                    format!(" ○ {num} {short_txt} "),
-                    Style::default().fg(pending_fg).bg(SURFACE_CARD),
-                ));
-            }
-        }
-    }
+                ),
+            ],
+            TodoStatus::Pending => vec![Span::styled(
+                format!(" ○ {num} {short_txt} "),
+                Style::default().fg(pending_fg).bg(SURFACE_CARD),
+            )],
+        };
+        let w: usize = spans.iter().map(|s| s.content.width()).sum();
+        (spans, w)
+    };
 
-    let mut cells: Vec<(char, Style, usize)> = Vec::new();
-    let mut strip_w = 0usize;
-    for sp in &raw_spans {
-        for ch in sp.content.chars() {
-            let cw = ch.width().unwrap_or(1);
-            if cw == 0 {
-                continue;
-            }
-            cells.push((ch, sp.style, cw));
-            strip_w += cw;
-        }
-    }
+    let widths: Vec<usize> = (0..todos.len()).map(|i| make_pill(i, ITEM_MAX_TEXT).1).collect();
 
-    let mut out: Vec<Span<'static>> = vec![
-        Span::styled(
-            prefix_txt,
-            Style::default()
-                .fg(ACCENT_SOFT)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-    ];
+    // Select largest contiguous window containing `active_idx` where every gap has >= 1 space.
+    let mut win_start = active_idx;
+    let mut win_end = active_idx;
+    let mut items_w = widths[active_idx];
+    let mut active_max_text = ITEM_MAX_TEXT;
 
-    if strip_w <= mid_w {
-        out.extend(raw_spans);
-        let pad = mid_w - strip_w;
-        if pad > 0 {
-            out.push(Span::raw(" ".repeat(pad)));
-        }
+    if items_w + 2 > avail {
+        let num_w = (active_idx + 1).to_string().len();
+        active_max_text = avail.saturating_sub(2 + 5 + num_w);
+        items_w = make_pill(active_idx, active_max_text).1;
     } else {
-        for _ in 0..3 {
-            cells.push((' ', Style::default(), 1));
+        // Priority 1: keep just-finished item on the left when it fits with equal gaps.
+        if active_idx > 0 {
+            let count = win_end - win_start + 1;
+            if items_w + widths[active_idx - 1] + (count + 2) <= avail {
+                win_start = active_idx - 1;
+                items_w += widths[win_start];
+            }
         }
-        let loop_len = strip_w + 3;
-        let cycle = 14 + loop_len;
-        let pos = (tick / 2) % cycle;
-        let offset = pos.saturating_sub(14);
-
-        // Locate starting cell corresponding to column `offset`
-        let mut col = 0usize;
-        let mut cell_idx = 0usize;
-        let mut skip_lead_pad = 0usize;
-        for (i, &(_, _, cw)) in cells.iter().enumerate() {
-            if col + cw > offset {
-                cell_idx = i;
-                if col < offset {
-                    skip_lead_pad = col + cw - offset;
-                }
+        // Priority 2: fill upcoming items to the right.
+        while win_end + 1 < todos.len() {
+            let count = win_end - win_start + 1;
+            if items_w + widths[win_end + 1] + (count + 2) <= avail {
+                win_end += 1;
+                items_w += widths[win_end];
+            } else {
                 break;
             }
-            col += cw;
         }
-
-        let mut emitted_w = 0usize;
-        let mut cur_style: Option<Style> = None;
-        let mut cur_buf = String::new();
-        let mut push_ch = |ch: char, st: Style| {
-            if cur_style == Some(st) {
-                cur_buf.push(ch);
+        // Priority 3: backfill earlier items to the left if room remains.
+        while win_start > 0 {
+            let count = win_end - win_start + 1;
+            if items_w + widths[win_start - 1] + (count + 2) <= avail {
+                win_start -= 1;
+                items_w += widths[win_start];
             } else {
-                if let Some(prev) = cur_style.take() {
-                    if !cur_buf.is_empty() {
-                        out.push(Span::styled(std::mem::take(&mut cur_buf), prev));
-                    }
-                }
-                cur_style = Some(st);
-                cur_buf.push(ch);
-            }
-        };
-
-        if skip_lead_pad > 0 {
-            for _ in 0..skip_lead_pad.min(mid_w) {
-                push_ch(' ', Style::default());
-                emitted_w += 1;
-            }
-            cell_idx = (cell_idx + 1) % cells.len();
-        }
-        while emitted_w < mid_w {
-            let (ch, st, cw) = cells[cell_idx];
-            if emitted_w + cw > mid_w {
-                push_ch(' ', Style::default());
-                emitted_w += 1;
-            } else {
-                push_ch(ch, st);
-                emitted_w += cw;
-            }
-            cell_idx = (cell_idx + 1) % cells.len();
-        }
-        if let Some(prev) = cur_style.take() {
-            if !cur_buf.is_empty() {
-                out.push(Span::styled(cur_buf, prev));
+                break;
             }
         }
     }
 
-    out.push(Span::raw(" "));
+    let k = win_end - win_start + 1;
+    let num_gaps = k + 1;
+    let free = avail.saturating_sub(items_w);
+    let base = free / num_gaps;
+    let rem = free % num_gaps;
+    let mut gaps = vec![base; num_gaps];
+    let mut order: Vec<usize> = (0..num_gaps).collect();
+    order.sort_by_key(|&i| {
+        let d = (2 * i + 1) as isize - num_gaps as isize;
+        (d.abs(), i)
+    });
+    for &idx in order.iter().take(rem) {
+        gaps[idx] += 1;
+    }
+
+    let mut out: Vec<Span<'static>> = Vec::with_capacity(num_gaps * 2 + 2);
+    out.push(Span::styled(
+        prefix_txt,
+        Style::default()
+            .fg(ACCENT_SOFT)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    for (pos, idx) in (win_start..=win_end).enumerate() {
+        if gaps[pos] > 0 {
+            out.push(Span::raw(" ".repeat(gaps[pos])));
+        }
+        let max_t = if idx == active_idx {
+            active_max_text
+        } else {
+            ITEM_MAX_TEXT
+        };
+        out.extend(make_pill(idx, max_t).0);
+    }
+
+    if gaps[num_gaps - 1] > 0 {
+        out.push(Span::raw(" ".repeat(gaps[num_gaps - 1])));
+    }
     out.push(Span::styled(
         count_txt,
         Style::default().fg(TEXT_MUTED).bg(SURFACE_TRACE),
@@ -4278,8 +4406,7 @@ mod tests {
 
     #[test]
     fn sliding_todo_strip_numbers_crosses_out_and_slides_window() {
-        let labels = ["Audit", "Search", "Method", "Config", "Service", "Verify"];
-        let make_state = |active: usize| -> Vec<TodoItem> {
+        let make_items = |labels: &[&str], active: usize| -> Vec<TodoItem> {
             labels
                 .iter()
                 .enumerate()
@@ -4302,41 +4429,55 @@ mod tests {
         let line_width = |line: &Line<'_>| -> usize {
             line.spans.iter().map(|s| s.content.width()).sum()
         };
+        let gap_widths = |line: &Line<'_>| -> Vec<usize> {
+            line.spans
+                .iter()
+                .filter(|s| s.style.bg.is_none() && !s.content.is_empty() && s.content.chars().all(|c| c == ' '))
+                .map(|s| s.content.width())
+                .collect()
+        };
+        let assert_even_gaps = |gaps: &[usize], expected_count: usize| {
+            assert_eq!(gaps.len(), expected_count, "gaps={gaps:?}");
+            let min_g = *gaps.iter().min().unwrap();
+            let max_g = *gaps.iter().max().unwrap();
+            assert!(max_g - min_g <= 1, "gaps uneven: {gaps:?}");
+        };
 
-        // Normal full-width bar: `todo:` left, pills middle, `done/total` flush right
-        let l1 = render_bottom_todo_strip(&make_state(1), 80, 0);
-        let t1 = line_text(&l1);
-        assert!(t1.starts_with("todo: "));
-        assert!(t1.ends_with(" 1/6 "));
-        assert_eq!(line_width(&l1), 80);
-        assert!(t1.contains("✓ 1 Audit"));
-        assert!(t1.contains("● 2 Search"));
-        assert!(l1
+        // 3 items all fit -> 4 strictly even gaps (`todo:`, p1, p2, p3, `1/3`)
+        let labels3 = ["uninstall discord", "install discord", "verify discord"];
+        let l3 = render_bottom_todo_strip(&make_items(&labels3, 1), 82, 0);
+        let t3 = line_text(&l3);
+        assert!(t3.starts_with("todo:"));
+        assert!(t3.ends_with(" 1/3 "));
+        assert_eq!(line_width(&l3), 82);
+        assert!(t3.contains("✓ 1 uninstall discord"));
+        assert!(t3.contains("● 2 install discord"));
+        assert!(t3.contains("○ 3 verify discord"));
+        assert!(l3
             .spans
             .iter()
-            .any(|sp| sp.content == "Audit" && sp.style.add_modifier.contains(Modifier::CROSSED_OUT)));
+            .any(|sp| sp.content == "uninstall discord" && sp.style.add_modifier.contains(Modifier::CROSSED_OUT)));
+        assert_even_gaps(&gap_widths(&l3), 4);
 
-        // Overflowing window scrolls smoothly across ticks after initial pause
-        let narrow_t0 = render_bottom_todo_strip(&make_state(1), 36, 0);
-        let narrow_t40 = render_bottom_todo_strip(&make_state(1), 36, 40);
-        assert_eq!(line_width(&narrow_t0), 36);
-        assert_eq!(line_width(&narrow_t40), 36);
-        assert!(line_text(&narrow_t0).starts_with("todo: "));
-        assert!(line_text(&narrow_t0).ends_with(" 1/6 "));
-        assert_ne!(line_text(&narrow_t0), line_text(&narrow_t40));
+        // Tighter width fits only 2 items -> 3 strictly even gaps (`todo:`, p1, p2, `1/3`)
+        let l2 = render_bottom_todo_strip(&make_items(&labels3, 1), 60, 0);
+        let t2 = line_text(&l2);
+        assert_eq!(line_width(&l2), 60);
+        assert!(t2.contains("✓ 1 uninstall discord"));
+        assert!(t2.contains("● 2 install discord"));
+        assert!(!t2.contains("verify discord"));
+        assert_even_gaps(&gap_widths(&l2), 3);
 
-        // Wide screen fits all items from active-1..end with exact padding
-        let wide = render_bottom_todo_strip(&make_state(2), 95, 0);
-        let wt = line_text(&wide);
-        assert_eq!(line_width(&wide), 95);
-        assert!(wt.starts_with("todo: "));
-        assert!(wt.ends_with(" 2/6 "));
-        assert!(wt.contains("✓ 2 Search"));
-        assert!(wt.contains("● 3 Method"));
-        assert!(wt.contains("○ 6 Verify"));
+        // Narrow width fits only 1 active item -> 2 strictly even outer gaps
+        let l1 = render_bottom_todo_strip(&make_items(&labels3, 1), 36, 0);
+        let t1 = line_text(&l1);
+        assert_eq!(line_width(&l1), 36);
+        assert!(t1.contains("● 2 install discord"));
+        assert!(!t1.contains("uninstall discord"));
+        assert_even_gaps(&gap_widths(&l1), 2);
 
         // Tiny terminal degrades cleanly without overflowing width
-        let tiny = render_bottom_todo_strip(&make_state(2), 12, 0);
+        let tiny = render_bottom_todo_strip(&make_items(&labels3, 2), 12, 0);
         assert!(line_width(&tiny) <= 12);
         assert!(line_text(&tiny).contains("todo:"));
     }
@@ -4463,5 +4604,38 @@ mod tests {
         assert_eq!(compute_scrollbar(8, 16, 8, 4), Some((2, 4)));
         assert_eq!(compute_scrollbar(8, 16, 8, 8), Some((4, 4)));
         assert_eq!(compute_scrollbar(8, 16, 8, 99), Some((4, 4)));
+    }
+
+    #[test]
+    fn scrollbar_renders_arrows_and_proportional_thumb() {
+        assert!(render_scrollbar_lines(10, 10, 10, 0, false, false).is_none());
+
+        fn glyph<'a>(l: &'a Line<'_>) -> &'a str {
+            l.spans[0].content.as_ref()
+        }
+        let fg = |l: &Line<'_>| l.spans[0].style.fg;
+
+        // Top: ▲ dimmed, ▼ enabled
+        let top = render_scrollbar_lines(10, 30, 10, 0, false, false).unwrap();
+        assert_eq!(top.len(), 10);
+        assert_eq!(glyph(&top[0]), "▲");
+        assert_eq!(glyph(&top[9]), "▼");
+        assert_eq!(fg(&top[0]), Some(DIVIDER_COLOR));
+        assert_eq!(fg(&top[9]), Some(TEXT_MUTED));
+        assert!(top[1..9].iter().any(|l| glyph(l) == "┃"));
+        assert!(top[1..9].iter().any(|l| glyph(l) == "│"));
+
+        // Middle: both arrows enabled and thumb centered inside 8-row inner track
+        let mid = render_scrollbar_lines(10, 30, 10, 10, false, true).unwrap();
+        assert_eq!(fg(&mid[0]), Some(ACCENT));
+        assert_eq!(fg(&mid[9]), Some(ACCENT));
+        let thumbs: Vec<usize> = (1..9).filter(|&i| glyph(&mid[i]) == "┃").collect();
+        assert!(!thumbs.is_empty());
+        assert_eq!(thumbs[0], 4);
+
+        // Bottom: ▲ enabled, ▼ dimmed
+        let bot = render_scrollbar_lines(10, 30, 10, 20, false, false).unwrap();
+        assert_eq!(fg(&bot[0]), Some(TEXT_MUTED));
+        assert_eq!(fg(&bot[9]), Some(DIVIDER_COLOR));
     }
 }

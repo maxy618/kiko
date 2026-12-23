@@ -1,8 +1,8 @@
 use super::{UiError, UiResult, RAW_MODE_ACTIVE};
 use crate::config::{hotkey_badge, matches_hotkey, VoiceConfig};
 use crate::voice::{
-    ensure_voice_ready, is_voice_ready, render_equalizer_bars, transcribe_wav, AudioRecorder,
-    DownloadProgress,
+    active_engine_path, ensure_voice_ready, is_voice_ready, render_waveform_ansi, transcribe_wav,
+    AudioRecorder, DownloadProgress,
 };
 use crossterm::cursor::{position as cursor_position, Hide, MoveTo, Show};
 use crossterm::event::{
@@ -967,23 +967,19 @@ pub async fn read_inline_action(
                         }
                     }
                     BarVoiceState::Recording { .. } => {
-                        if key.code == KeyCode::Esc {
+                        if key.code == KeyCode::Esc || is_voice_key {
                             if let BarVoiceState::Recording { recorder, .. } =
                                 std::mem::replace(&mut voice_state, BarVoiceState::Idle)
                             {
                                 recorder.cancel();
                             }
-                        } else if key.code == KeyCode::Enter || is_voice_key {
+                        } else if key.code == KeyCode::Enter {
                             if let BarVoiceState::Recording { recorder, .. } =
                                 std::mem::replace(&mut voice_state, BarVoiceState::Idle)
                             {
                                 match recorder.stop_and_write_wav() {
                                     Ok((wav, _dur)) => {
-                                        let eng = if crate::voice::engine_path().is_file() {
-                                            Some(crate::voice::engine_path())
-                                        } else {
-                                            None
-                                        };
+                                        let eng = active_engine_path();
                                         let mdl = crate::voice::model_path(voice_cfg.model);
                                         let task = tokio::spawn(async move {
                                             transcribe_wav(eng.as_deref(), &mdl, &wav).await
@@ -1359,20 +1355,30 @@ fn render_voice_recording_bar(
 ) -> usize {
     let mut stdout = io::stdout();
     let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::CurrentLine));
-    let dot = if (tick / 4) % 2 == 0 { "●" } else { "○" };
-    let eq = render_equalizer_bars(bars, tick);
+    let dot = if (tick / 5) % 2 == 0 { "●" } else { "○" };
+    let eq = render_waveform_ansi(bars, tick);
+    let dots = ".".repeat((tick / 6) % 4);
+    let listen_txt = format!("listening{dots:<3}");
     let time_str = format!("{}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
     let _ = write!(
         stdout,
-        "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m \x1b[1;38;2;244;114;182;48;2;64;26;46m {dot} {time_str} \x1b[0m \x1b[1;38;2;244;114;182m{eq}\x1b[0m \x1b[38;2;148;163;184mlistening...\x1b[0m"
+        "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m \x1b[1;38;2;244;114;182;48;2;64;26;46m {dot} {time_str} \x1b[0m {eq} \x1b[38;2;148;163;184m{listen_txt}\x1b[0m"
     );
-    let right_plain = 16; // " ⏎ stop " + " " + " esc "
-    let left_plain = 6 + 1 + 8 + 1 + 12 + 1 + 12;
-    if total_cols >= left_plain + right_plain + 2 {
-        let gap = total_cols - left_plain - right_plain;
+    let left_plain = 6 + 1 + 8 + 1 + 19 + 1 + 12;
+    let wide_right = 6 + 1 + 14; // " ⏎ ok " + " " + " esc/^u cancel "
+    let tight_right = 6 + 1 + 5; // " ⏎ ok " + " " + " esc "
+    if total_cols >= left_plain + wide_right + 2 {
+        let gap = total_cols - left_plain - wide_right;
         let _ = write!(
             stdout,
-            "{}\x1b[38;2;203;213;225;48;2;34;37;54m ⏎ stop \x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m esc \x1b[0m",
+            "{}\x1b[38;2;203;213;225;48;2;34;37;54m ⏎ ok \x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m esc/^u cancel \x1b[0m",
+            " ".repeat(gap)
+        );
+    } else if total_cols >= left_plain + tight_right + 2 {
+        let gap = total_cols - left_plain - tight_right;
+        let _ = write!(
+            stdout,
+            "{}\x1b[38;2;203;213;225;48;2;34;37;54m ⏎ ok \x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m esc \x1b[0m",
             " ".repeat(gap)
         );
     }

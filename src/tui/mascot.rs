@@ -213,71 +213,158 @@ impl MascotMood {
         }
     }
 
-    fn face_str(self, tick: usize) -> &'static str {
+    fn face_str(self, tick: usize, seed: usize) -> &'static str {
+        const WIN: usize = 44;
+        let window = tick / WIN;
+        let local = tick % WIN;
+
+        // Calm idle baseline during ~55% of each window with gentle natural blinks;
+        // varied, slower micro-animations occupy the rest of the window and never repeat back-to-back.
         match self {
-            MascotMood::Idle => match tick % 44 {
-                12..=15 => "•‿-",
-                34 | 38 => "·‿·",
-                35 | 36 | 37 => "-‿-",
-                _ => "•‿•",
-            },
-            MascotMood::Thinking => match (tick / 7) % 6 {
-                0 => "◔_◔",
-                1 => "◕_◕",
-                2 => "◔_◔",
-                3 => "•_•",
-                4 => "·_·",
-                _ => "•_•",
-            },
-            MascotMood::Planning => match (tick / 7) % 6 {
-                0 => "◒_◒",
-                1 => "◐_◐",
-                2 => "◓_◓",
-                3 => "◑_◑",
-                4 => "•_•",
-                _ => "·_·",
-            },
-            MascotMood::Searching => match (tick / 5) % 6 {
-                0 => "◄_◄",
-                1 => "◄_•",
-                2 => "•_•",
-                3 => "•_►",
-                4 => "►_►",
-                _ => "•_•",
-            },
-            MascotMood::Working => match tick % 10 {
-                0 => "█▀▀",
-                1 => "▀█▀",
-                2 => "▀▀█",
-                3 => "▀█▀",
-                4 => "█▀▀",
-                8 => "·_·",
-                _ => "■_■",
-            },
+            MascotMood::Idle => {
+                if local < 26 {
+                    return match local {
+                        19 | 20 => "·‿·",
+                        _ => "•‿•",
+                    };
+                }
+                let step = (local - 26) / 3;
+                match gesture_pick(seed, window, 1, 4) {
+                    0 => ["•‿•", "•‿-", "•‿-", "•‿•", "·‿·", "•‿•"][step % 6],
+                    1 => ["•‿•", "◄‿◄", "◄‿◄", "•‿•", "►‿►", "•‿•"][step % 6],
+                    2 => ["•‿•", "·‿·", "-‿-", "·‿·", "•‿•", "•‿•"][step % 6],
+                    _ => ["•‿•", "◠‿◠", "^‿^", "^‿^", "◠‿◠", "•‿•"][step % 6],
+                }
+            }
+            MascotMood::Thinking => {
+                if local < 24 {
+                    return match local {
+                        17 | 18 => "·_·",
+                        _ => "•_•",
+                    };
+                }
+                let step = (local - 24) / 3;
+                match gesture_pick(seed, window, 2, 5) {
+                    0 => ["◔_◔", "◕_◕", "◕_◕", "◔_◔", "◔_◔", "•_•"][step % 6],
+                    1 => ["◄_◄", "◄_•", "•_•", "•_►", "►_►", "•_•"][step % 6],
+                    2 => ["◦_◦", "✧_✧", "✦_✦", "✧_✧", "^‿^", "•_•"][step % 6],
+                    3 => ["·_·", "-_-", "-_-", "·_·", "•_•", "·_·"][step % 6],
+                    _ => ["•_~", "•_~", "•_•", "◔_◔", "•‿•", "•_•"][step % 6],
+                }
+            }
+            MascotMood::Planning => {
+                if local < 24 {
+                    return match local {
+                        18 => "·_·",
+                        _ => "•_•",
+                    };
+                }
+                let step = (local - 24) / 3;
+                match gesture_pick(seed, window, 3, 4) {
+                    0 => ["◒_◒", "◐_◐", "◓_◓", "◑_◑", "◒_◒", "•_•"][step % 6],
+                    1 => ["▪_▪", "▫_▪", "▪_▫", "■_■", "▪_▪", "•_•"][step % 6],
+                    2 => ["^_•", "^_•", "•_^", "•_^", "^‿^", "•_•"][step % 6],
+                    _ => ["–_–", "–_–", "◔_◔", "◔_◔", "–_–", "•_•"][step % 6],
+                }
+            }
+            MascotMood::Searching => {
+                if local < 22 {
+                    return match local {
+                        16 => "·_·",
+                        _ => "•_•",
+                    };
+                }
+                let step = (local - 22) / 3;
+                match gesture_pick(seed, window, 4, 4) {
+                    0 => ["◄_◄", "◄_•", "•_•", "•_►", "►_►", "•_•"][step % 6],
+                    1 => ["◦_◦", "○_○", "◉_◉", "○_○", "◦_◦", "•_•"][step % 6],
+                    2 => ["◔_◔", "◎_◎", "◎_◎", "◔_◔", "·_·", "•_•"][step % 6],
+                    _ => ["◄_◄", "•_•", "◄_◄", "►_►", "•_•", "►_►"][step % 6],
+                }
+            }
+            MascotMood::Working => {
+                if local < 24 {
+                    return match local {
+                        16 | 17 => "·_·",
+                        _ => "■_■",
+                    };
+                }
+                let step = (local - 24) / 3;
+                match gesture_pick(seed, window, 5, 6) {
+                    0 => ["█▀▀", "▀█▀", "▀▀█", "▀█▀", "█▀▀", "■_■"][step % 6],
+                    1 => ["▄_▄", "█_▄", "█_█", "▄_█", "▀_▀", "■_■"][step % 6],
+                    2 => ["▪_■", "▪_■", "■_▪", "■_▪", "▸_▸", "■_■"][step % 6],
+                    3 => ["-_-", "·_·", "-_-", "•‿•", "•‿•", "■_■"][step % 6],
+                    4 => ["✧_✧", "✦_✦", "✦_✦", "✧_✧", "◦_◦", "■_■"][step % 6],
+                    _ => ["▀_▄", "▄_▀", "░_░", "▒_▒", "▓_▓", "■_■"][step % 6],
+                }
+            }
             MascotMood::Listening => match tick % 24 {
                 18 | 19 => "·‿·",
                 0..=5 | 12..=15 => "◉‿◉",
                 _ => "◔‿◔",
             },
-            MascotMood::Asking => match tick % 38 {
-                0..=8 => "^‿^",
-                16..=19 => "•‿-",
-                28 => "·‿·",
-                29 | 30 => "-‿-",
-                31 => "·‿·",
-                _ => "•‿•",
-            },
-            MascotMood::Confirm => match (tick / 6) % 3 {
-                0 => "◉_◉",
-                1 => "◎_◎",
+            MascotMood::Asking => {
+                if local < 26 {
+                    return match local {
+                        18 | 19 => "·‿·",
+                        _ => "•‿•",
+                    };
+                }
+                let step = (local - 26) / 3;
+                match gesture_pick(seed, window, 6, 4) {
+                    0 => ["•‿-", "•‿-", "•‿•", "·‿·", "•‿•", "•‿•"][step % 6],
+                    1 => ["◄‿◄", "•‿•", "►‿►", "•‿•", "•‿•", "•‿•"][step % 6],
+                    2 => ["^‿^", "◠‿◠", "^‿^", "•‿•", "•‿•", "•‿•"][step % 6],
+                    _ => ["·‿·", "-‿-", "-‿-", "·‿·", "•‿•", "•‿•"][step % 6],
+                }
+            }
+            MascotMood::Confirm => match tick % 40 {
+                18 | 19 => "·_·",
+                26..=31 => "◎_◎",
                 _ => "◉_◉",
             },
-            MascotMood::Success => match tick % 30 {
-                24 | 25 => "◠‿◠",
-                _ => "^‿^",
+            MascotMood::Success => {
+                if local < 26 {
+                    return match local {
+                        19 | 20 => "◠‿◠",
+                        _ => "^‿^",
+                    };
+                }
+                let step = (local - 26) / 3;
+                match gesture_pick(seed, window, 7, 4) {
+                    0 => ["^‿^", "◠‿◠", "^‿^", "◠‿◠", "^‿^", "^‿^"][step % 6],
+                    1 => ["^‿-", "^‿-", "^‿^", "◠‿◠", "^‿^", "^‿^"][step % 6],
+                    2 => ["✧‿✧", "✦‿✦", "✦‿✦", "✧‿✧", "^‿^", "^‿^"][step % 6],
+                    _ => ["◠‿◠", "◠‿◠", "^‿^", "^‿^", "◠‿◠", "^‿^"][step % 6],
+                }
+            }
+            MascotMood::Error => match tick % 40 {
+                20 | 21 => "·_·",
+                _ => "×_×",
             },
-            MascotMood::Error => "×_×",
         }
+    }
+}
+
+/// Deterministic non-repeating gesture picker across consecutive animation windows.
+fn gesture_pick(seed: usize, window: usize, salt: usize, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let mix = |w: usize| -> usize {
+        let mut z = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (w as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ (salt as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) as usize) % count
+    };
+    let cur = mix(window);
+    if window > 0 && cur == mix(window - 1) {
+        (cur + 1) % count
+    } else {
+        cur
     }
 }
 
@@ -397,34 +484,32 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
         .add_modifier(Modifier::BOLD);
     let feet = Style::default().fg(FEET_COLOR);
 
-    let expr = mood.face_str(tick);
+    let expr = mood.face_str(tick, seed);
+    let local = tick % 44;
+    let gesture_active = local >= 24;
 
-    // Symmetric vertical-tuck patter keeping outer foot edges aligned across all moods.
+    // Rest calmly during idle baseline; symmetric patter/hop only during active micro-gestures.
     let feet_glyph = match mood {
-        MascotMood::Planning => match (tick / 6) % 4 {
-            0 => "▀▘ ▝▀",
-            1 => "▘  ▝▀",
-            2 => "▀▘ ▝▀",
-            _ => "▀▘  ▝",
-        },
-        MascotMood::Working | MascotMood::Searching => match (tick / 4) % 4 {
-            0 => "▘  ▝▀",
-            1 => "▀▘ ▝▀",
-            2 => "▀▘  ▝",
-            _ => "▀▘ ▝▀",
-        },
         MascotMood::Listening => match (tick / 5) % 4 {
             0 => "▀▘ ▝▀",
             1 => "▘  ▝▀",
             2 => "▀▘ ▝▀",
             _ => "▀▘  ▝",
         },
-        MascotMood::Asking => match (tick / 6) % 2 {
-            0 => "▀▘ ▝▀",
-            _ => "▘   ▝",
+        MascotMood::Planning | MascotMood::Working | MascotMood::Searching if gesture_active => {
+            match ((local - 24) / 4) % 4 {
+                0 => "▘  ▝▀",
+                1 => "▀▘ ▝▀",
+                2 => "▀▘  ▝",
+                _ => "▀▘ ▝▀",
+            }
+        }
+        MascotMood::Success if gesture_active => match (local - 24) % 16 {
+            2..=5 => "▘   ▝",
+            _ => "▀▘ ▝▀",
         },
-        MascotMood::Success => match tick % 24 {
-            6 | 7 => "▘   ▝",
+        MascotMood::Asking if gesture_active => match (local - 24) % 14 {
+            4..=6 => "▘   ▝",
             _ => "▀▘ ▝▀",
         },
         _ => "▀▘ ▝▀",
@@ -432,15 +517,17 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
 
     let glint = Style::default().fg(mood.accent());
     let r_cap = match mood {
-        MascotMood::Thinking | MascotMood::Planning | MascotMood::Searching | MascotMood::Working => {
-            match (tick / 5) % 6 {
+        MascotMood::Thinking | MascotMood::Planning | MascotMood::Searching | MascotMood::Working
+            if gesture_active =>
+        {
+            match ((local - 24) / 4) % 5 {
                 1 => Line::from(vec![
                     Span::raw("   "),
                     Span::styled("✧", glint),
                     Span::raw(" "),
                     Span::styled("▄▄▄▄▄", body),
                 ]),
-                4 => Line::from(vec![
+                3 => Line::from(vec![
                     Span::raw("     "),
                     Span::styled("▄▄▄▄▄", body),
                     Span::raw(" "),
@@ -449,8 +536,8 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
                 _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
             }
         }
-        MascotMood::Success => match tick % 24 {
-            6 | 7 => Line::from(vec![
+        MascotMood::Success if gesture_active => match (local - 24) % 16 {
+            2..=5 => Line::from(vec![
                 Span::raw("   "),
                 Span::styled("·", glint),
                 Span::raw(" "),
@@ -523,7 +610,7 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
 
 /// 1-line compact buddy pill for narrow phone terminals (< 56 cols).
 pub fn render_inline_face(mood: MascotMood, tick: usize) -> Span<'static> {
-    let expr = mood.face_str(tick);
+    let expr = mood.face_str(tick, 0);
     Span::styled(
         format!(" {expr} "),
         Style::default()
@@ -621,6 +708,43 @@ mod tests {
                 let sw: usize = shimmer.iter().map(|s| s.content.width()).sum();
                 assert!(sw <= 12);
             }
+        }
+    }
+
+    #[test]
+    fn mascot_animations_vary_across_windows_and_fit_stage() {
+        use std::collections::HashSet;
+        let moods = [
+            MascotMood::Idle,
+            MascotMood::Thinking,
+            MascotMood::Planning,
+            MascotMood::Searching,
+            MascotMood::Working,
+            MascotMood::Listening,
+            MascotMood::Asking,
+            MascotMood::Confirm,
+            MascotMood::Success,
+            MascotMood::Error,
+        ];
+        for mood in moods {
+            for seed in [0usize, 13, 42] {
+                for tick in 0..240 {
+                    let face = mood.face_str(tick, seed);
+                    assert_eq!(
+                        face.width(),
+                        3,
+                        "face width != 3 for {mood:?} seed={seed} tick={tick}: {face:?}"
+                    );
+                }
+            }
+        }
+        for mood in [MascotMood::Working, MascotMood::Thinking] {
+            let distinct: HashSet<&'static str> =
+                (0..240).map(|t| mood.face_str(t, 7)).collect();
+            assert!(
+                distinct.len() >= 4,
+                "expected >=4 distinct expressions for {mood:?}, got {distinct:?}"
+            );
         }
     }
 }
