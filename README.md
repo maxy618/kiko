@@ -28,7 +28,7 @@
 | Metric | Value |
 | --- | --- |
 | Stripped binary | `4.4 MB` (`libc`, `libm`, `libgcc_s`, no runtime) |
-| Prompt budget | `~759` system tokens + `~1,403` tool tokens (`~2,162` total) |
+| Prompt budget | `~834` system tokens + `~1,467` tool tokens (`~2,301` total) |
 | Background services | None (no daemon, no telemetry) |
 
 ## Install
@@ -97,8 +97,7 @@ Recorded live at `80×24` on OpenRouter using `nvidia/nemotron-3.5-super-vl:free
 | --- | --- |
 | `fast` | Batches read-only checks into one turn with minimal narration. |
 | `normal` | Plans multi-step tasks, previews edits, and verifies changes. |
-| `deep` | Builds a checklist, cross-checks two independent sources, inspects configs and logs, and runs post-change verification. |
-| `research` | Decomposes questions into sub-queries and runs multi-round recursive semantic web research with citation traversal. |
+| `deep` | Audits configs, units, and logs, cross-checks primary docs and upstream sources via recursive research, executes changes, and verifies active state after every edit. |
 | `safe` | Blocks writes and command execution; returns commands for you to copy and run. |
 
 ## Commands
@@ -112,7 +111,7 @@ kiko undo --list             # list backups with timestamps and line deltas
 kiko undo --last             # restore the most recent backup
 kiko settings                # alias: kiko s
 kiko model                   # alias: kiko m
-kiko --mode research          # fast, normal, deep, research, safe
+kiko --mode deep               # fast, normal, deep, safe
 kiko --effort xhigh          # default, none, minimal, low, medium, high, xhigh, max
 kiko --search / --no-search  # override always-search for one run
 kiko -m provider/model       # override model for one run
@@ -129,7 +128,7 @@ kiko demo                    # offline preview (--prompt, --showcase, --complex)
 
 | Key / Command | Action |
 | --- | --- |
-| <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> | Cycle mode (`fast`, `normal`, `deep`, `research`, `safe`) and save to `config.toml`. |
+| <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> | Cycle mode (`fast`, `normal`, `deep`, `safe`) and save to `config.toml`. |
 | <kbd>Ctrl</kbd>+<kbd>K</kbd> or `/model` | Open searchable model picker (EN and RU layouts). |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> | Cycle reasoning efforts supported by the active model (EN and RU layouts). |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Toggle model-driven Turn-1 web research (`web:on` / `web:off`, EN and RU layouts). |
@@ -157,7 +156,7 @@ kiko demo                    # offline preview (--prompt, --showcase, --complex)
 | Prompt caching | Sends `cache_control: ephemeral` on Anthropic and OpenRouter `anthropic/*` routes. Compacts older tool results after context exceeds `36k` chars. |
 | Two-tier memory | Keeps up to 15 core facts in every prompt and up to 100 extended notes searchable via `memory_read` (`chmod 600`). |
 | Diff edits & undo | Previews colored unified diffs before writes, keeps owner and permissions when updating root-owned files, authenticates `sudo` in-TUI before restoring root backups, and stores reverse diffs on disk. |
-| Search & deep research | Pairs fast search (`web`, `flathub`, `archwiki`, `github`, `qa`, `news`, `docs`) with `deep_research` for multi-round recursive semantic retrieval (Unicode BM25 + char 3-gram cosine reranking, passage extraction, entity expansion, and citation traversal). Falls back across StackExchange, HN Algolia, Wikipedia, Google News RSS, and DDG Instant Answer when DuckDuckGo throttles (`HTTP 202`). Skips search on greetings and local-only queries. |
+| Search & deep research | Pairs fast search (`web`, `flathub`, `archwiki`, `github`, `qa`, `news`, `docs`) with `deep_research` for multi-round recursive semantic retrieval (Unicode BM25 + char 3-gram cosine reranking, passage extraction, entity expansion, and citation traversal). Launches `deep_research` with `background: true` in parallel while auditing locally, delivers dossiers automatically on completion, and blocks with `wait_research` before finishing. Falls back across StackExchange, HN Algolia, Wikipedia, Google News RSS, and DDG Instant Answer when DuckDuckGo throttles (`HTTP 202`). Skips search on greetings and local-only queries. |
 | Sudo & TTY handling | Caches `sudo -v` inside the card for the active session. Captures non-interactive command output so installers and archive tools stay inside the card; switches to a raw TTY for editors, `ssh`, and interactive programs. |
 | Read-only guard | Rejects mutating commands, output redirection, and command substitution (`$(...)` and backticks) inside `check_system`. |
 | Local voice | Captures raw PipeWire PCM (`--container=raw`), runs an 80 Hz high-pass filter, adaptive VAD silence trimming, and 99th-percentile AGC soft limiting, then decodes via native `whisper-cli` with `ggml-small-q5_1.bin` (`181 MB` multilingual model, Vulkan on discrete GPUs with CPU fallback). Strips non-speech tokens, repetition loops, and silence hallucinations. |

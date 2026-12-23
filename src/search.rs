@@ -246,12 +246,27 @@ impl WebSearcher {
             }
         }
 
-        let ranked = crate::research::rank_search_results(query, collected);
-        if ranked.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Ok(ranked.into_iter().take(6).collect())
+        let mut ranked = crate::research::rank_search_results(query, collected);
+        // Verbose multi-word LLM queries often miss strict API indexes; automatically retry core terms.
+        if ranked.len() < 3 {
+            let short = compact_search_keywords(query, 4);
+            if !short.is_empty() && !short.eq_ignore_ascii_case(query.trim()) {
+                let (se2, hn2, aw2, gh2) = tokio::join!(
+                    self.search_stackexchange(&short, "unix"),
+                    self.search_hn_algolia(&short),
+                    self.search_archwiki(&short),
+                    self.search_github(&short),
+                );
+                let mut extra = ranked;
+                for res in [se2, hn2, aw2, gh2] {
+                    if let Ok(items) = res {
+                        extra.extend(items);
+                    }
+                }
+                ranked = crate::research::rank_search_results(query, extra);
+            }
         }
+        Ok(ranked.into_iter().take(6).collect())
     }
 
     fn effective_key(&self, env_name: &str) -> Option<String> {
@@ -923,6 +938,27 @@ fn extract_http_links(html: &str, base_url: &str, max: usize) -> Vec<(String, St
     out
 }
 
+fn compact_search_keywords(query: &str, max_terms: usize) -> String {
+    const NOISE: &[&str] = &[
+        "the", "and", "for", "with", "how", "what", "why", "best", "top", "good",
+        "alternative", "alternatives", "guide", "tutorial", "list", "review",
+        "2023", "2024", "2025", "2026", "linux", "fedora", "ubuntu", "arch",
+    ];
+    let kept: Vec<&str> = query
+        .split_whitespace()
+        .filter(|w| {
+            let clean = w.trim_matches(|c: char| !c.is_alphanumeric());
+            clean.chars().count() >= 2 && !NOISE.contains(&clean.to_lowercase().as_str())
+        })
+        .take(max_terms)
+        .collect();
+    if kept.len() >= 2 {
+        kept.join(" ")
+    } else {
+        query.split_whitespace().take(max_terms).collect::<Vec<_>>().join(" ")
+    }
+}
+
 pub fn format_results_for_llm(results: &[SearchResult]) -> String {
     if results.is_empty() {
         return "No search results found.".to_string();
@@ -1355,5 +1391,10 @@ mod tests {
         let links = extract_http_links(html, "https://wiki.archlinux.org/title/GNOME", 10);
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].0, "https://wiki.archlinux.org/docs/blur");
+
+        assert_eq!(
+            compact_search_keywords("best GNOME shell extensions blur panel 2024 2025", 4),
+            "GNOME shell extensions blur"
+        );
     }
 }

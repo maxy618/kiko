@@ -266,8 +266,8 @@ pub enum AgentMode {
     Fast,
     #[default]
     Normal,
+    #[serde(alias = "research")]
     Deep,
-    Research,
     Safe,
 }
 
@@ -276,7 +276,6 @@ impl AgentMode {
         AgentMode::Fast,
         AgentMode::Normal,
         AgentMode::Deep,
-        AgentMode::Research,
         AgentMode::Safe,
     ];
 
@@ -285,7 +284,6 @@ impl AgentMode {
             AgentMode::Fast => "fast",
             AgentMode::Normal => "normal",
             AgentMode::Deep => "deep",
-            AgentMode::Research => "research",
             AgentMode::Safe => "safe",
         }
     }
@@ -298,8 +296,7 @@ impl AgentMode {
         match self {
             AgentMode::Fast => "batch-first · minimal turns",
             AgentMode::Normal => "balanced planning & verification",
-            AgentMode::Deep => "thorough audit · multi-source verify",
-            AgentMode::Research => "recursive multi-step semantic research",
+            AgentMode::Deep => "full audit · recursive research · verify",
             AgentMode::Safe => "read-only · never runs mutations",
         }
     }
@@ -308,8 +305,7 @@ impl AgentMode {
         match self {
             AgentMode::Fast => AgentMode::Normal,
             AgentMode::Normal => AgentMode::Deep,
-            AgentMode::Deep => AgentMode::Research,
-            AgentMode::Research => AgentMode::Safe,
+            AgentMode::Deep => AgentMode::Safe,
             AgentMode::Safe => AgentMode::Fast,
         }
     }
@@ -318,8 +314,7 @@ impl AgentMode {
         match s.trim().to_lowercase().as_str() {
             "fast" | "quick" => Some(AgentMode::Fast),
             "normal" | "default" | "balanced" => Some(AgentMode::Normal),
-            "deep" | "thorough" => Some(AgentMode::Deep),
-            "research" | "deep-research" | "investigate" => Some(AgentMode::Research),
+            "deep" | "thorough" | "research" | "deep-research" => Some(AgentMode::Deep),
             "safe" | "readonly" | "read-only" | "audit" => Some(AgentMode::Safe),
             _ => None,
         }
@@ -808,13 +803,17 @@ mod tests {
         assert_eq!(decoded.voice.language, "auto");
         assert_eq!(AgentMode::Fast.next(), AgentMode::Normal);
         assert_eq!(AgentMode::Normal.next(), AgentMode::Deep);
-        assert_eq!(AgentMode::Deep.next(), AgentMode::Research);
-        assert_eq!(AgentMode::Research.next(), AgentMode::Safe);
+        assert_eq!(AgentMode::Deep.next(), AgentMode::Safe);
         assert_eq!(AgentMode::Safe.next(), AgentMode::Fast);
         assert_eq!(AgentMode::from_cli_str("deep"), Some(AgentMode::Deep));
-        assert_eq!(AgentMode::from_cli_str("research"), Some(AgentMode::Research));
-        assert_eq!(AgentMode::from_cli_str("deep-research"), Some(AgentMode::Research));
+        assert_eq!(AgentMode::from_cli_str("research"), Some(AgentMode::Deep));
+        assert_eq!(AgentMode::from_cli_str("deep-research"), Some(AgentMode::Deep));
         assert_eq!(AgentMode::from_cli_str("read-only"), Some(AgentMode::Safe));
+        let legacy_mode: Config = toml::from_str(
+            "provider = \"open_router\"\nmodel = \"test/model\"\nmode = \"research\"\n",
+        )
+        .unwrap();
+        assert_eq!(legacy_mode.mode, AgentMode::Deep);
         let allowed = [ReasoningEffort::Default, ReasoningEffort::Off, ReasoningEffort::High];
         assert_eq!(cycle_effort_in(ReasoningEffort::Default, &allowed), ReasoningEffort::Off);
         assert_eq!(cycle_effort_in(ReasoningEffort::High, &allowed), ReasoningEffort::Default);

@@ -1294,6 +1294,48 @@ impl KikoUi {
         Ok(result)
     }
 
+    /// Animates the TUI at 75 ms ticks while `poll_fn(self)` returns `false`,
+    /// handling `Ctrl+C` cancel and `Ctrl+O` trace browsing cleanly.
+    pub async fn wait_while_polling<F>(&mut self, mood: MascotMood, mut poll_fn: F) -> UiResult<()>
+    where
+        F: FnMut(&mut Self) -> bool,
+    {
+        self.mood = mood;
+        if poll_fn(self) {
+            return Ok(());
+        }
+        let mut ticker = interval(Duration::from_millis(TICK_MS));
+        loop {
+            ticker.tick().await;
+            while let Some(ev) = poll_event_immediate() {
+                if let Event::Key(key) = ev {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    if is_ctrl(&key, 'c') {
+                        self.cancel_and_restore();
+                        return Err(UiError::Cancelled);
+                    }
+                    if is_toggle_trace(&key) {
+                        self.toggle_trace();
+                    } else if self.expanded_thinking {
+                        let _ = self.handle_trace_scroll_key(&key);
+                    }
+                }
+            }
+            if poll_fn(self) {
+                let _ = self.render();
+                return Ok(());
+            }
+            self.tick = self.tick.wrapping_add(1);
+            self.scroll_glow = self.scroll_glow.saturating_sub(1);
+            if self.expanded_thinking {
+                self.trace_age = self.trace_age.saturating_add(1);
+            }
+            let _ = self.render();
+        }
+    }
+
     pub async fn ask_menu_backable(
         &mut self,
         title: String,
@@ -2946,7 +2988,6 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 let (mfg, mbg) = match mtag.as_str() {
                     "fast" => (Color::Rgb(103, 232, 249), Color::Rgb(24, 54, 66)),
                     "deep" => (Color::Rgb(196, 181, 253), Color::Rgb(45, 43, 72)),
-                    "research" => (Color::Rgb(244, 114, 182), Color::Rgb(56, 26, 52)),
                     "safe" => (GREEN, Color::Rgb(24, 52, 42)),
                     _ => (TEXT_MUTED, SURFACE_KEYCAP),
                 };

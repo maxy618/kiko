@@ -38,7 +38,7 @@ struct Cli {
     #[arg(short, long)]
     model: Option<String>,
 
-    /// Override agent mode for this run (fast, normal, deep, research, safe)
+    /// Override agent mode for this run (fast, normal, deep, safe)
     #[arg(long)]
     mode: Option<String>,
 

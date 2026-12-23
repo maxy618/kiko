@@ -65,18 +65,11 @@ pub fn build_system_prompt(
         }
         AgentMode::Deep => {
             "## Mode: DEEP (exhaustive engineering audit)\n\
-             - MANDATORY PLAN: Call `update_todo(reason, items)` FIRST with 4-8 ordered steps covering audit, multi-source research, cross-verification, execution, post-change verification, and edge-case checks.\n\
-             - MULTI-SOURCE VERIFY: Cross-check at least TWO independent sources (`deep_research` or `web_search` scopes `archwiki`/`web`/`github`/`flathub`/`qa`/`news`/`docs` + `fetch_url`) before proposing any system change. Never rely on a single snippet or memory.\n\
-             - DEEP INSPECTION: Inspect all relevant configs, systemd units, logs, kernel params, and call `memory_read` for prior machine quirks. When a tool output is stored in `#N`, call `query_output` to verify exact lines instead of guessing.\n\
-             - POST-CHANGE AUDIT: After EVERY mutation (`run_command` or `edit_file`), run a verification `check_system` confirming the new state is active, persisted, and error-free before calling `finish`.\n\
-             - Thoroughly surface caveats, trade-offs, and rollback steps in `finish.summary` (still compact, <= 5 lines)."
-        }
-        AgentMode::Research => {
-            "## Mode: RESEARCH (recursive multi-step semantic investigation)\n\
-             - Decompose non-trivial questions into 2-4 distinct research angles and call `deep_research(topic, sub_queries, depth=2..3)` FIRST alongside your `title`.\n\
-             - Inspect local machine state via `check_system` if relevant. If sources conflict or gaps remain, run a follow-up `deep_research` or `fetch_url`, and drill into `#N` with `query_output`.\n\
-             - Still NEVER search or call tools for greetings, chitchat, or questions about yourself (e.g. 'hi', 'привет ты кто')—reply directly with `[title: ...]`.\n\
-             - Deliver a clear, well-structured, source-cited answer in `finish.summary` using `[1]`, `[2]` citations (<= 10 lines)."
+             - PLAN FIRST: Call `update_todo(reason, items)` with 4-8 ordered steps covering audit, research, verification, execution, and post-change checks.\n\
+             - VERIFY THOROUGHLY: Cross-check primary docs, upstream repos, wikis, and issue threads (`web_search`, `deep_research`, `fetch_url`) until every flag, package, and edge case is confirmed. On Turn 1, launch `deep_research(background=true)` alongside your local `check_system` audits whenever external recommendations, compatibility, packages, or bugs are involved.\n\
+             - DEEP INSPECTION: Check configs, systemd units, logs, kernel params, `memory_read`, and `query_output` on `#N`. Never guess from memory or thin snippets.\n\
+             - POST-CHANGE AUDIT: Verify active, persisted, error-free state after every mutation before calling `finish`.\n\
+             - Surface caveats, trade-offs, and rollback steps cleanly in `finish.summary` (<= 6 lines)."
         }
         AgentMode::Safe => {
             "## Mode: SAFE (strict read-only audit)\n\
@@ -112,7 +105,8 @@ pub fn build_system_prompt(
 - **Language:** ALL tool `label`s (lowercase, no trailing `:`), `title`, todo items, `reason`, and `ask_user` polls MUST be in **English**. ONLY `finish.summary` uses the user's language.\n\
 - **Title:** On your first response, set a 2-4 word lowercase English `title` on your first tool call (or prefix `[title: ...]` if replying without tools).\n\
 {search_line}\n\
-- **Batching:** Prefer `research_batch` (or parallel read-only tool calls) when running multiple checks/searches/fetches together.\n\
+- **Batching:** Prefer `research_batch` (or parallel read-only calls) when running multiple checks/searches/fetches together.\n\
+- **Deep research subagent:** Never settle for thin, empty, or conflicting `web_search` results. Escalate proactively to `deep_research(topic, sub_queries, depth=2..3)`—pass `background: true` to run it in parallel while checking locally (results arrive automatically, or call `wait_research` to wait).\n\
 - **Verify reality:** Inspect paths, archives (`unzip -l`), configs, and logs before acting. If disk reality conflicts with the user's request, STOP and ask via `ask_user`.\n\
 - **Ask before choosing:** Backends here: {backends}. When multiple install methods exist and the user didn't pick one, call `ask_user` first (batch 2+ via `questions`).\n\
 - **Large outputs:** When a result says `[full output in #N ...]`, use `query_output(id=\"#N\", query=\"...\")` instead of re-running commands.\n\
@@ -230,7 +224,7 @@ pub fn build_tools(mode: AgentMode) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "deep_research".to_string(),
-            description: "Multi-round recursive semantic web research with citation traversal and ranked passages.".to_string(),
+            description: "Recursive semantic web research subagent; set background=true to run in parallel.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -238,9 +232,22 @@ pub fn build_tools(mode: AgentMode) -> Vec<ToolDef> {
                     "topic": { "type": "string" },
                     "sub_queries": { "type": "array", "items": { "type": "string" } },
                     "depth": { "type": "integer", "minimum": 1, "maximum": 3 },
+                    "background": { "type": "boolean" },
                     "label": { "type": "string" }
                 },
                 "required": ["topic", "label"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "wait_research".to_string(),
+            description: "Wait for background deep_research job(s) and return their dossiers.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "label": { "type": "string" }
+                },
                 "additionalProperties": false
             }),
         },
@@ -435,21 +442,27 @@ mod tests {
         assert!(!safe_tools.iter().any(|t| t.name == "run_command" || t.name == "edit_file"));
 
         let deep_sys = build_system_prompt(&profile, AgentMode::Deep, true, Some("- prefer flatpak"));
-        assert!(deep_sys.contains("MULTI-SOURCE VERIFY"));
+        assert!(!deep_sys.contains("TWO"));
+        assert!(deep_sys.contains("VERIFY THOROUGHLY"));
         assert!(deep_sys.contains("POST-CHANGE AUDIT"));
+        assert!(deep_sys.contains("deep_research(background=true)"));
         assert!(deep_sys.contains("## Host Memory"));
+        assert!(safe_tools.iter().any(|t| t.name == "wait_research"));
+        let dr = safe_tools.iter().find(|t| t.name == "deep_research").unwrap();
+        assert!(dr.parameters["properties"]["background"].is_object());
     }
 
     #[test]
     fn prompt_and_toolsets_vary_cleanly_across_all_modes() {
         let profile = SystemProfile::probe();
-        for mode in [AgentMode::Fast, AgentMode::Normal, AgentMode::Deep, AgentMode::Research, AgentMode::Safe] {
+        for mode in [AgentMode::Fast, AgentMode::Normal, AgentMode::Deep, AgentMode::Safe] {
             let sys = build_system_prompt(&profile, mode, false, None);
             assert!(!sys.contains("## Host Memory"));
             assert!(!sys.trim().is_empty());
             let tools = build_tools(mode);
             assert!(tools.iter().any(|t| t.name == "check_system"));
             assert!(tools.iter().any(|t| t.name == "deep_research"));
+            assert!(tools.iter().any(|t| t.name == "wait_research"));
             assert!(tools.iter().any(|t| t.name == "finish"));
             if mode == AgentMode::Safe {
                 assert!(!tools.iter().any(|t| t.name == "run_command" || t.name == "edit_file"));

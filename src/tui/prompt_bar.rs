@@ -1688,14 +1688,13 @@ fn render_toggle_grid(
 ) {
     let mut stdout = io::stdout();
     const KEY_W: usize = 8; // uniform keycap width: "  tab   ", " ctrl+f ", " ctrl+k ", " ctrl+t "
-    const COL1_VAL_W: usize = 10; // uniform col-1 pill: " research ", " normal   ", " web:off  "
-    const COL1_W: usize = KEY_W + 1 + COL1_VAL_W + 4; // 23: clean 4-col gutter between col 1 & col 2
+    const COL1_VAL_W: usize = 9; // uniform col-1 pill: " normal  ", " web:off "
+    const COL1_W: usize = KEY_W + 1 + COL1_VAL_W + 4; // 22: clean 4-col gutter between col 1 & col 2
 
     let (m_fg, m_bg) = match mode {
         AgentMode::Fast => ("103;232;249", "24;54;66"),
         AgentMode::Normal => ("196;181;253", "42;35;64"),
         AgentMode::Deep => ("224;231;255", "49;46;129"),
-        AgentMode::Research => ("244;114;182", "56;26;52"),
         AgentMode::Safe => ("74;222;128", "24;52;42"),
     };
     let mode_lbl = mode.display_name();
@@ -1733,7 +1732,7 @@ fn render_toggle_grid(
     // Row 1: `  tab    ` ` normal  `   |   ` ctrl+k ` ` model `   |   `ctrl+u voice`
     let _ = execute!(stdout, MoveTo(0, y1), Clear(ClearType::CurrentLine));
     let m_key = "  tab   ";
-    let m_val = format!(" {mode_lbl:<8} ");
+    let m_val = format!(" {mode_lbl:<7} ");
     let mut used1 = m_key.width() + 1 + m_val.width();
     let _ = write!(
         stdout,
@@ -1765,7 +1764,7 @@ fn render_toggle_grid(
     // Row 2: ` ctrl+f ` ` web:on  `   |   ` ctrl+t ` ` effort `   |   `ctrl+p settings`
     let _ = execute!(stdout, MoveTo(0, y2), Clear(ClearType::CurrentLine));
     let s_key = " ctrl+f ";
-    let s_val = format!(" {s_txt:<8} ");
+    let s_val = format!(" {s_txt:<7} ");
     let mut used2 = s_key.width() + 1 + s_val.width();
     let _ = write!(
         stdout,

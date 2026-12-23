@@ -17,13 +17,239 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 const LOOP_GUARD_IDENTICAL_FAILS: usize = 5;
 const RUNAWAY_SAFETY_CEILING: usize = 200;
+
+struct BackgroundResearchJob {
+    id: String,
+    topic: String,
+    label: String,
+    step_idx: usize,
+    stage: Arc<Mutex<String>>,
+    handle: JoinHandle<crate::research::DeepResearchReport>,
+}
+
+#[derive(Default)]
+struct BackgroundResearchPool {
+    next_id: usize,
+    jobs: Vec<BackgroundResearchJob>,
+}
+
+impl Drop for BackgroundResearchPool {
+    fn drop(&mut self) {
+        for job in self.jobs.drain(..) {
+            job.handle.abort();
+        }
+    }
+}
+
+impl BackgroundResearchPool {
+    fn has_active(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    fn spawn(
+        &mut self,
+        searcher: &WebSearcher,
+        topic: String,
+        sub_queries: Vec<String>,
+        depth: u8,
+        label: String,
+        ui: &mut KikoUi,
+        is_bg: bool,
+    ) -> String {
+        self.next_id += 1;
+        let id = format!("R{}", self.next_id);
+        let stage = Arc::new(Mutex::new("round 1 · searching".to_string()));
+        let stage_bg = Arc::clone(&stage);
+        let s_clone = searcher.clone();
+        let topic_bg = topic.clone();
+
+        let init_pill = if is_bg {
+            format!("bg {id} · searching")
+        } else {
+            "round 1 · searching".to_string()
+        };
+        let step_idx = ui.push_active_step(
+            StepKind::Search,
+            label.clone(),
+            Some(format!("deep:\"{topic}\"")),
+        );
+        if let Some(step) = ui.steps.get_mut(step_idx) {
+            step.detail = Some(init_pill);
+        }
+
+        let handle = tokio::spawn(async move {
+            crate::research::run_deep_research(
+                &s_clone,
+                &topic_bg,
+                &sub_queries,
+                depth,
+                10,
+                move |msg| {
+                    if let Ok(mut g) = stage_bg.lock() {
+                        *g = msg;
+                    }
+                },
+            )
+            .await
+        });
+
+        self.jobs.push(BackgroundResearchJob {
+            id: id.clone(),
+            topic,
+            label,
+            step_idx,
+            stage,
+            handle,
+        });
+        id
+    }
+
+    fn sync_live_stages(&self, ui: &mut KikoUi, prefix_bg: bool) {
+        let mut dirty = false;
+        for job in &self.jobs {
+            let txt = job
+                .stage
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "searching".to_string());
+            let pill = if prefix_bg {
+                format!("bg {} · {txt}", job.id)
+            } else {
+                txt
+            };
+            if let Some(step) = ui.steps.get_mut(job.step_idx) {
+                if step.detail.as_deref() != Some(pill.as_str()) {
+                    step.detail = Some(pill);
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            let _ = ui.render();
+        }
+    }
+
+    async fn drain_finished(
+        &mut self,
+        ui: &mut KikoUi,
+        output_store: &mut OutputStore,
+        session_log: &mut SessionLog,
+    ) -> Vec<String> {
+        let mut completed = Vec::new();
+        let mut i = 0usize;
+        while i < self.jobs.len() {
+            if self.jobs[i].handle.is_finished() {
+                let job = self.jobs.remove(i);
+                match job.handle.await {
+                    Ok(report) => {
+                        let handle_id = output_store
+                            .store(&format!("research:{}", job.topic), report.full_dossier.clone());
+                        let pill = report.stats_pill.clone();
+                        session_log.log_event(
+                            "research_done",
+                            &format!("{} {} ({handle_id})", job.id, pill),
+                        );
+                        ui.update_step_with_output(
+                            job.step_idx,
+                            StepStatus::Done,
+                            Some(job.label),
+                            Some(pill),
+                            Some(report.full_dossier.chars().take(12_000).collect()),
+                        );
+                        let compact = report.compact_for_llm(4200, Some(&handle_id));
+                        completed.push(format!(
+                            "[Background research {} completed — {}]\n{compact}",
+                            job.id, job.topic
+                        ));
+                    }
+                    Err(e) => {
+                        session_log.log_event("research_err", &format!("{} {e}", job.id));
+                        ui.update_step(
+                            job.step_idx,
+                            StepStatus::Warn,
+                            Some(job.label),
+                            Some("research err".to_string()),
+                        );
+                        completed.push(format!(
+                            "[Background research {} failed — {}]: {e}",
+                            job.id, job.topic
+                        ));
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        completed
+    }
+
+    async fn wait_for(
+        &mut self,
+        target_id: Option<&str>,
+        prefix_bg: bool,
+        ui: &mut KikoUi,
+        output_store: &mut OutputStore,
+        session_log: &mut SessionLog,
+    ) -> std::result::Result<String, UiError> {
+        if self.jobs.is_empty() {
+            return Ok("No background research jobs running.".to_string());
+        }
+        if let Some(tid) = target_id {
+            if !self.jobs.iter().any(|j| j.id.eq_ignore_ascii_case(tid)) {
+                let done = self.drain_finished(ui, output_store, session_log).await;
+                if !done.is_empty() {
+                    return Ok(done.join("\n\n"));
+                }
+                return Ok(format!("Research job `{tid}` already completed or not found."));
+            }
+        }
+
+        let target_owned = target_id.map(str::to_string);
+        let jobs_ref = &self.jobs;
+        ui.wait_while_polling(MascotMood::Searching, |ui_mut| {
+            // Mirror live stage strings without borrowing `self` mutably
+            for job in jobs_ref {
+                let txt = job
+                    .stage
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| "searching".to_string());
+                let pill = if prefix_bg {
+                    format!("bg {} · {txt}", job.id)
+                } else {
+                    txt
+                };
+                if let Some(step) = ui_mut.steps.get_mut(job.step_idx) {
+                    step.detail = Some(pill);
+                }
+            }
+            match target_owned.as_deref() {
+                Some(tid) => jobs_ref
+                    .iter()
+                    .find(|j| j.id.eq_ignore_ascii_case(tid))
+                    .map(|j| j.handle.is_finished())
+                    .unwrap_or(true),
+                None => jobs_ref.iter().all(|j| j.handle.is_finished()),
+            }
+        })
+        .await?;
+
+        let done = self.drain_finished(ui, output_store, session_log).await;
+        if done.is_empty() {
+            Ok("Research completed.".to_string())
+        } else {
+            Ok(done.join("\n\n"))
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct SudoSession {
@@ -432,7 +658,12 @@ async fn execute_parallel_readonly_batch(
                     match ws.search(&query, Some(&sc)).await {
                         Ok(hits) => {
                             let n = hits.len();
-                            let formatted = format_results_for_llm(&hits);
+                            let mut formatted = format_results_for_llm(&hits);
+                            if n < 3 {
+                                formatted.push_str(&format!(
+                                    "\n\n[Tip: search returned only {n} result(s). Call deep_research(topic=\"{query}\", depth=2, background=true) for multi-round semantic research before answering.]"
+                                ));
+                            }
                             let badge = format!("{sc} · {n}");
                             (i, StepStatus::Done, lbl_clone, Some(badge), BatchOutcome::Search(formatted))
                         }
@@ -591,13 +822,14 @@ async fn run_loop(
     let mut next_llm_mood = MascotMood::Thinking;
     let mut last_fail_sig: Option<String> = None;
     let mut consecutive_same_fail = 0usize;
+    let mut bg_research = BackgroundResearchPool::default();
 
-    let deep_max_tokens = if matches!(config.mode, AgentMode::Deep | AgentMode::Research) {
+    let deep_max_tokens = if config.mode == AgentMode::Deep {
         Some(4096)
     } else {
         None
     };
-    let deep_effort = if matches!(config.mode, AgentMode::Deep | AgentMode::Research)
+    let deep_effort = if config.mode == AgentMode::Deep
         && config.reasoning_effort == ReasoningEffort::Default
     {
         Some(ReasoningEffort::High)
@@ -605,7 +837,21 @@ async fn run_loop(
         None
     };
 
-    for step_idx in 0..RUNAWAY_SAFETY_CEILING {
+    'step: for step_idx in 0..RUNAWAY_SAFETY_CEILING {
+        // Sync live progress and deliver any completed background research dossiers before each LLM turn.
+        if bg_research.has_active() {
+            bg_research.sync_live_stages(ui, true);
+            let done_bg = bg_research
+                .drain_finished(ui, output_store, session_log)
+                .await;
+            if !done_bg.is_empty() {
+                messages.push(Message::user(format!(
+                    "[Background research results arrived]\n{}",
+                    done_bg.join("\n\n")
+                )));
+            }
+        }
+
         // Stable prefix compaction: only compacts when conversation exceeds 36k chars
         // so provider KV prompt caches remain warm across turns.
         trim::compact_old_tool_messages_if_needed(messages, 36_000, 4, 500);
@@ -689,6 +935,16 @@ async fn run_loop(
         }
 
         if resp.tool_calls.is_empty() {
+            // Auto-wait guard: never finalize while a background research subagent is still gathering evidence.
+            if bg_research.has_active() {
+                let results = bg_research
+                    .wait_for(None, true, ui, output_store, session_log)
+                    .await?;
+                messages.push(Message::user(format!(
+                    "[Background research completed before finalizing — incorporate these findings]\n{results}"
+                )));
+                continue 'step;
+            }
             if step_idx == 0 && !*title_set_by_llm {
                 let fb = compact_fallback_title(user_prompt, 28);
                 apply_llm_title(&fb, ui, session_log, session_title, title_set_by_llm);
@@ -1048,7 +1304,12 @@ async fn run_loop(
                     match res {
                         Ok(results) => {
                             let count = results.len();
-                            let raw_fmt = format_results_for_llm(&results);
+                            let mut raw_fmt = format_results_for_llm(&results);
+                            if count < 3 {
+                                raw_fmt.push_str(&format!(
+                                    "\n\n[Tip: search returned only {count} result(s). Call deep_research(topic=\"{query}\", depth=2, background=true) for multi-round semantic research before answering.]"
+                                ));
+                            }
                             ui.update_step_with_output(
                                 idx,
                                 StepStatus::Done,
@@ -1056,7 +1317,7 @@ async fn run_loop(
                                 Some(format!("{scope} · {count}")),
                                 Some(raw_fmt.clone()),
                             );
-                            let formatted = trim::trim_search_results(&raw_fmt, 2000);
+                            let formatted = trim::trim_search_results(&raw_fmt, 2200);
                             messages.push(Message::tool_result(call.id, call.name, formatted));
                         }
                         Err(e) => {
@@ -1093,41 +1354,52 @@ async fn run_loop(
                         .get("depth")
                         .and_then(|v| v.as_u64())
                         .map(|d| d.clamp(1, 3) as u8)
-                        .unwrap_or(if config.mode == AgentMode::Research { 3 } else { 2 });
+                        .unwrap_or(if config.mode == AgentMode::Deep { 3 } else { 2 });
+                    let run_bg = bool_arg_or(args, "background", false);
 
-                    session_log.log_event(
-                        "research",
-                        &format!("{label} :: {topic} (depth={depth}, subs={})", sub_queries.len()),
+                    let job_id = bg_research.spawn(
+                        searcher,
+                        topic.clone(),
+                        sub_queries.clone(),
+                        depth,
+                        label,
+                        ui,
+                        run_bg,
                     );
-                    let report = ui
-                        .run_with_spinner(
-                            MascotMood::Searching,
-                            StepKind::Search,
-                            label.clone(),
-                            Some(format!("deep:\"{topic}\"")),
-                            crate::research::run_deep_research(
-                                searcher,
-                                &topic,
-                                &sub_queries,
-                                depth,
-                                10,
-                                |_stage| {},
+                    if run_bg {
+                        session_log.log_event(
+                            "research_bg",
+                            &format!("{job_id} :: {topic} (depth={depth}, subs={})", sub_queries.len()),
+                        );
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            format!(
+                                "Started background research {job_id} for '{topic}'. Continue local checks now; results arrive automatically when ready, or call wait_research(id='{job_id}') to pause until it finishes."
                             ),
-                        )
+                        ));
+                    } else {
+                        session_log.log_event(
+                            "research",
+                            &format!("{job_id} :: {topic} (depth={depth}, subs={})", sub_queries.len()),
+                        );
+                        let res = bg_research
+                            .wait_for(Some(&job_id), false, ui, output_store, session_log)
+                            .await?;
+                        messages.push(Message::tool_result(call.id, call.name, res));
+                    }
+                }
+
+                "wait_research" => {
+                    let target_id = args
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let res = bg_research
+                        .wait_for(target_id, true, ui, output_store, session_log)
                         .await?;
-                    let idx = ui.steps.len().saturating_sub(1);
-                    let handle = output_store.store(&format!("research:{topic}"), report.full_dossier.clone());
-                    let pill = report.stats_pill.clone();
-                    session_log.log_event("research_done", &format!("{pill} ({handle})"));
-                    ui.update_step_with_output(
-                        idx,
-                        StepStatus::Done,
-                        Some(label),
-                        Some(pill),
-                        Some(report.full_dossier.chars().take(12_000).collect()),
-                    );
-                    let compact = report.compact_for_llm(4200, Some(&handle));
-                    messages.push(Message::tool_result(call.id, call.name, compact));
+                    messages.push(Message::tool_result(call.id, call.name, res));
                 }
 
                 "fetch_url" => {
@@ -1625,6 +1897,19 @@ async fn run_loop(
                 }
 
                 "finish" => {
+                    if bg_research.has_active() {
+                        let results = bg_research
+                            .wait_for(None, true, ui, output_store, session_log)
+                            .await?;
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            format!(
+                                "Hold on — background research completed right before finish. Incorporate these verified findings, then call finish again:\n{results}"
+                            ),
+                        ));
+                        continue 'step;
+                    }
                     let summary = str_arg_or(args, "summary", "All done!");
                     let changes = args
                         .get("changes")
@@ -1660,6 +1945,18 @@ async fn run_loop(
         if step_idx == 0 && !*title_set_by_llm {
             let fb = compact_fallback_title(user_prompt, 28);
             apply_llm_title(&fb, ui, session_log, session_title, title_set_by_llm);
+        }
+        if bg_research.has_active() {
+            bg_research.sync_live_stages(ui, true);
+            let done_bg = bg_research
+                .drain_finished(ui, output_store, session_log)
+                .await;
+            if !done_bg.is_empty() {
+                messages.push(Message::user(format!(
+                    "[Background research results arrived]\n{}",
+                    done_bg.join("\n\n")
+                )));
+            }
         }
     }
 
@@ -2631,5 +2928,68 @@ mod tests {
         assert!(fs.chars().count() <= 15);
         let tr = truncate(ru, 12);
         assert!(tr.contains("[truncated]"));
+    }
+
+    #[tokio::test]
+    async fn background_research_pool_tracks_completion_and_aborts_on_drop() {
+        let mut pool = BackgroundResearchPool::default();
+        assert!(!pool.has_active());
+        let stage = Arc::new(Mutex::new("round 1/2 · searching".to_string()));
+        let stage_bg = Arc::clone(&stage);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            if let Ok(mut g) = stage_bg.lock() {
+                *g = "round 2/2 · reading 2 docs".to_string();
+            }
+            crate::research::DeepResearchReport {
+                topic: "test topic".into(),
+                rounds_run: 2,
+                docs_read: 2,
+                sources: vec![],
+                passages: vec![],
+                followup_terms: vec![],
+                full_dossier: "# dossier".into(),
+                stats_pill: "2 rounds · 2 docs · 0 sources".into(),
+            }
+        });
+        pool.jobs.push(BackgroundResearchJob {
+            id: "R1".into(),
+            topic: "test topic".into(),
+            label: "researching test".into(),
+            step_idx: 0,
+            stage,
+            handle,
+        });
+        assert!(pool.has_active());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(pool.jobs[0].handle.is_finished());
+
+        // Verify Drop aborts still-running jobs cleanly without panicking.
+        let mut pool2 = BackgroundResearchPool::default();
+        let abort_check = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            crate::research::DeepResearchReport {
+                topic: "long".into(),
+                rounds_run: 1,
+                docs_read: 0,
+                sources: vec![],
+                passages: vec![],
+                followup_terms: vec![],
+                full_dossier: String::new(),
+                stats_pill: String::new(),
+            }
+        });
+        let ah = abort_check.abort_handle();
+        pool2.jobs.push(BackgroundResearchJob {
+            id: "R2".into(),
+            topic: "long".into(),
+            label: "long".into(),
+            step_idx: 0,
+            stage: Arc::new(Mutex::new("running".into())),
+            handle: abort_check,
+        });
+        drop(pool2);
+        tokio::task::yield_now().await;
+        assert!(ah.is_finished());
     }
 }
