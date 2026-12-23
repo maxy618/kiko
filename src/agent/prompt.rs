@@ -416,4 +416,26 @@ mod tests {
         assert!(deep_sys.contains("POST-CHANGE AUDIT"));
         assert!(deep_sys.contains("## Host Memory"));
     }
+
+    #[test]
+    fn prompt_and_toolsets_vary_cleanly_across_all_modes() {
+        let profile = SystemProfile::probe();
+        for mode in [AgentMode::Fast, AgentMode::Normal, AgentMode::Deep, AgentMode::Safe] {
+            let sys = build_system_prompt(&profile, mode, false, None);
+            assert!(!sys.contains("## Host Memory"));
+            assert!(!sys.trim().is_empty());
+            let tools = build_tools(mode);
+            assert!(tools.iter().any(|t| t.name == "check_system"));
+            assert!(tools.iter().any(|t| t.name == "finish"));
+            if mode == AgentMode::Safe {
+                assert!(!tools.iter().any(|t| t.name == "run_command" || t.name == "edit_file"));
+            } else {
+                assert!(tools.iter().any(|t| t.name == "run_command"));
+                assert!(tools.iter().any(|t| t.name == "edit_file"));
+            }
+        }
+        let search_on = build_system_prompt(&profile, AgentMode::Normal, true, None);
+        let search_off = build_system_prompt(&profile, AgentMode::Normal, false, None);
+        assert_ne!(search_on, search_off);
+    }
 }

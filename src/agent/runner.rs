@@ -26,7 +26,7 @@ const LOOP_GUARD_IDENTICAL_FAILS: usize = 5;
 const RUNAWAY_SAFETY_CEILING: usize = 200;
 
 #[derive(Default)]
-struct SudoSession {
+pub(crate) struct SudoSession {
     keepalive: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -57,7 +57,7 @@ impl SudoSession {
         }));
     }
 
-    async fn ensure_authenticated(&mut self, ui: &mut KikoUi) -> std::result::Result<bool, UiError> {
+    pub(crate) async fn ensure_authenticated(&mut self, ui: &mut KikoUi) -> std::result::Result<bool, UiError> {
         let already = Command::new("sudo")
             .args(["-n", "true"])
             .stdin(Stdio::null())
@@ -251,6 +251,7 @@ pub async fn run_agent(
             &mut session_title,
             &mut title_set_by_llm,
             &mut sudo_session,
+            &mut all_changes,
         )
         .await;
 
@@ -388,6 +389,13 @@ fn tool_call_to_readonly_task(call: &ToolCall) -> ReadonlyTask {
     }
 }
 
+enum BatchOutcome {
+    Shell { ctx: String, out: String },
+    Web { ctx: String, text: String },
+    Search(String),
+    Err(String),
+}
+
 /// Runs multiple read-only inspections/searches/fetches concurrently while keeping the TUI
 /// lively at ~13 FPS and updating each individual row the instant it completes.
 #[allow(clippy::too_many_arguments)]
@@ -409,7 +417,7 @@ async fn execute_parallel_readonly_batch(
     let mut active_kinds = vec![None::<StepKind>; count];
     let mut step_indices = vec![None::<usize>; count];
     let mut task_meta: Vec<(String, String)> = Vec::with_capacity(count);
-    let mut set: JoinSet<(usize, StepStatus, String, Option<String>, String)> = JoinSet::new();
+    let mut set: JoinSet<(usize, StepStatus, String, Option<String>, BatchOutcome)> = JoinSet::new();
 
     // Update mascot mood based on highest-signal active kind
     let pick_mood = |kinds: &[Option<StepKind>]| -> MascotMood {
@@ -447,7 +455,7 @@ async fn execute_parallel_readonly_batch(
                 set.spawn(async move {
                     let out = run_readonly_shell(&command).await;
                     let pill = summarize_check_pill(&out);
-                    (i, StepStatus::Done, label, pill, format!("{ctx}\x00{out}"))
+                    (i, StepStatus::Done, label, pill, BatchOutcome::Shell { ctx, out })
                 });
             }
             ReadonlyTask::Search { query, scope, label } => {
@@ -467,14 +475,14 @@ async fn execute_parallel_readonly_batch(
                             let n = hits.len();
                             let formatted = format_results_for_llm(&hits);
                             let badge = format!("{sc} · {n}");
-                            (i, StepStatus::Done, lbl_clone, Some(badge), format!("OK\x00{formatted}"))
+                            (i, StepStatus::Done, lbl_clone, Some(badge), BatchOutcome::Search(formatted))
                         }
                         Err(e) => (
                             i,
                             StepStatus::Warn,
                             lbl_clone,
                             Some(format!("{sc} err")),
-                            format!("ERR\x00Search error: {e}"),
+                            BatchOutcome::Err(format!("Search error: {e}")),
                         ),
                     }
                 });
@@ -495,14 +503,14 @@ async fn execute_parallel_readonly_batch(
                             StepStatus::Done,
                             label,
                             Some("read".to_string()),
-                            format!("WEB:{ctx}\x00{text}"),
+                            BatchOutcome::Web { ctx, text },
                         ),
                         Err(e) => (
                             i,
                             StepStatus::Warn,
                             label,
                             Some("fetch err".to_string()),
-                            format!("ERR\x00Fetch error: {e}"),
+                            BatchOutcome::Err(format!("Fetch error: {e}")),
                         ),
                     }
                 });
@@ -558,17 +566,22 @@ async fn execute_parallel_readonly_batch(
         while !set.is_empty() {
             tokio::select! {
                 Some(joined) = set.join_next() => {
-                    if let Ok((idx, status, lbl, pill, packed)) = joined {
+                    if let Ok((idx, status, lbl, pill, outcome)) = joined {
                         active_kinds[idx] = None;
-                        let (tag, payload) = packed.split_once('\x00').unwrap_or(("", &packed));
-                        let final_for_llm = if let Some(ctx) = tag.strip_prefix("WEB:") {
-                            trim::trim_and_store_web(output_store, &task_meta[idx].1, payload, ctx, 2800)
-                        } else if tag == "OK" {
-                            trim::trim_search_results(payload, 2000)
-                        } else if tag == "ERR" {
-                            payload.to_string()
-                        } else {
-                            trim::trim_and_store_shell(output_store, &task_meta[idx].1, payload, tag, 2200)
+                        let (final_for_llm, raw_for_trace) = match outcome {
+                            BatchOutcome::Web { ctx, text } => {
+                                let trimmed = trim::trim_and_store_web(output_store, &task_meta[idx].1, &text, &ctx, 2800);
+                                (trimmed, text)
+                            }
+                            BatchOutcome::Search(payload) => {
+                                let trimmed = trim::trim_search_results(&payload, 2000);
+                                (trimmed, payload)
+                            }
+                            BatchOutcome::Err(payload) => (payload.clone(), payload),
+                            BatchOutcome::Shell { ctx, out } => {
+                                let trimmed = trim::trim_and_store_shell(output_store, &task_meta[idx].1, &out, &ctx, 2200);
+                                (trimmed, out)
+                            }
                         };
                         if let Some(s_idx) = step_indices[idx] {
                             ui.update_step_with_output(
@@ -576,7 +589,7 @@ async fn execute_parallel_readonly_batch(
                                 status,
                                 Some(lbl),
                                 pill,
-                                Some(payload.chars().take(12_000).collect()),
+                                Some(raw_for_trace.chars().take(12_000).collect()),
                             );
                         }
                         results[idx] = final_for_llm;
@@ -614,6 +627,7 @@ async fn run_loop(
     session_title: &mut String,
     title_set_by_llm: &mut bool,
     sudo_session: &mut SudoSession,
+    all_changes: &mut Vec<String>,
 ) -> std::result::Result<FinalSummary, UiError> {
     let mut next_llm_mood = MascotMood::Thinking;
     let mut last_fail_sig: Option<String> = None;
@@ -736,11 +750,17 @@ async fn run_loop(
         let tool_calls = resp.tool_calls;
         messages.push(Message::assistant(clean_text, tool_calls.clone()));
 
-        // Execute multiple read-only calls in parallel when emitted together!
+        // Execute multiple read-only calls in parallel when emitted together (even alongside update_todo!).
         let readonly_count = tool_calls.iter().filter(|c| is_readonly_tool_call(c)).count();
-        if readonly_count >= 2 && tool_calls.iter().all(is_readonly_tool_call) {
+        let all_parallel_safe = tool_calls
+            .iter()
+            .all(|c| is_readonly_tool_call(c) || c.name == "update_todo");
+        if readonly_count >= 2 && all_parallel_safe {
             if !*title_set_by_llm {
                 for c in &tool_calls {
+                    if c.name == "update_todo" {
+                        continue;
+                    }
                     if let Some(t) = c
                         .arguments
                         .get("title")
@@ -753,7 +773,67 @@ async fn run_loop(
                     }
                 }
             }
-            let tasks: Vec<ReadonlyTask> = tool_calls.iter().map(tool_call_to_readonly_task).collect();
+            // Apply any `update_todo` calls first so the plan bar updates immediately.
+            let mut ro_calls = Vec::new();
+            let mut todo_results: Vec<(String, String, String)> = Vec::new();
+            for call in &tool_calls {
+                if call.name == "update_todo" {
+                    let args = &call.arguments;
+                    let title = args.get("title").and_then(|v| v.as_str()).map(String::from);
+                    let reason = args
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    if let Some(ref r) = reason {
+                        next_llm_mood = MascotMood::Planning;
+                        ui.set_mood(MascotMood::Planning);
+                        session_log.log_event("plan", r);
+                    }
+                    let (items, notes) = parse_todo_items_with_notes(args.get("items"));
+                    if !items.is_empty() {
+                        ui.set_todos(title.clone(), items.clone());
+                        let note = match title.as_deref().filter(|t| !t.trim().is_empty()) {
+                            Some(t) => format!("{t} ({} steps)", items.len()),
+                            None => format!("{} steps", items.len()),
+                        };
+                        session_log.log_event("todo", &note);
+                        let mut checklist_lines = Vec::new();
+                        if let Some(ref r) = reason {
+                            checklist_lines.push(format!("Reason: {r}"));
+                            checklist_lines.push(String::new());
+                        }
+                        for (i, item) in items.iter().enumerate() {
+                            let mark = match item.status {
+                                TodoStatus::Done => "✓",
+                                TodoStatus::InProgress => "●",
+                                TodoStatus::Skipped => "-",
+                                TodoStatus::Pending => "○",
+                            };
+                            if let Some(detail) = notes.get(i).and_then(|n| n.as_deref()) {
+                                session_log.log_event("todo_note", &format!("{}. {}: {detail}", i + 1, item.text));
+                                checklist_lines.push(format!("{mark} {}. {} — {detail}", i + 1, item.text));
+                            } else {
+                                checklist_lines.push(format!("{mark} {}. {}", i + 1, item.text));
+                            }
+                        }
+                        ui.push_trace_with_output(
+                            StepKind::Todo,
+                            StepStatus::Done,
+                            note,
+                            reason,
+                            Some(checklist_lines.join("\n")),
+                        );
+                        todo_results.push((call.id.clone(), call.name.clone(), "Todo list updated.".to_string()));
+                    } else {
+                        todo_results.push((call.id.clone(), call.name.clone(), "No valid todo items provided.".to_string()));
+                    }
+                } else {
+                    ro_calls.push(call);
+                }
+            }
+            let tasks: Vec<ReadonlyTask> = ro_calls.iter().map(|c| tool_call_to_readonly_task(c)).collect();
             let batch_out = execute_parallel_readonly_batch(
                 ui,
                 searcher,
@@ -765,8 +845,16 @@ async fn run_loop(
                 session_log,
             )
             .await?;
-            for (call, out) in tool_calls.into_iter().zip(batch_out.into_iter()) {
-                messages.push(Message::tool_result(call.id, call.name, out));
+            let mut ro_iter = ro_calls.into_iter().zip(batch_out.into_iter());
+            let mut td_iter = todo_results.into_iter();
+            for orig in &tool_calls {
+                if orig.name == "update_todo" {
+                    if let Some((id, name, res)) = td_iter.next() {
+                        messages.push(Message::tool_result(id, name, res));
+                    }
+                } else if let Some((call, out)) = ro_iter.next() {
+                    messages.push(Message::tool_result(call.id.clone(), call.name.clone(), out));
+                }
             }
             if step_idx == 0 && !*title_set_by_llm {
                 let fb = compact_fallback_title(user_prompt, 28);
@@ -1211,6 +1299,10 @@ async fn run_loop(
                                     match undo::apply_file_edit(target, &old_text, &new_text, &label, needs_sudo) {
                                         Ok((entry, _)) => {
                                             session_log.log_event("edit", &format!("{path_str} (+{added} -{removed})"));
+                                            let change_desc = format!("edited {path_str} (+{added} -{removed})");
+                                            if !all_changes.iter().any(|x| x.eq_ignore_ascii_case(&change_desc)) {
+                                                all_changes.push(change_desc);
+                                            }
                                             ui.push_completed_step_with_output(
                                                 StepKind::Edit,
                                                 StepStatus::Done,
@@ -1447,7 +1539,7 @@ async fn run_loop(
                                             }
                                             StepStatus::Error
                                         };
-                                        ui.update_step(
+                                        ui.update_step_with_output(
                                             idx,
                                             status,
                                             Some(label.clone()),
@@ -1456,8 +1548,11 @@ async fn run_loop(
                                             } else {
                                                 format!("exit {code}")
                                             }),
+                                            Some(out.chars().take(12_000).collect()),
                                         );
-                                        let trimmed = trim::trim_shell_output(
+                                        let trimmed = trim::trim_and_store_shell(
+                                            output_store,
+                                            &approved_cmd,
                                             &out,
                                             &format!("{user_prompt} {label} {approved_cmd}"),
                                             2200,
@@ -2102,23 +2197,38 @@ async fn run_readonly_shell(cmd: &str) -> String {
 
 /// Produces a crisp, tiny pill label instead of ugly truncated filesystem paths.
 fn summarize_check_pill(raw: &str) -> Option<String> {
-    let line = raw
+    let stdout_lines: Vec<&str> = raw
         .lines()
         .skip_while(|l| !l.starts_with("stdout:"))
         .skip(1)
-        .find(|l| !l.trim().is_empty())
+        .take_while(|l| !l.starts_with("stderr:"))
+        .filter(|l| !l.trim().is_empty())
         .map(str::trim)
-        .unwrap_or("");
+        .collect();
+    let line = stdout_lines.first().copied().unwrap_or("");
     if line.is_empty() {
         let code = raw
             .lines()
             .next()
             .and_then(|l| l.strip_prefix("exit_code: "))
             .unwrap_or("0");
-        return if code == "0" {
-            Some("ok".into())
-        } else {
+        if code == "0" {
+            return Some("ok".into());
+        }
+        let err_line = raw
+            .lines()
+            .skip_while(|l| !l.starts_with("stderr:"))
+            .skip(1)
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim().to_lowercase())
+            .unwrap_or_default();
+        return if err_line.contains("not found")
+            || err_line.contains("not installed")
+            || err_line.contains("no such file")
+        {
             Some("not found".into())
+        } else {
+            Some(format!("exit {code}"))
         };
     }
     let lower = line.to_lowercase();
@@ -2133,19 +2243,10 @@ fn summarize_check_pill(raw: &str) -> Option<String> {
     }
     if line.chars().count() <= 16 {
         Some(line.to_string())
+    } else if stdout_lines.len() > 1 {
+        Some(format!("{} lines", stdout_lines.len()))
     } else {
-        let non_empty = raw
-            .lines()
-            .skip_while(|l| !l.starts_with("stdout:"))
-            .skip(1)
-            .take_while(|l| !l.starts_with("stderr:"))
-            .filter(|l| !l.trim().is_empty())
-            .count();
-        if non_empty > 1 {
-            Some(format!("{non_empty} lines"))
-        } else {
-            Some("ok".into())
-        }
+        Some("ok".into())
     }
 }
 
@@ -2171,7 +2272,8 @@ fn apply_llm_title(
 }
 
 fn extract_inline_title(raw: &str) -> (String, Option<String>) {
-    let lower = raw.to_lowercase();
+    // ASCII lowercasing strictly preserves byte offsets for any UTF-8 input (e.g. `İ`, `K`).
+    let lower = raw.to_ascii_lowercase();
     let Some(start) = lower.find("[title:") else {
         return (raw.to_string(), None);
     };
@@ -2431,5 +2533,90 @@ mod tests {
         assert!(needs_interactive_tty("vim /etc/fstab", false));
         assert!(!needs_interactive_tty("unzip -o foo.zip", true));
         assert!(command_uses_sudo("unzip -o foo.zip", true));
+    }
+
+    #[test]
+    fn summarize_check_pill_never_emits_stderr_marker() {
+        assert_eq!(
+            summarize_check_pill("exit_code: 0\nstdout:\n\nstderr:\n"),
+            Some("ok".into())
+        );
+        assert_eq!(
+            summarize_check_pill("exit_code: 1\nstdout:\n\nstderr:\nwhich: no obsidian in (/usr/bin)\n"),
+            Some("exit 1".into())
+        );
+        assert_eq!(
+            summarize_check_pill("exit_code: 1\nstdout:\n\nstderr:\ncommand not found\n"),
+            Some("not found".into())
+        );
+        assert_eq!(
+            summarize_check_pill("exit_code: 0\nstdout:\n\nstderr:\nsome warning\n"),
+            Some("ok".into())
+        );
+        assert_eq!(
+            summarize_check_pill("exit_code: 0\nstdout:\n---\nstderr:\n"),
+            Some("ok".into())
+        );
+        assert_eq!(
+            summarize_check_pill("exit_code: 0\nstdout:\nline one is longer than 16 chars\nline two\nstderr:\n"),
+            Some("2 lines".into())
+        );
+        assert_eq!(
+            summarize_check_pill("exit_code: 0\nstdout:\n1.0.1\nstderr:\n"),
+            Some("1.0.1".into())
+        );
+        assert_ne!(
+            summarize_check_pill("exit_code: 0\nstdout:\n\nstderr:\nfoo\n").as_deref(),
+            Some("stderr:")
+        );
+    }
+
+    #[test]
+    fn extract_inline_title_handles_turkish_i_kelvin_cyrillic_and_unclosed() {
+        // Turkish capital I with dot expands in Unicode `.to_lowercase()`, so ASCII lowercase is critical!
+        let (clean, title) = extract_inline_title("İİİ [TITLE: установка драйвера] Готово.");
+        assert_eq!(title.as_deref(), Some("установка драйвера"));
+        assert_eq!(clean, "İİİ  Готово.");
+
+        let (c2, t2) = extract_inline_title("K kelvin [title: test] ok");
+        assert_eq!(t2.as_deref(), Some("test"));
+        assert!(c2.contains("kelvin"));
+
+        let (c3, t3) = extract_inline_title("[title: unclosed bracket here");
+        assert_eq!(t3, None);
+        assert_eq!(c3, "[title: unclosed bracket here");
+
+        let (c4, t4) = extract_inline_title("[title:   ] plain text");
+        assert_eq!(t4, None);
+        assert_eq!(c4, "plain text");
+    }
+
+    #[test]
+    fn parses_todo_items_with_notes_and_statuses() {
+        let val = json!([
+            { "text": "Audit sysfs", "status": "done", "note": "intel_pstate" },
+            { "title": "Apply fix", "status": "active" },
+            { "text": "Skip optional", "status": "cancelled" },
+            { "text": "Verify", "status": "unknown" },
+            { "text": "   ", "status": "done" }
+        ]);
+        let (items, notes) = parse_todo_items_with_notes(Some(&val));
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].status, TodoStatus::Done);
+        assert_eq!(notes[0].as_deref(), Some("intel_pstate"));
+        assert_eq!(items[1].text, "Apply fix");
+        assert_eq!(items[1].status, TodoStatus::InProgress);
+        assert_eq!(items[2].status, TodoStatus::Skipped);
+        assert_eq!(items[3].status, TodoStatus::Pending);
+    }
+
+    #[test]
+    fn first_sentence_and_truncate_are_utf8_safe() {
+        let ru = "Привет мир! Это очень длинная строка на русском языке 🚀.";
+        let fs = first_sentence(ru, 15);
+        assert!(fs.ends_with('…'));
+        assert!(fs.chars().count() <= 15);
+        let tr = truncate(ru, 12);
+        assert!(tr.contains("[truncated]"));
     }
 }

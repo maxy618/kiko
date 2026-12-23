@@ -736,4 +736,41 @@ mod tests {
         assert!(store.len() <= MAX_STORE_ENTRIES);
         assert!(store.get("#1").is_none());
     }
+
+    #[test]
+    fn output_store_handles_utf8_missing_id_and_clamped_ranges() {
+        let mut store = OutputStore::new();
+        assert!(store.query("#999", "foo", 500).is_err());
+
+        let id = store.store("dmesg", "Ошибка видеодрайвера nvidia\nвторая строка\nтретья строка 🚀\n".to_string());
+        let hit = store.query(&id, "видеодрайвера", 500).unwrap();
+        assert!(hit.contains("nvidia"));
+
+        let head = store.query(&id, "head:2", 500).unwrap();
+        assert!(head.contains("1: Ошибка"));
+        assert!(head.contains("2: вторая"));
+
+        let huge_range = store.query(&id, "lines:1-999", 500).unwrap();
+        assert!(huge_range.contains("третья строка"));
+
+        let empty_id = store.store("empty", String::new());
+        let empty_res = store.query(&empty_id, "tail:10", 500).unwrap();
+        assert!(!empty_res.is_empty());
+
+        let zero_range = store.query(&id, "lines:50-10", 500).unwrap();
+        assert!(!zero_range.is_empty());
+    }
+
+    #[test]
+    fn compact_old_tool_messages_keeps_recent_turns_intact() {
+        let mut msgs = vec![Message::user("start")];
+        for i in 0..8 {
+            msgs.push(Message::tool_result(format!("c{i}"), "check_system", "z".repeat(700)));
+        }
+        assert!(compact_old_tool_messages_if_needed(&mut msgs, 2000, 2, 200));
+        // Last 2 tool results stay full length!
+        assert_eq!(msgs[msgs.len() - 1].content.len(), 700);
+        assert_eq!(msgs[msgs.len() - 2].content.len(), 700);
+        assert!(msgs[1].content.contains("[earlier output compacted]"));
+    }
 }

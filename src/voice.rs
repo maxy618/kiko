@@ -241,6 +241,11 @@ pub async fn ensure_voice_ready(
         }
 
         if installed_native {
+            // Remove stale legacy whisperfile once native whisper-cli is ready (~60 MB saved).
+            let legacy = engine_path();
+            if legacy != native && legacy.is_file() {
+                let _ = fs::remove_file(&legacy);
+            }
             Some(native)
         } else {
             let local_engine = engine_path();
@@ -1005,5 +1010,17 @@ mod tests {
         assert_eq!(compute_audio_ctx(44 + 160_000), Some(384));
         // >= 24s uses full model context
         assert_eq!(compute_audio_ctx(44 + 16_000 * 2 * 25), None);
+    }
+
+    #[test]
+    fn handles_empty_and_odd_length_pcm_buffers_safely() {
+        assert_eq!(compute_rms_bar(&[]), 0);
+        assert_eq!(compute_rms_bar(&[42]), 0);
+        assert!(!has_speech(&[]));
+        assert!(!has_speech(&[1, 2, 3]));
+        let empty_wav = encode_wav_s16le(&[], 16_000);
+        assert_eq!(empty_wav.len(), 44);
+        assert_eq!(u32::from_le_bytes(empty_wav[40..44].try_into().unwrap()), 0);
+        assert_eq!(clean_transcript("  [music] (applause) [BLANK_AUDIO] hello   world  "), "hello world");
     }
 }

@@ -251,6 +251,7 @@ async fn main() -> Result<()> {
             // Startup update notification banner when enabled & interactive
             if cfg.auto_check_updates
                 && !updater::is_disabled()
+                && (updater::can_self_update() || std::env::var("KIKO_FAKE_UPDATE_VERSION").is_ok())
                 && io::stdout().is_terminal()
                 && piped_stdin.is_none()
             {
@@ -516,7 +517,20 @@ async fn run_undo_cli(
         .await;
 
     match act {
-        Ok(ConfirmAction::Run(_)) => match undo::restore_entry(&picked.id) {
+        Ok(ConfirmAction::Run(_)) => {
+            if picked.needs_sudo {
+                let mut sudo_session = agent::runner::SudoSession::default();
+                let ok = sudo_session.ensure_authenticated(&mut ui).await.unwrap_or(false);
+                if !ok {
+                    if anchor_origin_y.is_some() {
+                        ui.cancel_and_restore();
+                    } else {
+                        ui.finish_with_summary("Undo cancelled (sudo auth required).", None, true);
+                    }
+                    return Ok(());
+                }
+            }
+            match undo::restore_entry(&picked.id) {
             Ok(msg) => {
                 if anchor_origin_y.is_some() {
                     ui.cancel_and_restore();
@@ -527,7 +541,8 @@ async fn run_undo_cli(
             Err(e) => {
                 ui.finish_with_summary(&format!("Restore failed: {e}"), None, true);
             }
-        },
+            }
+        }
         _ => {
             if anchor_origin_y.is_some() {
                 ui.cancel_and_restore();
@@ -537,6 +552,38 @@ async fn run_undo_cli(
         }
     }
     Ok(())
+}
+
+pub(crate) fn parse_history_line(line: &str, is_fish: bool) -> Option<String> {
+    let raw = if is_fish {
+        line.trim().strip_prefix("- cmd:")?.trim()
+    } else if let Some(rest) = line.strip_prefix(": ") {
+        // Zsh extended history format: `: <unix_ts>:<duration>;<command>`
+        if let Some((meta, cmd)) = rest.split_once(';') {
+            let is_zsh_meta = meta
+                .split_once(':')
+                .is_some_and(|(ts, dur)| {
+                    !ts.is_empty()
+                        && !dur.is_empty()
+                        && ts.chars().all(|c| c.is_ascii_digit())
+                        && dur.chars().all(|c| c.is_ascii_digit())
+                });
+            if is_zsh_meta {
+                cmd.trim()
+            } else {
+                line.trim()
+            }
+        } else {
+            line.trim()
+        }
+    } else {
+        line.trim()
+    };
+
+    if raw.is_empty() || raw == "kiko" || raw.starts_with("kiko ") {
+        return None;
+    }
+    Some(raw.to_string())
 }
 
 fn read_last_history_command() -> Option<String> {
@@ -557,19 +604,46 @@ fn read_last_history_command() -> Option<String> {
         };
         let is_fish = path.to_string_lossy().contains("fish_history");
         for line in raw.lines().rev() {
-            let cmd = if is_fish {
-                line.trim().strip_prefix("- cmd:").map(str::trim)
-            } else if let Some((_, rest)) = line.split_once(';') {
-                Some(rest.trim())
-            } else {
-                Some(line.trim())
-            };
-            let Some(c) = cmd else { continue };
-            if c.is_empty() || c.starts_with("kiko") {
-                continue;
+            if let Some(c) = parse_history_line(line, is_fish) {
+                return Some(c);
             }
-            return Some(c.to_string());
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_history_line;
+
+    #[test]
+    fn parses_bash_zsh_and_fish_history_without_truncating_semicolons() {
+        assert_eq!(
+            parse_history_line("cd /tmp; make -j4", false).as_deref(),
+            Some("cd /tmp; make -j4")
+        );
+        assert_eq!(
+            parse_history_line(": 1700000000:0;sudo dnf upgrade -y", false).as_deref(),
+            Some("sudo dnf upgrade -y")
+        );
+        assert_eq!(
+            parse_history_line(": 1700000000:12;cd /tmp; ls -la", false).as_deref(),
+            Some("cd /tmp; ls -la")
+        );
+        assert_eq!(
+            parse_history_line(": notatime:0;echo hi", false).as_deref(),
+            Some(": notatime:0;echo hi")
+        );
+        assert_eq!(
+            parse_history_line("- cmd: cargo test --all", true).as_deref(),
+            Some("cargo test --all")
+        );
+        assert_eq!(parse_history_line("kiko", false), None);
+        assert_eq!(parse_history_line("kiko fix my wifi", false), None);
+        assert_eq!(parse_history_line("   ", false), None);
+        assert_eq!(
+            parse_history_line("kikotool --status", false).as_deref(),
+            Some("kikotool --status")
+        );
+    }
 }

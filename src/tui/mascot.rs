@@ -841,4 +841,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn shimmer_and_verb_lists_are_clean_and_bounded() {
+        for v in THINKING_VERBS
+            .iter()
+            .chain(PLANNING_VERBS.iter())
+            .chain(SEARCHING_VERBS.iter())
+            .chain(READING_VERBS.iter())
+            .chain(WORKING_VERBS.iter())
+        {
+            assert!(!v.trim().is_empty());
+            assert!(v.chars().count() <= 14, "verb too long for mascot stage: {v}");
+        }
+        // Very narrow max_w still never panics or exceeds width
+        for w in [0usize, 1, 3, 6, 15] {
+            let sp = render_shimmer_spans(MascotMood::Searching, 17, 9, w);
+            let total: usize = sp.iter().map(|s| s.content.width()).sum();
+            assert!(total <= w, "shimmer exceeded max_w={w}: total={total}");
+        }
+    }
 }

@@ -505,4 +505,13 @@ MemAvailable:    8192000 kB
         assert!(block.contains("Distro:"));
         assert!(block.contains("App install backends:"));
     }
+
+    #[test]
+    fn parses_arch_debian_nixos_and_meminfo_edges() {
+        let arch = parse_os_release("# comment\nNAME=\"Arch Linux\"\nID=arch\nBUILD_ID=rolling\n");
+        assert_eq!(arch.get("ID").map(String::as_str), Some("arch"));
+        let nix = parse_os_release("ID=nixos\nVERSION_ID=\"24.11\"\nPRETTY_NAME='NixOS 24.11'\n");
+        assert_eq!(nix.get("PRETTY_NAME").map(String::as_str), Some("NixOS 24.11"));
+        assert_eq!(parse_proc_meminfo("garbage"), (0, 0));
+    }
 }

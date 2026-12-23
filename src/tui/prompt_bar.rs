@@ -1162,7 +1162,16 @@ async fn read_inline_action_with_toggles(
                             match key.code {
                                 KeyCode::Enter => {
                                     let query = state.text().trim().to_string();
-                                    if !query.is_empty() {
+                                    if let Some(fact) = parse_remember_command(&query) {
+                                        let mut mem = MemoryStore::load();
+                                        mem.save_fact(fact, MemoryTier::Core, None);
+                                        let _ = mem.save();
+                                        state.clear();
+                                        status_notice = Some((
+                                            "saved to memory".to_string(),
+                                            Instant::now() + Duration::from_secs(2),
+                                        ));
+                                    } else if !query.is_empty() {
                                         clear_from(origin_y);
                                         guard.restore();
                                         if query.eq_ignore_ascii_case("/settings")
@@ -1192,21 +1201,6 @@ async fn read_inline_action_with_toggles(
                                 }
                             }
                         }
-                    }
-                }
-
-                // Intercept `/remember <fact>` without closing the prompt bar
-                if key.code == KeyCode::Enter && matches!(voice_state, BarVoiceState::Idle) {
-                    let q = state.text().trim().to_string();
-                    if let Some(fact) = parse_remember_command(&q) {
-                        let mut mem = MemoryStore::load();
-                        mem.save_fact(fact, MemoryTier::Core, None);
-                        let _ = mem.save();
-                        state.clear();
-                        status_notice = Some((
-                            "saved to memory".to_string(),
-                            Instant::now() + Duration::from_secs(2),
-                        ));
                     }
                 }
 
@@ -1470,8 +1464,9 @@ fn render_voice_download_bar(
 ) -> usize {
     let mut stdout = io::stdout();
     let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::CurrentLine));
+    let pct = pct.min(100);
     let filled = (pct as usize * 10) / 100;
-    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10usize.saturating_sub(filled)));
     let dl_mb = dl as f64 / (1024.0 * 1024.0);
     let tot_mb = tot as f64 / (1024.0 * 1024.0);
     let size_txt = if tot > 0 {
@@ -1758,9 +1753,19 @@ fn is_alt(key: &KeyEvent, ch: char) -> bool {
 
 pub fn parse_remember_command(input: &str) -> Option<&str> {
     let trimmed = input.trim();
-    let rest = trimmed
-        .strip_prefix("/remember ")
-        .or_else(|| trimmed.strip_prefix("/mem "))?;
+    let rest = if trimmed.len() >= 10
+        && trimmed.is_char_boundary(10)
+        && trimmed[..10].eq_ignore_ascii_case("/remember ")
+    {
+        &trimmed[10..]
+    } else if trimmed.len() >= 5
+        && trimmed.is_char_boundary(5)
+        && trimmed[..5].eq_ignore_ascii_case("/mem ")
+    {
+        &trimmed[5..]
+    } else {
+        return None;
+    };
     let fact = rest.trim();
     if fact.is_empty() {
         None
@@ -1959,5 +1964,62 @@ mod tests {
         let (b2, _, _) = s2.visible_segments(40);
         assert!(b2.iter().any(|seg| matches!(seg, DisplaySegment::PasteBadge(b) if b == " 11 chars ")));
         assert_eq!(s2.text(), "fix: line1\nline2");
+    }
+
+    #[test]
+    fn parse_remember_command_handles_ascii_cyrillic_and_edge_cases() {
+        assert_eq!(
+            parse_remember_command("/remember prefer flatpak over snap"),
+            Some("prefer flatpak over snap")
+        );
+        assert_eq!(
+            parse_remember_command("/REMEMBER   используй dnf5   "),
+            Some("используй dnf5")
+        );
+        assert_eq!(parse_remember_command("/remember"), None);
+        assert_eq!(parse_remember_command("/remember    "), None);
+        assert_eq!(parse_remember_command("remember foo"), None);
+        assert_eq!(parse_remember_command("/settings"), None);
+    }
+
+    #[test]
+    fn walker_stays_in_bounds_across_narrow_and_wide_terminals() {
+        for width in [15usize, 24, 40, 80, 120, 200] {
+            let mut w = WalkerState::new(0x1234_5678, 10, width);
+            let max_allowed = width.saturating_sub(10).max(1) as isize;
+            for t in 1..=400 {
+                w.step(width, t);
+                assert!(w.x >= 0 && w.x <= max_allowed, "x={} out of 0..={max_allowed} at width={width}", w.x);
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_line_state_utf8_cyrillic_emoji_editing() {
+        let mut s = PromptLineState::new(Some("привет 🚀 мир"));
+        s.move_left();
+        s.move_left();
+        s.move_left();
+        s.backspace();
+        assert!(s.text().contains("🚀"));
+        s.clear();
+        assert!(s.is_empty());
+        assert_eq!(s.text(), "");
+        // Cyrillic paste badge uses char count, not UTF-8 byte count
+        let cyr = "привет ".repeat(20);
+        s.insert_paste(cyr.clone());
+        let expected_chars = cyr.chars().count();
+        let (before, _, _) = s.visible_segments(40);
+        assert!(before.iter().any(|seg| matches!(seg, DisplaySegment::PasteBadge(b) if b == &format!(" {expected_chars} chars "))));
+        assert_eq!(s.text(), cyr);
+    }
+
+    #[test]
+    fn sky_row_is_deterministic_and_bounded() {
+        for width in [12usize, 30, 80, 160] {
+            let r1 = format_sky_row(2, width, 10, 77, Some((10, 22)));
+            let r2 = format_sky_row(2, width, 10, 77, Some((10, 22)));
+            assert_eq!(r1, r2);
+        }
     }
 }

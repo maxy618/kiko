@@ -642,4 +642,12 @@ mod tests {
         assert!(!plain.supported);
         assert_eq!(plain.options, vec![ReasoningEffort::Default]);
     }
+
+    #[test]
+    fn parses_malformed_and_empty_model_lists_safely() {
+        assert!(parse_openai_models(&json!({})).is_empty());
+        assert!(parse_openai_models(&json!({"data": "oops"})).is_empty());
+        assert!(parse_gemini_models(&json!({"models": [{"name": "models/embed", "supportedGenerationMethods": ["embedContent"]}]})).is_empty());
+        assert!(parse_anthropic_models(&json!({"data": [{"id": "  "}]})).is_empty());
+    }
 }

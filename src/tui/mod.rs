@@ -353,6 +353,7 @@ enum ActivePanel {
         current: usize,
         answers: Vec<Option<PollAnswer>>,
         selected: usize,
+        scroll: usize,
         typing_custom: bool,
         custom_input: PromptLineState,
         allow_back: bool,
@@ -456,6 +457,7 @@ pub struct KikoUi {
     trace_age: usize,
     trace_scroll: Option<usize>,
     trace_max_scroll: usize,
+    trace_body_h: usize,
     trace_cursor: usize,
     trace_detail_open: bool,
     trace_detail_scroll: usize,
@@ -530,6 +532,7 @@ impl KikoUi {
             trace_age: 0,
             trace_scroll: None,
             trace_max_scroll: 0,
+            trace_body_h: 8,
             trace_cursor: 0,
             trace_detail_open: false,
             trace_detail_scroll: 0,
@@ -1105,7 +1108,7 @@ impl KikoUi {
                 return false;
             }
             let max = self.trace_max_scroll;
-            let vis = (self.height.saturating_sub(5) as usize).max(1);
+            let vis = self.trace_body_h.max(1);
             let cur_scroll = self.trace_scroll.unwrap_or(max).min(max);
             let ensure_cursor_visible = |cursor: usize, scroll: usize| -> Option<usize> {
                 let next_s = if cursor < scroll {
@@ -1331,6 +1334,7 @@ impl KikoUi {
             current: 0,
             answers: vec![None; q_count],
             selected: clamped_init,
+            scroll: 0,
             typing_custom: false,
             custom_input: PromptLineState::default(),
             allow_back,
@@ -1394,6 +1398,7 @@ impl KikoUi {
                 current,
                 answers,
                 selected,
+                scroll,
                 typing_custom,
                 custom_input,
                 allow_back,
@@ -1438,6 +1443,7 @@ impl KikoUi {
                                 Some(PollAnswer::Selected(i, _)) => i,
                                 _ => 0,
                             };
+                            *scroll = 0;
                             *typing_custom = false;
                             custom_input.clear();
                             reset_age = true;
@@ -1462,6 +1468,7 @@ impl KikoUi {
                     if *current + 1 < questions.len() {
                         *current += 1;
                         *selected = 0;
+                        *scroll = 0;
                         *typing_custom = false;
                         custom_input.clear();
                         reset_age = true;
@@ -2642,39 +2649,147 @@ impl KikoUi {
             self.handle_resize(cur_size.0, cur_size.1)?;
         }
         let _ = write!(io::stdout(), "\x1b[?2026h");
+        let mut draw_state = self.snapshot_draw_state();
         let Some(term) = &mut self.terminal else {
             let _ = write!(io::stdout(), "\x1b[?2026l");
             return Ok(());
         };
-        let mut captured_area = None;
-        let mut captured_max_scroll: usize = 0;
-        let mut captured_trace_max_scroll: usize = 0;
-        let mut captured_trace_detail_max_scroll: usize = 0;
-        let mut captured_diff_max_scroll: usize = 0;
-        let distro = self.distro_tag.clone();
-        let model = self.model_tag.clone();
-        let mode_tag = self.mode_tag.clone();
-        let pipe_tag = self.pipe_tag.clone();
-        let session_title = self.session_title.clone();
-        let scramble_title = self.scramble_title;
-        let show_mascot = self.show_mascot;
-        let mood = self.mood;
-        let tick = self.tick;
-        let sel_age = self.selection_age;
-        let trace_age = self.trace_age;
-        let trace_scroll = self.trace_scroll;
-        let trace_cursor = self.trace_cursor;
-        let trace_detail_open = self.trace_detail_open;
-        let trace_detail_scroll = self.trace_detail_scroll;
-        let scroll_glow = self.scroll_glow;
-        let seed = self.anim_seed;
-        let steps = self.steps.clone();
-        let todos = self.todos.clone();
-        let expanded = self.expanded_thinking;
-        let voice_badge = hotkey_badge(&self.voice_cfg.hotkey);
-        let panel = self.panel.clone();
-
+        let mut metrics = DrawMetrics::default();
         term.draw(|frame| {
+            metrics = draw_kiko_frame(frame, &mut draw_state);
+        })
+        .map_err(|e| {
+            let _ = write!(io::stdout(), "\x1b[?2026l");
+            let _ = io::stdout().flush();
+            UiError::Io(e.to_string())
+        })?;
+        let _ = write!(io::stdout(), "\x1b[?2026l");
+        let _ = io::stdout().flush();
+
+        self.apply_draw_metrics(metrics, draw_state.poll_scroll_out);
+        Ok(())
+    }
+
+    fn snapshot_draw_state(&self) -> DrawState {
+        let poll_scroll_in = match &self.panel {
+            ActivePanel::Poll { scroll, .. } => *scroll,
+            _ => 0,
+        };
+        DrawState {
+            distro: self.distro_tag.clone(),
+            model: self.model_tag.clone(),
+            mode_tag: self.mode_tag.clone(),
+            pipe_tag: self.pipe_tag.clone(),
+            session_title: self.session_title.clone(),
+            scramble_title: self.scramble_title,
+            show_mascot: self.show_mascot,
+            mood: self.mood,
+            tick: self.tick,
+            sel_age: self.selection_age,
+            trace_age: self.trace_age,
+            trace_scroll: self.trace_scroll,
+            trace_cursor: self.trace_cursor,
+            trace_detail_open: self.trace_detail_open,
+            trace_detail_scroll: self.trace_detail_scroll,
+            scroll_glow: self.scroll_glow,
+            seed: self.anim_seed,
+            steps: self.steps.clone(),
+            todos: self.todos.clone(),
+            expanded: self.expanded_thinking,
+            voice_badge: hotkey_badge(&self.voice_cfg.hotkey),
+            panel: self.panel.clone(),
+            poll_scroll_out: poll_scroll_in,
+        }
+    }
+
+    fn apply_draw_metrics(&mut self, metrics: DrawMetrics, poll_scroll_out: usize) {
+        if let Some(a) = metrics.area {
+            self.last_area = Some(a);
+        }
+        self.followup_max_scroll = metrics.followup_max_scroll;
+        self.trace_max_scroll = metrics.trace_max_scroll;
+        self.trace_body_h = metrics.trace_body_h.max(1);
+        self.trace_detail_max_scroll = metrics.trace_detail_max_scroll;
+        self.diff_max_scroll = metrics.diff_max_scroll;
+        if !self.steps.is_empty() {
+            self.trace_cursor = self.trace_cursor.min(self.steps.len() - 1);
+        } else {
+            self.trace_cursor = 0;
+        }
+        if let ActivePanel::Poll { scroll, .. } = &mut self.panel {
+            *scroll = poll_scroll_out;
+        }
+    }
+}
+
+#[derive(Default)]
+struct DrawMetrics {
+    area: Option<Rect>,
+    followup_max_scroll: usize,
+    trace_max_scroll: usize,
+    trace_body_h: usize,
+    trace_detail_max_scroll: usize,
+    diff_max_scroll: usize,
+}
+
+struct DrawState {
+    distro: String,
+    model: String,
+    mode_tag: Option<String>,
+    pipe_tag: Option<String>,
+    session_title: Option<String>,
+    scramble_title: bool,
+    show_mascot: bool,
+    mood: MascotMood,
+    tick: usize,
+    sel_age: usize,
+    trace_age: usize,
+    trace_scroll: Option<usize>,
+    trace_cursor: usize,
+    trace_detail_open: bool,
+    trace_detail_scroll: usize,
+    scroll_glow: usize,
+    seed: usize,
+    steps: Vec<StepEntry>,
+    todos: Vec<TodoItem>,
+    expanded: bool,
+    voice_badge: String,
+    panel: ActivePanel,
+    poll_scroll_out: usize,
+}
+
+fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMetrics {
+    let mut metrics = DrawMetrics::default();
+    let distro = &state.distro;
+    let model = &state.model;
+    let mode_tag = &state.mode_tag;
+    let pipe_tag = &state.pipe_tag;
+    let session_title = &state.session_title;
+    let scramble_title = state.scramble_title;
+    let show_mascot = state.show_mascot;
+    let mood = state.mood;
+    let tick = state.tick;
+    let sel_age = state.sel_age;
+    let trace_age = state.trace_age;
+    let trace_scroll = state.trace_scroll;
+    let trace_cursor = state.trace_cursor;
+    let trace_detail_open = state.trace_detail_open;
+    let trace_detail_scroll = state.trace_detail_scroll;
+    let scroll_glow = state.scroll_glow;
+    let seed = state.seed;
+    let steps = &state.steps;
+    let todos = &state.todos;
+    let expanded = state.expanded;
+    let voice_badge = &state.voice_badge;
+    let panel = &state.panel;
+    let captured_area: Option<Rect>;
+    let mut captured_max_scroll: usize = 0;
+    let mut captured_trace_max_scroll: usize = 0;
+    let captured_trace_body_h: usize;
+    let mut captured_trace_detail_max_scroll: usize = 0;
+    let mut captured_diff_max_scroll: usize = 0;
+    let mut updated_poll_scroll: usize = state.poll_scroll_out;
+    {
             let full = frame.area();
             captured_area = Some(full);
 
@@ -2886,6 +3001,7 @@ impl KikoUi {
 
             let left_w = body_chunk.width as usize;
             let body_h = body_chunk.height as usize;
+            captured_trace_body_h = body_h;
             let footer_w = footer_chunk.width as usize;
             let mut lines: Vec<Line<'static>> = Vec::with_capacity(body_h);
             let panel_is_interactive = matches!(
@@ -2993,6 +3109,7 @@ impl KikoUi {
                     questions,
                     current,
                     selected,
+                    scroll,
                     typing_custom,
                     custom_input,
                     allow_back,
@@ -3112,39 +3229,62 @@ impl KikoUi {
                     }
 
                     // Clean blank breathing row between question and option rows (never glued together)
-                    if lines.len() < body_h && body_h >= lines.len() + opts_needed + 1 {
+                    if lines.len() < body_h && body_h >= lines.len() + opts_needed.min(4) + 1 {
                         lines.push(Line::default());
                     }
 
-                    for (idx, opt) in cur_q.options.iter().enumerate() {
+                    let avail_rows = body_h.saturating_sub(lines.len()).max(1);
+                    let total_items = opts_needed;
+                    let max_scroll = total_items.saturating_sub(avail_rows);
+                    let mut p_scroll = (*scroll).min(max_scroll);
+                    if total_items > 0 {
+                        let sel_clamped = (*selected).min(total_items - 1);
+                        if sel_clamped < p_scroll {
+                            p_scroll = sel_clamped;
+                        } else if sel_clamped >= p_scroll + avail_rows {
+                            p_scroll = sel_clamped + 1 - avail_rows;
+                        }
+                    }
+                    updated_poll_scroll = p_scroll;
+                    let end_item = (p_scroll + avail_rows).min(total_items);
+                    let item_w = left_w.saturating_sub(usize::from(
+                        total_items > avail_rows && gutter_area.is_none(),
+                    ));
+
+                    for idx in p_scroll..end_item {
                         if lines.len() >= body_h {
                             break;
                         }
-                        let is_sel = idx == *selected && !*typing_custom;
-                        lines.push(render_option_card(
-                            &opt.label,
-                            opt.hint.as_deref(),
-                            is_sel,
-                            left_w,
-                            sel_age,
-                        ));
+                        if idx < cur_q.options.len() {
+                            let opt = &cur_q.options[idx];
+                            let is_sel = idx == *selected && !*typing_custom;
+                            lines.push(render_option_card(
+                                &opt.label,
+                                opt.hint.as_deref(),
+                                is_sel,
+                                item_w,
+                                sel_age,
+                            ));
+                        } else if cur_q.allow_custom {
+                            let is_custom = *selected == cur_q.options.len();
+                            if *typing_custom {
+                                lines.push(render_scrolling_input_row(
+                                    custom_input,
+                                    "» ",
+                                    ACCENT,
+                                    "type your answer...",
+                                    item_w,
+                                    tick,
+                                    SURFACE_ACTIVE,
+                                ));
+                            } else {
+                                lines.push(render_option_card("Other...", None, is_custom, item_w, sel_age));
+                            }
+                        }
                     }
 
-                    if cur_q.allow_custom && lines.len() < body_h {
-                        let is_custom = *selected == cur_q.options.len();
-                        if *typing_custom {
-                            lines.push(render_scrolling_input_row(
-                                custom_input,
-                                "» ",
-                                ACCENT,
-                                "type your answer...",
-                                left_w,
-                                tick,
-                                SURFACE_ACTIVE,
-                            ));
-                        } else {
-                            lines.push(render_option_card("Other...", None, is_custom, left_w, sel_age));
-                        }
+                    if total_items > avail_rows {
+                        active_scrollbar = Some((body_h, total_items, avail_rows, p_scroll, false));
                     }
 
                     let ok_lbl = if *current + 1 < q_total { "next" } else { "ok" };
@@ -3509,14 +3649,14 @@ impl KikoUi {
                         let stat = format!(" +{added} -{removed} ");
                         h_spans.push(Span::raw("  "));
                         used += 2;
-                        let p_avail = left_w.saturating_sub(used + stat.width() + 2);
+                        let p_avail = left_w.saturating_sub(used + stat.width() + 3);
                         let p_fit = fit_single_line(path, p_avail.max(8));
                         let p_w = p_fit.width();
                         h_spans.push(Span::styled(
                             p_fit,
                             Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
                         ));
-                        let gap = left_w.saturating_sub(used + p_w + stat.width());
+                        let gap = left_w.saturating_sub(used + p_w + stat.width() + 1);
                         if gap >= 1 {
                             h_spans.push(Span::raw(" ".repeat(gap)));
                         }
@@ -3533,9 +3673,9 @@ impl KikoUi {
                         )));
                     }
 
-                    // Reserve 2 rows at bottom (blank spacer + buttons/edit input)
+                    // Reserve 2 rows at bottom (blank spacer + buttons/edit input) so buttons stay visible even on tiny terminals.
                     let reserve = 2usize;
-                    let diff_budget = body_h.saturating_sub(lines.len() + reserve).max(2);
+                    let diff_budget = body_h.saturating_sub(lines.len() + reserve).max(1);
                     let max_s = diff_lines.len().saturating_sub(diff_budget);
                     captured_diff_max_scroll = max_s;
                     let start = (*scroll).min(max_s);
@@ -3665,8 +3805,9 @@ impl KikoUi {
                             render_keycap_footer(&[("←→", "pick"), ("⏎", "ok"), ("esc", "skip")], footer_w)
                         }
                         UpdateUiStage::Downloading { pct, detail } => {
-                            let filled = (*pct as usize * 18) / 100;
-                            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(18 - filled));
+                            let pct = (*pct).min(100);
+                            let filled = (pct as usize * 18) / 100;
+                            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(18usize.saturating_sub(filled)));
                             if lines.len() < body_h {
                                 lines.push(Line::from(vec![
                                     Span::styled(bar, Style::default().fg(ACCENT)),
@@ -3892,8 +4033,9 @@ impl KikoUi {
                     let rose_pill_bg = Color::Rgb(78, 28, 52);
                     match stage {
                         VoiceUiStage::Downloading { label, pct, detail } => {
-                            let filled = (*pct as usize * 18) / 100;
-                            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(18 - filled));
+                            let pct = (*pct).min(100);
+                            let filled = (pct as usize * 18) / 100;
+                            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(18usize.saturating_sub(filled)));
                             lines.push(Line::from(vec![
                                 Span::styled(
                                     format!(" ↓ {label} "),
@@ -4064,24 +4206,15 @@ impl KikoUi {
                 }
                 frame.render_widget(Paragraph::new(m_lines), m_area);
             }
-        })
-        .map_err(|e| {
-            let _ = write!(io::stdout(), "\x1b[?2026l");
-            let _ = io::stdout().flush();
-            UiError::Io(e.to_string())
-        })?;
-        let _ = write!(io::stdout(), "\x1b[?2026l");
-        let _ = io::stdout().flush();
-
-        if let Some(a) = captured_area {
-            self.last_area = Some(a);
-        }
-        self.followup_max_scroll = captured_max_scroll;
-        self.trace_max_scroll = captured_trace_max_scroll;
-        self.trace_detail_max_scroll = captured_trace_detail_max_scroll;
-        self.diff_max_scroll = captured_diff_max_scroll;
-        Ok(())
     }
+    state.poll_scroll_out = updated_poll_scroll;
+    metrics.area = captured_area;
+    metrics.followup_max_scroll = captured_max_scroll;
+    metrics.trace_max_scroll = captured_trace_max_scroll;
+    metrics.trace_body_h = captured_trace_body_h;
+    metrics.trace_detail_max_scroll = captured_trace_detail_max_scroll;
+    metrics.diff_max_scroll = captured_diff_max_scroll;
+    metrics
 }
 
 impl Drop for KikoUi {
@@ -5495,5 +5628,670 @@ mod tests {
         let bot = render_scrollbar_lines(10, 30, 10, 20, false, false).unwrap();
         assert_eq!(fg(&bot[0]), Some(TEXT_MUTED));
         assert_eq!(fg(&bot[9]), Some(DIVIDER_COLOR));
+    }
+
+    // ------------------------------------------------------------------
+    // Comprehensive ratatui TestBackend visual & layout regression suite
+    // ------------------------------------------------------------------
+
+    fn make_draw_state(panel: ActivePanel) -> DrawState {
+        DrawState {
+            distro: "fedora 45".to_string(),
+            model: "openrouter/nvidia/nemotron-3.5-super-vl:free".to_string(),
+            mode_tag: None,
+            pipe_tag: None,
+            session_title: Some("system audit".to_string()),
+            scramble_title: false,
+            show_mascot: true,
+            mood: MascotMood::Idle,
+            tick: 0,
+            sel_age: 0,
+            trace_age: 0,
+            trace_scroll: None,
+            trace_cursor: 0,
+            trace_detail_open: false,
+            trace_detail_scroll: 0,
+            scroll_glow: 0,
+            seed: 42,
+            steps: Vec::new(),
+            todos: Vec::new(),
+            expanded: false,
+            voice_badge: "^u".to_string(),
+            panel,
+            poll_scroll_out: 0,
+        }
+    }
+
+    fn render_buf(state: &mut DrawState, w: u16, h: u16) -> (ratatui::buffer::Buffer, DrawMetrics) {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut metrics = DrawMetrics::default();
+        terminal
+            .draw(|frame| {
+                metrics = draw_kiko_frame(frame, state);
+            })
+            .unwrap();
+        (terminal.backend().buffer().clone(), metrics)
+    }
+
+    fn buf_text(buf: &ratatui::buffer::Buffer) -> String {
+        let area = buf.area;
+        let mut out = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn assert_rounded_border(buf: &ratatui::buffer::Buffer, term_w: u16, term_h: u16) {
+        let cw = term_w.min(MAX_CARD_WIDTH);
+        assert_eq!(buf[(0, 0)].symbol(), "╭", "missing top-left border at {term_w}x{term_h}");
+        assert_eq!(buf[(cw - 1, 0)].symbol(), "╮", "missing top-right border at {term_w}x{term_h}");
+        assert_eq!(buf[(0, term_h - 1)].symbol(), "╰", "missing bottom-left border at {term_w}x{term_h}");
+        assert_eq!(buf[(cw - 1, term_h - 1)].symbol(), "╯", "missing bottom-right border at {term_w}x{term_h}");
+    }
+
+    fn sample_steps(n: usize) -> Vec<StepEntry> {
+        (0..n)
+            .map(|i| StepEntry {
+                kind: match i % 5 {
+                    0 => StepKind::Check,
+                    1 => StepKind::Search,
+                    2 => StepKind::Fetch,
+                    3 => StepKind::Run,
+                    _ => StepKind::Edit,
+                },
+                status: if i + 1 == n {
+                    StepStatus::Active
+                } else if i % 7 == 0 {
+                    StepStatus::Warn
+                } else {
+                    StepStatus::Done
+                },
+                label: if i % 3 == 0 {
+                    format!("проверка шага {i} 🚀")
+                } else {
+                    format!("inspect subsystem entry {i} with long label")
+                },
+                detail: Some(if i % 2 == 0 { "ok".into() } else { "4 lines".into() }),
+                invocation: Some(format!("cat /sys/kernel/entry_{i}")),
+                full_output: Some(
+                    (0..25)
+                        .map(|ln| format!("line {ln}: payload for step {i} (кириллица)"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                started_at: Instant::now(),
+                elapsed_ms: Some((i * 15 + 3) as u128),
+            })
+            .collect()
+    }
+
+    fn sample_todos(n: usize) -> Vec<TodoItem> {
+        (0..n)
+            .map(|i| TodoItem {
+                text: format!("step {i} configure subsystem"),
+                status: if i < n / 2 {
+                    TodoStatus::Done
+                } else if i == n / 2 {
+                    TodoStatus::InProgress
+                } else {
+                    TodoStatus::Pending
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_backend_compact_stream_all_sizes_and_unicode() {
+        for &(w, h) in &[(36, 10), (46, 14), (46, 20), (80, 14), (80, 24), (140, 32)] {
+            for &n_steps in &[0, 3, 25] {
+                let mut st = make_draw_state(ActivePanel::None);
+                st.steps = sample_steps(n_steps);
+                st.todos = if n_steps > 3 { sample_todos(6) } else { Vec::new() };
+                st.mode_tag = Some("deep".into());
+                st.pipe_tag = Some("pipe:42L".into());
+                st.mood = if n_steps % 2 == 0 {
+                    MascotMood::Searching
+                } else {
+                    MascotMood::Reading
+                };
+                st.tick = n_steps * 3;
+                let (buf, _) = render_buf(&mut st, w, h);
+                assert_rounded_border(&buf, w, h);
+                let txt = buf_text(&buf);
+                assert!(txt.contains("kiko"), "missing kiko badge at {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_backend_scramble_title_and_header_badges() {
+        let mut st = make_draw_state(ActivePanel::None);
+        st.session_title = None;
+        st.scramble_title = true;
+        st.mode_tag = Some("fast".into());
+        st.pipe_tag = Some("pipe:12L".into());
+        let (buf, _) = render_buf(&mut st, 92, 19);
+        assert_rounded_border(&buf, 92, 19);
+        let txt = buf_text(&buf);
+        assert!(txt.contains("fast"));
+        assert!(txt.contains("pipe:12L"));
+        assert!(txt.contains("fedora 45"));
+    }
+
+    #[test]
+    fn test_backend_poll_scrolls_and_keeps_selected_visible_on_short_terminal() {
+        let opts: Vec<PollOption> = (0..15)
+            .map(|i| PollOption {
+                label: format!("OPTION_{i:02}_ITEM"),
+                hint: Some(format!("desc {i}")),
+            })
+            .collect();
+        let mut scroll = 0usize;
+        // Short terminal 80x14 -> body_h is 8, so 15 options must scroll with scrollbar!
+        for sel in (0..15).chain((0..15).rev()) {
+            let mut st = make_draw_state(ActivePanel::Poll {
+                questions: vec![PollQuestion {
+                    question: "Pick a setting".into(),
+                    options: opts.clone(),
+                    allow_custom: true,
+                    is_question: true,
+                }],
+                current: 0,
+                answers: vec![None],
+                selected: sel,
+                scroll,
+                typing_custom: false,
+                custom_input: PromptLineState::default(),
+                allow_back: true,
+            });
+            let (buf, _) = render_buf(&mut st, 80, 14);
+            scroll = st.poll_scroll_out;
+            assert_rounded_border(&buf, 80, 14);
+            let txt = buf_text(&buf);
+            let expected = format!("OPTION_{sel:02}_ITEM");
+            assert!(
+                txt.contains(&expected),
+                "selected item {expected} not visible at sel={sel} scroll={scroll}!\n{txt}"
+            );
+            assert!(txt.contains("▲") && txt.contains("▼"), "missing scrollbar arrows at sel={sel}");
+        }
+        // Selecting the trailing `Other...` item (index 15) must also scroll into view!
+        let mut st = make_draw_state(ActivePanel::Poll {
+            questions: vec![PollQuestion {
+                question: "Pick a setting".into(),
+                options: opts,
+                allow_custom: true,
+                is_question: true,
+            }],
+            current: 0,
+            answers: vec![None],
+            selected: 15,
+            scroll,
+            typing_custom: false,
+            custom_input: PromptLineState::default(),
+            allow_back: true,
+        });
+        let (buf, _) = render_buf(&mut st, 80, 14);
+        assert!(buf_text(&buf).contains("Other..."));
+    }
+
+    #[test]
+    fn test_backend_poll_multi_question_and_custom_input_cyrillic() {
+        let mut custom = PromptLineState::default();
+        custom.insert_paste("привет мир это длинная строка ввода для проверки прокрутки".to_string());
+        let mut st = make_draw_state(ActivePanel::Poll {
+            questions: vec![
+                PollQuestion {
+                    question: "Which backend?".into(),
+                    options: vec![PollOption { label: "Flatpak".into(), hint: None }],
+                    allow_custom: true,
+                    is_question: true,
+                },
+                PollQuestion {
+                    question: "Second question?".into(),
+                    options: vec![PollOption { label: "Yes".into(), hint: None }],
+                    allow_custom: true,
+                    is_question: true,
+                },
+                PollQuestion {
+                    question: "Third?".into(),
+                    options: vec![PollOption { label: "Done".into(), hint: None }],
+                    allow_custom: false,
+                    is_question: true,
+                },
+            ],
+            current: 1,
+            answers: vec![None, None, None],
+            selected: 1,
+            scroll: 0,
+            typing_custom: true,
+            custom_input: custom,
+            allow_back: true,
+        });
+        let (buf, _) = render_buf(&mut st, 80, 19);
+        assert_rounded_border(&buf, 80, 19);
+        let txt = buf_text(&buf);
+        assert!(txt.contains("2/3"));
+        assert!(txt.contains("Second question?"));
+    }
+
+    #[test]
+    fn test_backend_confirm_label_mirrors_button_color() {
+        for &(sel, expected_fg, impact) in &[
+            (0usize, GREEN, ImpactLevel::Normal),
+            (1usize, AMBER, ImpactLevel::Hardware),
+            (2usize, RED, ImpactLevel::Destructive),
+        ] {
+            let mut st = make_draw_state(ActivePanel::Confirm {
+                command: "sudo dnf install -y obsidian".into(),
+                impact,
+                description: Some("install obsidian via dnf".into()),
+                warning: if impact == ImpactLevel::Destructive {
+                    Some("removes data".into())
+                } else {
+                    None
+                },
+                selected: sel,
+                editing: false,
+                edit_input: PromptLineState::default(),
+            });
+            let (buf, _) = render_buf(&mut st, 80, 19);
+            assert_rounded_border(&buf, 80, 19);
+            // Locate the `C` of `Confirm` inside body row y=3
+            let mut found = false;
+            for x in 0..20u16 {
+                if buf[(x, 3)].symbol() == "C" && buf[(x + 1, 3)].symbol() == "o" {
+                    assert_eq!(buf[(x, 3)].fg, expected_fg, "Confirm color mismatch for sel={sel}");
+                    found = true;
+                    break;
+                }
+            }
+            assert!(found, "Confirm header not found for sel={sel}");
+            let txt = buf_text(&buf);
+            if impact == ImpactLevel::Hardware {
+                assert!(txt.contains("hw"));
+            }
+            if impact == ImpactLevel::Destructive {
+                assert!(txt.contains("danger"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_backend_confirm_diff_overflow_scroll_and_tiny_screen() {
+        let diff: Vec<DiffLine> = (0..40)
+            .map(|i| match i % 3 {
+                0 => DiffLine::Context(format!("ctx line {i}")),
+                1 => DiffLine::Removed(format!("old_val = {i}")),
+                _ => DiffLine::Added(format!("new_val = {i}")),
+            })
+            .collect();
+        for &(w, h, scroll) in &[(80, 19, 0usize), (80, 19, 12), (80, 19, 999), (46, 14, 0)] {
+            let mut st = make_draw_state(ActivePanel::ConfirmDiff {
+                path: "/etc/default/grub".into(),
+                description: "enable verbose boot".into(),
+                impact: ImpactLevel::Hardware,
+                diff_lines: diff.clone(),
+                added: 13,
+                removed: 13,
+                scroll,
+                selected: 0,
+                editing: false,
+                edit_input: PromptLineState::default(),
+            });
+            let (buf, metrics) = render_buf(&mut st, w, h);
+            assert_rounded_border(&buf, w, h);
+            assert!(metrics.diff_max_scroll > 0);
+            let txt = buf_text(&buf);
+            assert!(txt.contains("+13 -13"), "missing diff counters at {w}x{h}");
+            assert!(txt.contains("Apply"), "Apply button hidden at {w}x{h}!");
+            assert!(txt.contains("Edit"), "Edit button hidden at {w}x{h}!");
+            assert!(txt.contains("Skip"), "Skip button hidden at {w}x{h}!");
+            assert!(txt.contains("▲") && txt.contains("▼"));
+        }
+    }
+
+    #[test]
+    fn test_backend_update_prompt_and_voice_pct_clamping() {
+        // Prompt stage
+        let mut st = make_draw_state(ActivePanel::UpdatePrompt {
+            from_version: "1.0.0".into(),
+            to_version: "1.0.1".into(),
+            selected: 0,
+            stage: UpdateUiStage::Prompt,
+        });
+        let (buf, _) = render_buf(&mut st, 80, 19);
+        assert_rounded_border(&buf, 80, 19);
+        let txt = buf_text(&buf);
+        assert!(txt.contains("v1.0.0 → v1.0.1"));
+        assert!(txt.contains("Update") && txt.contains("Skip"));
+
+        // Out-of-range pct=150 must clamp safely without panicking!
+        let mut st_dl = make_draw_state(ActivePanel::UpdatePrompt {
+            from_version: "1.0.0".into(),
+            to_version: "1.0.1".into(),
+            selected: 0,
+            stage: UpdateUiStage::Downloading {
+                pct: 150,
+                detail: "3.2 MB".into(),
+            },
+        });
+        let (buf_dl, _) = render_buf(&mut st_dl, 80, 19);
+        assert!(buf_text(&buf_dl).contains("100%"));
+
+        // Voice downloading pct=120, recording, transcribing, notice
+        for stage in [
+            VoiceUiStage::Downloading {
+                label: "medium".into(),
+                pct: 120,
+                detail: "50 MB".into(),
+            },
+            VoiceUiStage::Recording {
+                elapsed_secs: 7,
+                bars: [1, 3, 5, 7, 8, 6, 4, 2, 5, 7, 3, 1],
+            },
+            VoiceUiStage::Transcribing,
+            VoiceUiStage::Notice("no speech detected".into()),
+        ] {
+            let mut vst = make_draw_state(ActivePanel::VoiceDictation { stage });
+            let (vbuf, _) = render_buf(&mut vst, 80, 19);
+            assert_rounded_border(&vbuf, 80, 19);
+        }
+    }
+
+    #[test]
+    fn test_backend_followup_overflow_cyrillic_and_error_card() {
+        let long_summary = (0..30)
+            .map(|i| format!("Пункт {i}: всё установлено и проверено успешно."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut st = make_draw_state(ActivePanel::FollowUp {
+            summary: long_summary,
+            next_tip: Some("reboot to apply".into()),
+            is_error: false,
+            summary_scroll: 0,
+            input: PromptLineState::default(),
+        });
+        let (buf, m) = render_buf(&mut st, 80, 19);
+        assert_rounded_border(&buf, 80, 19);
+        assert!(m.followup_max_scroll > 0);
+        let txt = buf_text(&buf);
+        assert!(txt.contains("▲") && txt.contains("▼"));
+        assert!(txt.contains("anything else?"));
+
+        let mut err_st = make_draw_state(ActivePanel::FollowUp {
+            summary: "OpenRouter HTTP 429 (rate limit hit): quota exceeded".into(),
+            next_tip: None,
+            is_error: true,
+            summary_scroll: 0,
+            input: PromptLineState::default(),
+        });
+        let (ebuf, _) = render_buf(&mut err_st, 80, 19);
+        assert_rounded_border(&ebuf, 80, 19);
+        assert!(buf_text(&ebuf).contains("rate limit"));
+    }
+
+    #[test]
+    fn test_backend_model_picker_and_text_input_and_key_capture() {
+        let models: Vec<ModelOption> = (0..50)
+            .map(|i| ModelOption {
+                id: format!("provider/model-{i:02}"),
+                display_name: Some(format!("Model {i:02}")),
+                hint: Some("free".into()),
+                is_custom: false,
+                effort_spec: None,
+            })
+            .collect();
+        let mut mp = ModelPickerState::new(models, "provider/model-05".into(), true);
+        mp.move_down(8);
+        mp.page_down(8);
+        let mut st = make_draw_state(ActivePanel::ModelPicker(mp.clone()));
+        let (buf, _) = render_buf(&mut st, 80, 19);
+        assert_rounded_border(&buf, 80, 19);
+        assert!(buf_text(&buf).contains("50/50 live"));
+
+        // Cyrillic zero-match query still keeps `+ add your model` row intact!
+        mp.query = "несуществующая".into();
+        mp.apply_filter(true);
+        let mut st0 = make_draw_state(ActivePanel::ModelPicker(mp));
+        let (buf0, _) = render_buf(&mut st0, 80, 19);
+        let txt0 = buf_text(&buf0);
+        assert!(txt0.contains("0/50 live"));
+        assert!(txt0.contains("+ add your model"));
+
+        let mut ti_st = make_draw_state(ActivePanel::TextInput {
+            title: "sudo password".into(),
+            prompt_label: "pass ›".into(),
+            input: PromptLineState::new(Some("secret123")),
+            masked: true,
+            hint: "never saved".into(),
+            allow_back: true,
+        });
+        let (tbuf, _) = render_buf(&mut ti_st, 80, 19);
+        assert_rounded_border(&tbuf, 80, 19);
+        assert!(!buf_text(&tbuf).contains("secret123"), "masked input leaked secret!");
+
+        let mut kc_st = make_draw_state(ActivePanel::KeyCapture { status: None });
+        let (kbuf, _) = render_buf(&mut kc_st, 80, 19);
+        assert_rounded_border(&kbuf, 80, 19);
+        assert!(buf_text(&kbuf).contains("Press new voice hotkey"));
+    }
+
+    #[test]
+    fn test_backend_trace_list_and_full_card_detail_sync() {
+        let steps = sample_steps(20);
+        let mut st = make_draw_state(ActivePanel::None);
+        st.steps = steps.clone();
+        st.expanded = true;
+        st.trace_cursor = 19;
+        st.trace_scroll = None;
+        let (buf, m) = render_buf(&mut st, 80, 16);
+        assert_rounded_border(&buf, 80, 16);
+        // 16 - 2 border - 4 chrome (header + spacer + footer spacer + footer) = 10 body rows
+        assert_eq!(m.trace_body_h, 10);
+        assert_eq!(m.trace_max_scroll, 10);
+        let txt = buf_text(&buf);
+        assert!(txt.contains("▲") && txt.contains("▼"));
+        assert!(txt.contains("detail"));
+
+        // Enter opens full-card detail hiding the side mascot for maximum width
+        st.trace_detail_open = true;
+        st.trace_detail_scroll = 0;
+        let (dbuf, dm) = render_buf(&mut st, 80, 16);
+        assert_rounded_border(&dbuf, 80, 16);
+        assert!(dm.trace_detail_max_scroll > 0);
+        let dtxt = buf_text(&dbuf);
+        assert!(dtxt.contains("line 0: payload for step 19"));
+        assert!(dtxt.contains("esc") && dtxt.contains("list"));
+
+        // Live steps shrink while cursor was at old tail must not panic
+        st.steps.truncate(2);
+        let (sbuf, _) = render_buf(&mut st, 80, 16);
+        assert_rounded_border(&sbuf, 80, 16);
+    }
+
+    #[test]
+    fn test_backend_confirm_and_diff_editing_and_long_lines() {
+        let mut edit_in = PromptLineState::default();
+        edit_in.insert_paste("используй dnf5 вместо flatpak пожалуйста потому что так быстрее и меньше занимает места".to_string());
+        for &(w, h) in &[(36, 10), (46, 14), (80, 19)] {
+            let mut st = make_draw_state(ActivePanel::Confirm {
+                command: "sudo dnf install -y ".repeat(6),
+                impact: ImpactLevel::Hardware,
+                description: Some("установка очень длинного пакета с длинным описанием".into()),
+                warning: Some("требует sudo".into()),
+                selected: 1,
+                editing: true,
+                edit_input: edit_in.clone(),
+            });
+            let (buf, _) = render_buf(&mut st, w, h);
+            assert_rounded_border(&buf, w, h);
+        }
+
+        // Empty diff and 200-char diff lines must never overwrite border
+        let wide_diff = vec![
+            DiffLine::Added("x".repeat(200)),
+            DiffLine::Removed("Я".repeat(120)),
+            DiffLine::Context("ok".into()),
+        ];
+        for diff in [Vec::new(), wide_diff] {
+            let mut st = make_draw_state(ActivePanel::ConfirmDiff {
+                path: "/etc/systemd/system/very-long-service-name.service".into(),
+                description: "edit".into(),
+                impact: ImpactLevel::Normal,
+                diff_lines: diff,
+                added: 1,
+                removed: 1,
+                scroll: 0,
+                selected: 1,
+                editing: true,
+                edit_input: PromptLineState::new(Some("make it minimal")),
+            });
+            let (buf, _) = render_buf(&mut st, 46, 14);
+            assert_rounded_border(&buf, 46, 14);
+        }
+    }
+
+    #[test]
+    fn test_backend_followup_scroll_and_paste_badge_and_narrow_states() {
+        let long_sum = (0..25).map(|i| format!("Line {i}: result ok")).collect::<Vec<_>>().join("\n");
+        let mut paste_in = PromptLineState::default();
+        paste_in.insert_paste("a".repeat(110));
+        for scroll in [0usize, 8, 999] {
+            let mut st = make_draw_state(ActivePanel::FollowUp {
+                summary: long_sum.clone(),
+                next_tip: None,
+                is_error: false,
+                summary_scroll: scroll,
+                input: paste_in.clone(),
+            });
+            let (buf, _) = render_buf(&mut st, 80, 19);
+            assert_rounded_border(&buf, 80, 19);
+            assert!(buf_text(&buf).contains("110 chars"));
+        }
+
+        // Narrow 36x10 and 46x14 UpdatePrompt::Notice + VoiceDictation
+        for &(w, h) in &[(36, 10), (46, 14)] {
+            let mut u = make_draw_state(ActivePanel::UpdatePrompt {
+                from_version: "1.0.0".into(),
+                to_version: "1.0.1".into(),
+                selected: 0,
+                stage: UpdateUiStage::Notice("updated cleanly".into()),
+            });
+            let (ub, _) = render_buf(&mut u, w, h);
+            assert_rounded_border(&ub, w, h);
+
+            let mut v = make_draw_state(ActivePanel::VoiceDictation {
+                stage: VoiceUiStage::Recording {
+                    elapsed_secs: 12,
+                    bars: [2, 5, 7, 8, 6, 4, 3, 7, 8, 5, 2, 1],
+                },
+            });
+            let (vb, _) = render_buf(&mut v, w, h);
+            assert_rounded_border(&vb, w, h);
+        }
+    }
+
+    #[test]
+    fn test_bottom_todo_strip_all_states_and_cyrillic_widths() {
+        let all_done: Vec<TodoItem> = (0..4)
+            .map(|i| TodoItem { text: format!("шаг {i}"), status: TodoStatus::Done })
+            .collect();
+        let all_skip: Vec<TodoItem> = (0..3)
+            .map(|i| TodoItem { text: format!("skip {i}"), status: TodoStatus::Skipped })
+            .collect();
+        let no_active: Vec<TodoItem> = (0..5)
+            .map(|i| TodoItem { text: format!("item {i}"), status: TodoStatus::Pending })
+            .collect();
+        for items in [all_done, all_skip, no_active] {
+            for w in [14usize, 22, 38, 60, 100] {
+                let line = render_bottom_todo_strip(&items, w, 5);
+                let lw: usize = line.spans.iter().map(|s| s.content.width()).sum();
+                assert!(lw <= w, "todo strip overflowed width={w}: lw={lw}");
+            }
+        }
+    }
+
+    #[test]
+    fn trace_scroll_key_keeps_cursor_inside_viewport_and_handles_empty() {
+        let mut ui = KikoUi {
+            terminal: None,
+            height: 16,
+            anchor_y: 0,
+            last_term_size: (80, 16),
+            last_area: None,
+            anchor_origin_y: None,
+            distro_tag: "fedora 45".into(),
+            model_tag: "test".into(),
+            mode_tag: None,
+            pipe_tag: None,
+            session_title: None,
+            scramble_title: false,
+            show_mascot: true,
+            mood: MascotMood::Idle,
+            tick: 0,
+            selection_age: 0,
+            trace_age: 0,
+            trace_scroll: None,
+            trace_max_scroll: 0,
+            trace_body_h: 10,
+            trace_cursor: 0,
+            trace_detail_open: false,
+            trace_detail_scroll: 0,
+            trace_detail_max_scroll: 12,
+            diff_max_scroll: 0,
+            scroll_glow: 0,
+            followup_max_scroll: 0,
+            anim_seed: 1,
+            steps: Vec::new(),
+            todo_title: None,
+            todos: Vec::new(),
+            expanded_thinking: true,
+            voice_cfg: VoiceConfig::default(),
+            panel: ActivePanel::None,
+            restored: true,
+        };
+        // Empty steps + keys must never panic
+        assert!(!ui.handle_trace_scroll_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert!(ui.handle_trace_scroll_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!ui.expanded_thinking);
+
+        // 25 steps, 10 visible rows -> max_scroll = 15
+        ui.steps = sample_steps(25);
+        ui.expanded_thinking = true;
+        ui.trace_max_scroll = 15;
+        ui.trace_body_h = 10;
+        ui.trace_cursor = 24;
+        ui.trace_scroll = None;
+
+        for code in [
+            KeyCode::Home,
+            KeyCode::Down,
+            KeyCode::PageDown,
+            KeyCode::End,
+            KeyCode::Up,
+            KeyCode::PageUp,
+        ] {
+            assert!(ui.handle_trace_scroll_key(&KeyEvent::new(code, KeyModifiers::NONE)));
+            let s = ui.trace_scroll.unwrap_or(ui.trace_max_scroll);
+            assert!(
+                ui.trace_cursor >= s && ui.trace_cursor < s + ui.trace_body_h,
+                "cursor {} outside [{s}..{}) after {code:?}",
+                ui.trace_cursor,
+                s + ui.trace_body_h
+            );
+        }
+        // Enter -> detail -> PageDown -> Esc back to list
+        assert!(ui.handle_trace_scroll_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(ui.trace_detail_open);
+        assert!(ui.handle_trace_scroll_key(&KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)));
+        assert!(ui.trace_detail_scroll > 0);
+        assert!(ui.handle_trace_scroll_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!ui.trace_detail_open);
     }
 }

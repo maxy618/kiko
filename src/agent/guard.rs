@@ -99,6 +99,15 @@ impl PolicyGuard {
             );
         }
 
+        // Block command substitution (`$(...)` or backticks) which can bypass readonly token checks.
+        if stripped.contains("$(") || stripped.contains('`') {
+            return Err(
+                "POLICY_REJECT: command substitution (`$(...)` / backticks) is forbidden in check_system. \
+                 Run direct inspection commands or use `run_command`."
+                    .to_string(),
+            );
+        }
+
         // Pipe-to-shell remote execution
         static PIPE_SH: OnceLock<Regex> = OnceLock::new();
         let pipe_sh = PIPE_SH.get_or_init(|| {
@@ -476,5 +485,43 @@ mod tests {
                 warning: None,
             }
         );
+    }
+
+    #[test]
+    fn readonly_validator_blocks_shell_injection_and_mutators() {
+        let g = PolicyGuard::new_with_mode("audit system".into(), backends(), false);
+        for bad in [
+            "ls; rm -rf /tmp/x",
+            "echo ok && touch /tmp/x",
+            "cat /etc/os-release > /tmp/out",
+            "echo $(id)",
+            "echo `whoami`",
+            "sudo cat /etc/shadow",
+            "dnf install -y htop",
+            "pacman -S vim",
+            "rm /tmp/foo",
+        ] {
+            assert!(
+                g.validate_readonly(bad).is_err(),
+                "expected readonly guard to reject: {bad}"
+            );
+        }
+        assert!(g.validate_readonly("uname -a").is_ok());
+        assert!(g.validate_readonly("cat /etc/os-release | head -n 5").is_ok());
+    }
+
+    #[test]
+    fn file_edit_escalates_system_paths_and_protects_boot() {
+        let mut g = PolicyGuard::new_with_mode("tweak".into(), backends(), false);
+        for p in ["/etc/fstab", "/boot/grub2/grub.cfg", "/usr/local/bin/foo"] {
+            assert_eq!(
+                g.validate_file_edit(p, "normal"),
+                GuardDecision::RequireConfirm {
+                    effective_impact: ImpactLevel::Hardware,
+                    warning: None,
+                },
+                "expected Hardware impact for {p}"
+            );
+        }
     }
 }

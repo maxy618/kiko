@@ -490,4 +490,14 @@ mod tests {
         );
         assert_eq!(asset_name_for_arch("riscv64"), None);
     }
+
+    #[test]
+    fn semver_prerelease_and_short_version_edge_cases() {
+        assert!(is_newer("V2.0.0", "1.9.9"));
+        assert!(is_newer("1.1", "1.0.9"));
+        assert!(!is_newer("1.0.0-rc1", "1.0.0"));
+        assert!(!is_newer("", "1.0.0"));
+        assert!(!is_newer("1.0.0", "1.0.0"));
+        assert_eq!(parse_semver("v1.2.3+build.4"), Some((1, 2, 3)));
+    }
 }

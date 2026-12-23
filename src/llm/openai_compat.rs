@@ -444,4 +444,52 @@ mod tests {
         let plain = build_payload_cached("nvidia/nemotron-3.5-super-vl:free", "sys", &msgs, &[], 2048, false);
         assert_eq!(plain["messages"][0]["content"], "sys");
     }
+
+    #[test]
+    fn parses_empty_choices_and_unicode_tool_arguments() {
+        let empty = json!({"choices": []});
+        let resp = parse_response(&empty);
+        assert!(resp.is_err());
+
+        let unicode_tc = json!({
+            "choices": [{
+                "message": {
+                    "content": "проверяю",
+                    "tool_calls": [{
+                        "id": "call_ru",
+                        "type": "function",
+                        "function": {
+                            "name": "ask_user",
+                            "arguments": "{\"question\":\"Какой способ установки? 🚀\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let parsed = parse_response(&unicode_tc).unwrap();
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(
+            parsed.tool_calls[0].arguments["question"],
+            "Какой способ установки? 🚀"
+        );
+    }
+
+    #[test]
+    fn malformed_tool_args_fallback_to_empty_object() {
+        let bad = json!({
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_bad",
+                        "type": "function",
+                        "function": { "name": "check_system", "arguments": "{not valid json" }
+                    }]
+                }
+            }]
+        });
+        let parsed = parse_response(&bad).unwrap();
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert!(parsed.tool_calls[0].arguments.is_object());
+    }
 }

@@ -731,8 +731,16 @@ impl Config {
     pub fn masked_key(&self) -> String {
         match self.effective_api_key() {
             None => "(none)".to_string(),
-            Some(k) if k.len() <= 8 => "••••••••".to_string(),
-            Some(k) => format!("{}••••{}", &k[..4], &k[k.len() - 4..]),
+            Some(k) => {
+                let chars: Vec<char> = k.chars().collect();
+                if chars.len() <= 8 {
+                    "••••••••".to_string()
+                } else {
+                    let head: String = chars[..4].iter().collect();
+                    let tail: String = chars[chars.len() - 4..].iter().collect();
+                    format!("{head}••••{tail}")
+                }
+            }
         }
     }
 }
@@ -861,5 +869,47 @@ mod tests {
             assert!(!p.display_name.trim().is_empty(), "preset missing display_name");
             assert!(!p.default_base_url.is_empty());
         }
+    }
+
+    #[test]
+    fn masked_key_is_utf8_safe_and_handles_short_keys() {
+        let mk = |key: Option<&str>| Config {
+            provider: ProviderKind::OpenRouter,
+            model: "test".into(),
+            mode: AgentMode::Normal,
+            always_search: true,
+            auto_check_updates: true,
+            reasoning_effort: ReasoningEffort::Default,
+            api_key: key.map(String::from),
+            base_url: None,
+            custom_models: vec![],
+            search: SearchConfig::default(),
+            voice: VoiceConfig::default(),
+            ui: UiConfig::default(),
+        }
+        .masked_key();
+
+        assert_eq!(mk(None), "(none)");
+        assert_eq!(mk(Some("short")), "••••••••");
+        assert_eq!(mk(Some("sk-1234567890abcdef")), "sk-1••••cdef");
+        assert_eq!(mk(Some("ключ_секретный_🚀")), "ключ••••ый_🚀");
+    }
+
+    #[test]
+    fn mode_and_effort_cli_roundtrips() {
+        for (raw, expected) in [
+            ("fast", AgentMode::Fast),
+            ("normal", AgentMode::Normal),
+            ("deep", AgentMode::Deep),
+            ("safe", AgentMode::Safe),
+        ] {
+            assert_eq!(AgentMode::from_cli_str(raw), Some(expected));
+        }
+        assert_eq!(AgentMode::from_cli_str("bogus"), None);
+
+        for raw in ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            assert!(ReasoningEffort::from_cli_str(raw).is_some(), "failed for {raw}");
+        }
+        assert_eq!(ReasoningEffort::from_cli_str("ultra"), None);
     }
 }

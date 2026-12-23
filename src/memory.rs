@@ -399,4 +399,28 @@ mod tests {
         assert_eq!(loaded.notes[0].fact, "GPU is RTX 3060 Laptop");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn memory_cyrillic_dedup_casing_and_edge_cases() {
+        let mut store = MemoryStore::default();
+        let first = store.save_fact("Prefer Flatpak User Installs", MemoryTier::Core, Some("packages"));
+        let dup = store.save_fact("prefer flatpak user installs", MemoryTier::Core, Some("packages"));
+        assert_eq!(first.id, dup.id);
+        assert_eq!(store.core.len(), 1);
+        assert_eq!(store.core[0].fact, "Prefer Flatpak User Installs");
+
+        let ru = store.save_fact("Предпочитать русский язык в ответах", MemoryTier::Note, Some("locale"));
+        assert_eq!(store.query("русский", 5)[0].id, ru.id);
+        assert!(!store.delete(999_999));
+        assert!(!store.toggle_tier(999_999));
+
+        // Empty query returns recent notes safely without panicking
+        let all = store.query("", 10);
+        assert!(!all.is_empty());
+
+        // Overlong fact gets clamped safely on UTF-8 char boundaries
+        let huge = "Я".repeat(600);
+        let saved = store.save_fact(&huge, MemoryTier::Note, None);
+        assert!(saved.fact.chars().count() < 600);
+    }
 }

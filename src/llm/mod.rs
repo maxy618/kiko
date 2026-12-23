@@ -276,8 +276,9 @@ pub fn format_http_error(provider: &str, status: reqwest::StatusCode, body: &str
         })
         .unwrap_or_else(|| {
             let trimmed = body.trim();
-            if trimmed.len() > 240 {
-                format!("{}...", &trimmed[..240])
+            if trimmed.chars().count() > 240 {
+                let short: String = trimmed.chars().take(240).collect();
+                format!("{short}...")
             } else {
                 trimmed.to_string()
             }
@@ -320,5 +321,18 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "invalid api key"
         ));
+    }
+
+    #[test]
+    fn format_http_error_is_utf8_safe_on_long_cyrillic_and_emoji_bodies() {
+        let body = "Ошибка запроса 🚀 ".repeat(30);
+        let err = format_http_error("OpenRouter", StatusCode::TOO_MANY_REQUESTS, &body).to_string();
+        assert!(err.contains("429"));
+        assert!(err.contains("rate limit"));
+        assert!(err.ends_with("..."));
+
+        let json_body = r#"{"error":{"message":"Quota exceeded"}}"#;
+        let err2 = format_http_error("OpenAI", StatusCode::TOO_MANY_REQUESTS, json_body).to_string();
+        assert!(err2.contains("Quota exceeded"));
     }
 }

@@ -523,6 +523,27 @@ pub fn plan_smart_prefetch(
     .iter()
     .any(|k| lower.contains(k));
 
+    // Skip automatic web prefetch for purely local file/archive/sandbox tasks
+    // unless the prompt explicitly asks about distro packages, services, or docs.
+    let targets_local_path = [
+        "/tmp/", "/home/", "/var/", "/opt/", "./", "~/",
+        ".zip", ".tar", ".gz", ".xz", ".zst", ".bz2", ".7z",
+        ".log", ".txt", ".json", ".toml", ".yaml", ".yml", ".csv", ".ini", ".conf",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    let asks_distro_or_docs = [
+        "dnf", "apt", "pacman", "zypper", "flatpak", "flathub", "systemd",
+        "grub", "kernel", "driver", "nvidia", "amd", "wayland", "x11",
+        "pipewire", "wireplumber", "how to", "docs", "wiki", "archwiki",
+        "upstream", "release notes", "changelog", "install ", "установ",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    if targets_local_path && !asks_distro_or_docs {
+        return Vec::new();
+    }
+
     if mode == AgentMode::Fast && !is_install && !is_troubleshoot {
         return Vec::new();
     }
@@ -773,7 +794,7 @@ fn extract_clean_text(html: &str) -> String {
             let lt = pos + rel;
             out.push_str(&slice[pos..lt]);
             out.push(' ');
-            if lt + 4 <= slice.len() && &slice[lt..lt + 4] == "<!--" {
+            if slice[lt..].starts_with("<!--") {
                 pos = slice[lt + 4..]
                     .find("-->")
                     .map(|r| lt + 4 + r + 3)
@@ -950,5 +971,52 @@ mod tests {
         assert_eq!(fix.len(), 2);
         assert_eq!(fix[0].0, "archwiki");
         assert_eq!(fix[1].0, "web");
+
+        // Local file/archive sandbox prompts must NOT trigger web prefetch!
+        assert!(plan_smart_prefetch(
+            "In /tmp/kiko-sandbox there is mods_sample.zip, extract and inspect it",
+            "fedora 45",
+            AgentMode::Deep,
+            true
+        )
+        .is_empty());
+        assert!(plan_smart_prefetch(
+            "parse ./server.log and summarize errors",
+            "fedora 45",
+            AgentMode::Normal,
+            true
+        )
+        .is_empty());
+        assert!(!plan_smart_prefetch("fix nvidia wayland flicker", "fedora 45", AgentMode::Deep, false).is_empty());
+    }
+
+    #[test]
+    fn extract_clean_text_and_entities_are_utf8_safe() {
+        // Multi-byte UTF-8 immediately after `<` must never panic
+        let tricky = "<ЯЖ привет <!-- comment --> мир <script>bad()</script><p>ok &amp; &#x2713; &#65; &invalid; &#99999999;</p>";
+        let cleaned = extract_clean_text(tricky);
+        assert!(cleaned.contains("ok & ✓ A &invalid;"));
+        assert!(!cleaned.contains("bad()"));
+        assert!(!cleaned.contains("comment"));
+
+        assert_eq!(decode_html_entities("&lt;b&gt;&quot;hi&quot;&apos;&nbsp;x"), "<b>\"hi\"' x");
+        assert_eq!(unwrap_ddg_redirect("//example.com/a"), "https://example.com/a");
+        assert_eq!(unwrap_ddg_redirect("https://archlinux.org"), "https://archlinux.org");
+    }
+
+    #[test]
+    fn parses_multiple_ddg_results_and_respects_max() {
+        let html = r#"
+          <a class="result__a" href="https://a.example">One &amp; Only</a>
+          <a class="result__snippet">First snippet</a>
+          <a class="result__a" href="https://b.example">Two</a>
+          <a class="result__snippet">Second snippet</a>
+          <a class="result__a" href="https://c.example">Three</a>
+          <a class="result__snippet">Third snippet</a>
+        "#;
+        let hits = parse_duckduckgo_html(html, 2);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "One & Only");
+        assert_eq!(hits[1].url, "https://b.example");
     }
 }

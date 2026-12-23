@@ -302,8 +302,25 @@ pub fn preview_file_edit(
         return Ok((String::new(), new_text.to_string(), diff, added, removed, false));
     }
 
-    let current = fs::read_to_string(path)
-        .with_context(|| format!("Failed reading `{}`", path.display()))?;
+    let current = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let out = Command::new("sudo")
+                .args(["-n", "cat", "--"])
+                .arg(path)
+                .output()
+                .with_context(|| format!("Failed reading `{}` (permission denied)", path.display()))?;
+            if !out.status.success() {
+                return Err(anyhow!(
+                    "Permission denied reading `{}`. Authenticate sudo first or check permissions.",
+                    path.display()
+                ));
+            }
+            String::from_utf8(out.stdout)
+                .with_context(|| format!("File `{}` is not valid UTF-8", path.display()))?
+        }
+        Err(e) => return Err(anyhow!(e)).with_context(|| format!("Failed reading `{}`", path.display())),
+    };
     if old_text.is_empty() {
         return Err(anyhow!(
             "File `{}` already exists; provide exact `old_text` to replace.",
@@ -474,16 +491,40 @@ fn write_file_maybe_sudo(path: &Path, content: &str, needs_sudo: bool) -> Result
         let _ = fs::remove_file(&tmp);
     }
 
-    // Write to user temp file and install with sudo
+    // Write to user temp file and install with sudo without clobbering existing owner/mode.
     let stage = std::env::temp_dir().join(format!("kiko_edit_{}.tmp", std::process::id()));
     fs::write(&stage, content).context("Failed writing staging temp file")?;
-    let status = Command::new("sudo")
-        .args(["cp", "--preserve=mode", &stage.to_string_lossy(), &path.to_string_lossy()])
-        .status()
-        .context("Failed running sudo cp")?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            let _ = Command::new("sudo")
+                .args(["mkdir", "-p", "--"])
+                .arg(parent)
+                .status();
+        }
+    }
+    let existed = path.exists();
+    let status = if existed {
+        // `dd` writes directly into the existing inode, preserving its owner, group, and mode.
+        let of_arg = format!("of={}", path.to_string_lossy());
+        let if_arg = format!("if={}", stage.to_string_lossy());
+        Command::new("sudo")
+            .args(["dd", &if_arg, &of_arg, "conv=fsync", "status=none"])
+            .status()
+            .context("Failed running sudo dd")?
+    } else {
+        Command::new("sudo")
+            .args(["install", "-m", "0644", "--"])
+            .arg(&stage)
+            .arg(path)
+            .status()
+            .context("Failed running sudo install")?
+    };
     let _ = fs::remove_file(&stage);
     if !status.success() {
-        return Err(anyhow!("sudo cp failed with {status}"));
+        return Err(anyhow!(
+            "{} failed with {status}",
+            if existed { "sudo dd" } else { "sudo install" }
+        ));
     }
     Ok(())
 }
@@ -565,5 +606,47 @@ mod tests {
         assert_eq!(format_relative_age(now.saturating_sub(180)), "3m ago");
         assert_eq!(format_relative_age(now.saturating_sub(7200)), "2h ago");
         assert_eq!(format_relative_age(now.saturating_sub(172_800)), "2d ago");
+    }
+
+    #[test]
+    fn diff_and_preview_edge_cases() {
+        // Identical files -> zero added/removed
+        let (_, add, rem) = compute_unified_diff("same\nline\n", "same\nline\n", 2);
+        assert_eq!((add, rem), (0, 0));
+
+        // Empty files -> zero added/removed
+        let (_, add0, rem0) = compute_unified_diff("", "", 2);
+        assert_eq!((add0, rem0), (0, 0));
+
+        // Large file (>1200 lines) fallback diff still reports exact delta without hanging
+        let old_big: String = (0..1500).map(|i| format!("line {i}\n")).collect();
+        let new_big = old_big.replace("line 750\n", "LINE_750_CHANGED\n");
+        let (big_diff, b_add, b_rem) = compute_unified_diff(&old_big, &new_big, 2);
+        assert_eq!(b_add, 1);
+        assert_eq!(b_rem, 1);
+        assert!(!big_diff.is_empty());
+
+        // Missing file with non-empty old_text errors cleanly
+        let missing = std::env::temp_dir().join(format!("kiko_missing_{}.conf", std::process::id()));
+        assert!(preview_file_edit(&missing, "abc", "def").is_err());
+
+        // Duplicate old_text rejected
+        let dir = std::env::temp_dir().join(format!("kiko_undo_edge_{}", std::process::id()));
+        let store = dir.join("backups");
+        let file = dir.join("dup.txt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, "dup\ndup\n").unwrap();
+        assert!(preview_file_edit(&file, "dup", "one").is_err());
+
+        // Two rapid same-second edits get distinct IDs
+        let target = dir.join("rapid.txt");
+        fs::write(&target, "v1\n").unwrap();
+        let (e1, _) = apply_file_edit_in(&store, &target, "v1", "v2", "step 1", false).unwrap();
+        let (e2, _) = apply_file_edit_in(&store, &target, "v2", "v3", "step 2", false).unwrap();
+        assert_ne!(e1.id, e2.id);
+
+        // Restore nonexistent id errors cleanly
+        assert!(restore_entry_from(&store, "nonexistent_id").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

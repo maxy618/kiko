@@ -308,4 +308,30 @@ mod tests {
             "ephemeral"
         );
     }
+
+    #[test]
+    fn parses_thinking_blocks_and_empty_content_safely() {
+        let raw = json!({
+            "content": [
+                { "type": "thinking", "thinking": "Step 1: check sysfs" },
+                { "type": "text", "text": "Готово 🚀" }
+            ]
+        });
+        let resp = parse_response(&raw).unwrap();
+        assert_eq!(resp.reasoning.as_deref(), Some("Step 1: check sysfs"));
+        assert_eq!(resp.text, "Готово 🚀");
+        assert!(resp.tool_calls.is_empty());
+
+        let empty = parse_response(&json!({"content": []})).unwrap();
+        assert_eq!(empty.text, "");
+        assert!(empty.reasoning.is_none());
+        assert!(empty.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn uncached_payload_uses_plain_system_string() {
+        let msgs = vec![Message::user("hi")];
+        let body = build_payload_cached("claude-sonnet-4", "sys", &msgs, &[], 512, false);
+        assert_eq!(body["system"], "sys");
+    }
 }

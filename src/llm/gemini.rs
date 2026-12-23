@@ -242,4 +242,25 @@ mod tests {
         assert_eq!(resp.tool_calls.len(), 1);
         assert_eq!(resp.tool_calls[0].name, "ask_user");
     }
+
+    #[test]
+    fn parses_thought_text_and_empty_candidates_safely() {
+        let thought = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "thinking step", "thought": true },
+                        { "text": "Привет!" }
+                    ]
+                }
+            }]
+        });
+        let resp = parse_response(&thought).unwrap();
+        assert_eq!(resp.reasoning.as_deref(), Some("thinking step"));
+        assert_eq!(resp.text, "Привет!");
+
+        let empty = parse_response(&json!({"candidates": []})).unwrap();
+        assert_eq!(empty.text, "");
+        assert!(empty.tool_calls.is_empty());
+    }
 }
