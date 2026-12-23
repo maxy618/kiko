@@ -1,12 +1,35 @@
-<p align="center">
-  <img src="assets/kiko-hero.gif" alt="kiko" width="440" />
-</p>
+<div align="center">
+  <img src="assets/kiko-hero.gif" alt="kiko" width="460" />
 
-Linux terminal assistant written in Rust. Reads your distro, kernel, GPU, and package managers from `/etc` and `/proc`, inspects files before editing them, and asks before running commands.
+  <p>Distro-aware Linux terminal assistant in Rust.</p>
 
-- `4.4 MB` stripped binary (`libc`, `libm`, `libgcc_s` only, no runtime)
-- `~714` system tokens + `~1,292` tool tokens (cached on Anthropic and OpenRouter Anthropic routes)
-- No daemon, no telemetry
+  <p>
+    <a href="https://github.com/maxy618/kiko/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/maxy618/kiko?style=flat-square&labelColor=1e2130&color=c084fc" /></a>
+    <img alt="binary size" src="https://img.shields.io/badge/binary-4.4_MB_musl-38bdf8?style=flat-square&labelColor=1e2130" />
+    <img alt="platform" src="https://img.shields.io/badge/linux-x86__64_%C2%B7_aarch64-4ade80?style=flat-square&labelColor=1e2130" />
+    <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-CC--BY--NC--ND--4.0-94a3b8?style=flat-square&labelColor=1e2130" /></a>
+  </p>
+
+  <p>
+    <a href="#install">Install</a> ·
+    <a href="#demos">Demos</a> ·
+    <a href="#modes">Modes</a> ·
+    <a href="#commands">Commands</a> ·
+    <a href="#shortcuts">Shortcuts</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="#providers">Providers</a>
+  </p>
+</div>
+
+---
+
+`kiko` probes your distro, kernel, CPU, RAM, GPU, desktop session, and package managers from `/etc` and `/proc`. It inspects files and system state before proposing edits, shows diffs or commands for approval, and leaves your scrollback clear when you exit.
+
+| Metric | Value |
+| --- | --- |
+| Stripped binary | `4.4 MB` (`libc`, `libm`, `libgcc_s`, no runtime) |
+| Prompt budget | `~714` system tokens + `~1,292` tool tokens (`~2,006` total) |
+| Background services | None (no daemon, no telemetry) |
 
 ## Install
 
@@ -14,90 +37,143 @@ Linux terminal assistant written in Rust. Reads your distro, kernel, GPU, and pa
 curl -fsSL https://raw.githubusercontent.com/maxy618/kiko/main/install.sh | sh
 ```
 
-The installer places `kiko` in `~/.local/bin`, adds it to your shell `PATH` (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, or `~/.profile`), and launches `kiko setup` on first install. Pass `--no-modify-path`, `--no-setup`, or `--from-source` to customize.
+The installer places `kiko` in `~/.local/bin`, updates your shell `PATH` (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, or `~/.profile`), and launches `kiko setup` on first install. Setup asks for your provider, API key, and model from a live searchable list (with custom model entry at the top), then saves `~/.config/kiko/config.toml` with mode `0600`.
 
-Or build from source:
+<details>
+<summary><b>Installer flags</b></summary>
+
+- `--no-modify-path`: skip edits to shell rc files.
+- `--no-setup`: skip the interactive setup wizard after install.
+- `--from-source`: compile with Cargo instead of downloading a release tarball.
+
+</details>
+
+<details>
+<summary><b>Build from source</b></summary>
 
 ```sh
 cargo build --release
 install -m 0755 target/release/kiko ~/.local/bin/kiko
 ```
 
-First run prompts for your provider, API key, and model. `kiko` fetches live models from your provider with custom model entry at the top, then saves `~/.config/kiko/config.toml` with mode `0600`.
+</details>
 
-## Preview
+<details>
+<summary><b>Arch Linux (PKGBUILD)</b></summary>
 
-Recorded live at `80×24` on OpenRouter's free `nvidia/nemotron-3.5-super-vl:free` model.
+Use [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD):
 
-System check:
+```sh
+cd packaging/aur
+makepkg -si
+```
 
-![kiko system check](assets/demo.gif)
+</details>
 
-Package install:
+## Demos
 
-![kiko package install](assets/medium.gif)
+Recorded live at `80×24` on OpenRouter using `nvidia/nemotron-3.5-super-vl:free`.
 
-Multi-step task in `/tmp/kiko-sandbox`:
+<div align="center">
+  <img src="assets/demo.gif" alt="kiko system check" width="700" />
+  <br /><sub>System check</sub>
+  <br /><br />
 
-![kiko multi-step task](assets/complex.gif)
+  <img src="assets/medium.gif" alt="kiko package install" width="700" />
+  <br /><sub>Package install</sub>
+  <br /><br />
 
-Settings and model picker:
+  <img src="assets/complex.gif" alt="kiko multi-step task" width="700" />
+  <br /><sub>Multi-step task in <code>/tmp/kiko-sandbox</code></sub>
+  <br /><br />
 
-![kiko settings](assets/settings.gif)
+  <img src="assets/settings.gif" alt="kiko settings and model picker" width="700" />
+  <br /><sub>Settings and model picker</sub>
+</div>
 
-## Usage
+## Modes
+
+| Mode | Behavior |
+| --- | --- |
+| `fast` | Batches read-only checks into one turn with minimal narration. |
+| `normal` | Plans multi-step tasks, previews edits, and verifies changes. |
+| `deep` | Builds a checklist, cross-checks two independent sources, inspects configs and logs, and runs post-change verification. |
+| `safe` | Blocks writes and command execution; returns commands for you to copy and run. |
+
+## Commands
 
 ```sh
 kiko                         # open prompt bar
 cmd | kiko "explain this"    # pipe command output into context
 kiko fix                     # diagnose the last command from shell history
 kiko undo                    # pick and restore a saved file edit
-kiko undo --list             # print edit backups with timestamps and diffs
-kiko undo --last             # restore the latest backup
-kiko settings                # model, mode, effort, search, memory, updates, voice
-kiko model                   # open searchable model picker
-kiko --mode deep             # override mode (fast, normal, deep, safe)
-kiko --effort xhigh          # override effort (default, none, minimal, low, medium, high, xhigh, max)
+kiko undo --list             # list backups with timestamps and line deltas
+kiko undo --last             # restore the most recent backup
+kiko settings                # alias: kiko s
+kiko model                   # alias: kiko m
+kiko --mode deep             # fast, normal, deep, safe
+kiko --effort xhigh          # default, none, minimal, low, medium, high, xhigh, max
 kiko --search / --no-search  # override always-search for one run
 kiko -m provider/model       # override model for one run
 kiko --no-mascot             # hide animation
-kiko info                    # show host profile, prompt size, memory, log dirs
-kiko config                  # show active config (API key masked)
-kiko update                  # check GitHub releases and update
+kiko info                    # show host profile, prompt size, memory, log paths
+kiko config                  # print active config (API key masked)
+kiko update                  # check GitHub releases and install latest binary
+kiko demo                    # offline preview (--prompt, --showcase, --complex)
 ```
 
-Shortcuts inside the prompt bar:
-- `Shift+Tab` (or `Alt+M`) cycles mode: `fast`, `normal`, `deep`, `safe`.
-- `Alt+E` cycles reasoning effort.
-- `Alt+S` toggles always-search prefetch (`web:on` / `web:off`).
-- `Ctrl+P` or `/settings` opens settings, `/model` opens the model picker, `/undo` opens edit backups, `/update` runs updates, and `/remember <fact>` pins a core memory fact.
-- `Ctrl+U` starts local voice dictation in any input field (rebindable under `Settings -> Voice`). Press `Enter` to transcribe, or `Esc`/`Ctrl+U` to cancel.
-- Toggles save to `config.toml` and persist across runs.
+## Shortcuts
 
-Shortcuts inside a session:
-- `Ctrl+O` opens the step trace. Use `↑`/`↓` to move, `Enter` to expand any step across the card, and `Esc` to step back.
-- `←`/`→` picks `Run`/`Apply`, `Edit`, or `Skip` on confirmations.
-- `Esc` steps back from any settings submenu.
-- `Enter` on an empty follow-up line or `Ctrl+C` exits to a plain log in scrollback.
+### Prompt bar
 
-## How it works
+| Key / Command | Action |
+| --- | --- |
+| <kbd>Shift</kbd>+<kbd>Tab</kbd> / <kbd>Alt</kbd>+<kbd>M</kbd> | Cycle mode (`fast`, `normal`, `deep`, `safe`) and save to `config.toml`. |
+| <kbd>Alt</kbd>+<kbd>E</kbd> | Cycle reasoning effort (works on EN and RU layouts). |
+| <kbd>Alt</kbd>+<kbd>S</kbd> | Toggle search prefetch (`web:on` / `web:off`, EN and RU layouts). |
+| <kbd>Ctrl</kbd>+<kbd>U</kbd> | Start local voice dictation (rebindable under `Settings → Voice`). Press <kbd>Enter</kbd> to transcribe, <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>U</kbd> to cancel. |
+| <kbd>Ctrl</kbd>+<kbd>P</kbd> or `/settings` | Open settings. |
+| `/model` | Open searchable model picker. |
+| `/undo` | Open saved edit backups. |
+| `/update` | Run the release updater. |
+| `/remember <fact>` | Save a core memory fact without leaving the prompt bar. |
 
-- **Host probe:** reads distro, kernel, CPU, RAM, GPU, desktop session, `sudo`, and package managers at startup.
-- **Modes:** `fast` batches checks in one turn with minimal narration; `normal` plans multi-step tasks and verifies changes; `deep` mandates a full checklist, cross-checks two independent sources, inspects configs and logs, and runs post-change verification; `safe` blocks all mutations and returns exact commands to run.
-- **Parallel read-only execution:** `research_batch` and concurrent read-only tool calls run together while updating each row and mascot state live.
-- **Local output index:** outputs over `2 KB` and piped stdin stay in an in-memory buffer (`#1`, `#2`, ...). The model queries exact chunks with `query_output` (`head:`, `tail:`, `lines:A-B`, or keywords) instead of re-running commands.
-- **Prompt caching:** sends `cache_control: ephemeral` on Anthropic and OpenRouter `anthropic/*` routes and waits until context passes `36k` chars before compacting older tool outputs.
-- **Two-tier memory:** stores durable machine quirks in `~/.config/kiko/memory.toml` (`chmod 600`). Up to 15 core facts load into every prompt; up to 100 extended notes stay searchable via `memory_read` without bloating input tokens.
-- **Diff edits and undo:** `edit_file` previews colored unified diffs before writing and saves timestamped backups in `~/.local/state/kiko/backups/`. Run `kiko undo` to inspect reverse diffs and restore files.
-- **Search and smart prefetch:** queries DuckDuckGo, Flathub, ArchWiki, GitHub, and local `tldr`/`man`/`whatis` pages (optional Tavily, Brave, or SearXNG). Prefetch skips greetings and local status commands.
-- **Sudo and TTY handling:** caches `sudo -v` inside the card for the active session and captures non-interactive output so package managers and `unzip` do not overwrite the UI. Drops to a raw TTY for editors, `ssh`, and interactive programs.
-- **Voice dictation:** uses native `whisper-cli` (AVX2+FMA+F16C, Vulkan on discrete GPUs with automatic CPU fallback) with multilingual Whisper models (`small` 56 MB, `medium` 181 MB default, `large` 547 MB) and selectable language (`auto`, `ru`, `en`, etc.) in `~/.local/share/kiko/voice/`.
-- **Updates:** checks `github.com/maxy618/kiko/releases/latest` at startup (no API quota) and shows an `Update` / `Skip` prompt when a newer version exists. Toggle off under `Settings -> Auto-update` or set `KIKO_NO_AUTO_UPDATE=1`.
-- **Logs and errors:** rotates logs in `~/.local/state/kiko/logs` (50 files, 14 days, 5 MB cap) and retries transient network, `429`, and `5xx` errors with exponential backoff.
+### Session
+
+| Key | Action |
+| --- | --- |
+| <kbd>Ctrl</kbd>+<kbd>O</kbd> | Open step trace. Move with <kbd>↑</kbd>/<kbd>↓</kbd>, expand a step across the card with <kbd>Enter</kbd>, step back with <kbd>Esc</kbd>. |
+| <kbd>←</kbd>/<kbd>→</kbd> | Pick `Run`/`Apply`, `Edit`, or `Skip` on confirmations. |
+| <kbd>Esc</kbd> | Step back from any submenu or trace view. |
+| <kbd>Enter</kbd> / <kbd>Ctrl</kbd>+<kbd>C</kbd> | Exit on an empty follow-up line (or cancel) to a plain log in scrollback. |
+
+## Architecture
+
+| Component | Details |
+| --- | --- |
+| Host probe | Reads distro, kernel, CPU, RAM, GPU, desktop session, `sudo`, and package managers at startup. |
+| Parallel tools & output index | Runs `research_batch` and concurrent read-only tool calls in parallel. Stores outputs over `2 KB` and piped stdin in memory (`#1`, `#2`, ...) so `query_output` reads exact slices (`head:`, `tail:`, `lines:A-B`, or keywords) without re-running commands. |
+| Prompt caching | Sends `cache_control: ephemeral` on Anthropic and OpenRouter `anthropic/*` routes. Compacts older tool results after context exceeds `36k` chars. |
+| Two-tier memory | Keeps up to 15 core facts in every prompt and up to 100 extended notes searchable via `memory_read` (`chmod 600`). |
+| Diff edits & undo | Previews colored unified diffs before writes, keeps owner and permissions when updating root-owned files, authenticates `sudo` in-TUI before restoring root backups, and stores reverse diffs on disk. |
+| Search & smart prefetch | Queries DuckDuckGo, Flathub, ArchWiki, GitHub, and local `tldr`/`man`/`whatis` pages (optional Tavily, Brave, or SearXNG). Skips greetings, status checks, and local file or archive tasks. |
+| Sudo & TTY handling | Caches `sudo -v` inside the card for the active session. Captures non-interactive command output so installers and archive tools stay inside the card; switches to a raw TTY for editors, `ssh`, and interactive programs. |
+| Read-only guard | Rejects mutating commands, output redirection, and command substitution (`$(...)` and backticks) inside `check_system`. |
+| Local voice | Uses native `whisper-cli` (AVX2+FMA+F16C, Vulkan on discrete GPUs with CPU fallback) and multilingual Whisper models (`small` 56 MB, `medium` 181 MB default, `large` 547 MB). |
+| Updates & logs | Checks `github.com/maxy618/kiko/releases/latest` at startup without API quota and shows `Update` / `Skip` when a newer version exists. Disable in `Settings → Auto-update` or set `KIKO_NO_AUTO_UPDATE=1`. Rotates logs at 50 files, 14 days, or 5 MB. Retries `429`, `5xx`, and transient network errors with exponential backoff. |
+
+## Files
+
+| Path | Contents |
+| --- | --- |
+| `~/.config/kiko/config.toml` | Provider, model, mode, effort, search, voice, and update settings (`0600`). |
+| `~/.config/kiko/memory.toml` | Core facts and searchable extended notes (`0600`). |
+| `~/.local/share/kiko/voice/` | `whisper-cli` binary and downloaded Whisper models. |
+| `~/.local/state/kiko/logs/` · `backups/` | Rotated session logs and timestamped undo snapshots. |
 
 ## Providers
 
-OpenRouter, Google Gemini, Groq, OpenAI, Anthropic, DeepSeek, Mistral, xAI, Cerebras, Together AI, Ollama, LM Studio, or any OpenAI-compatible endpoint.
+OpenRouter · Google Gemini · Groq · OpenAI · Anthropic · DeepSeek · Mistral · xAI · Cerebras · Together AI · Ollama · LM Studio · any OpenAI-compatible endpoint
 
 ## License
 
