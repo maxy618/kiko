@@ -5221,6 +5221,13 @@ fn render_keycap_footer(items: &[(&str, &str)], width: usize) -> Line<'static> {
         }
     }
 
+    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let ver_w = ver.width();
+    if used + 2 + ver_w <= width {
+        spans.push(Span::raw(" ".repeat(width - used - ver_w)));
+        spans.push(Span::styled(ver, Style::default().fg(Color::Rgb(71, 85, 105))));
+    }
+
     Line::from(spans)
 }
 
@@ -6455,5 +6462,19 @@ mod tests {
             .collect();
         assert!(long_plain.iter().any(|l| l.contains("(+5 more lines in log)")), "{long_plain:?}");
         assert!(long_plain.iter().any(|l| l.contains("no changes · log:")), "{long_plain:?}");
+    }
+
+    #[test]
+    fn keycap_footer_shows_version_when_room_allows() {
+        let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let wide = render_keycap_footer(&[("ctrl+o", "trace"), ("ctrl+c", "cancel")], 76);
+        let wide_txt: String = wide.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(wide_txt.ends_with(&ver), "expected {ver} at end of {wide_txt:?}");
+        assert!(wide_txt.width() <= 76);
+
+        let narrow = render_keycap_footer(&[("ctrl+o", "trace"), ("ctrl+c", "cancel")], 20);
+        let narrow_txt: String = narrow.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(narrow_txt.width() <= 20);
+        assert!(!narrow_txt.contains(&ver), "unexpected {ver} on narrow {narrow_txt:?}");
     }
 }

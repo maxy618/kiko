@@ -968,6 +968,7 @@ async fn read_inline_action_with_toggles(
                 always_search,
                 &voice_badge,
                 w as usize,
+                h,
             );
         } else if origin_y + 2 < h {
             render_toggle_grid(
@@ -980,6 +981,7 @@ async fn read_inline_action_with_toggles(
                 always_search,
                 &voice_badge,
                 w as usize,
+                h,
             );
         }
     };
@@ -1687,6 +1689,7 @@ fn render_toggle_grid(
     always_search: bool,
     voice_badge: &str,
     total_cols: usize,
+    term_h: u16,
 ) {
     let mut stdout = io::stdout();
     // Clean, box-free 3-rail typographic layout (compact 2 rows, zero colliding boxes):
@@ -1790,6 +1793,14 @@ fn render_toggle_grid(
                 " ".repeat(gap2),
                 " ".repeat(trail2)
             );
+        }
+    }
+    if y2 + 1 < term_h {
+        let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+        if total_cols >= ver.len() + 2 {
+            let _ = execute!(stdout, MoveTo(0, y2 + 1), Clear(ClearType::CurrentLine));
+            let pad = total_cols.saturating_sub(ver.len());
+            let _ = write!(stdout, "{}\x1b[38;2;71;85;105m{ver}\x1b[0m", " ".repeat(pad));
         }
     }
     let _ = stdout.flush();
