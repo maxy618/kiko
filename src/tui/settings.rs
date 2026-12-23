@@ -4,7 +4,7 @@ use super::{
 };
 use crate::config::{
     hotkey_display, AgentMode, Config, ProviderKind, ReasoningEffort, SearchProviderKind,
-    VoiceModelSize, PRESET_VOICE_HOTKEYS, PROVIDER_PRESETS, VOICE_LANGUAGES,
+    PRESET_VOICE_HOTKEYS, PROVIDER_PRESETS, VOICE_LANGUAGES,
 };
 use crate::llm::models::{
     fallback_effort_spec, fetch_model_effort_spec, fetch_provider_models_detailed, ModelEffortSpec,
@@ -894,24 +894,15 @@ pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiR
     Ok(true)
 }
 
-/// Interactive Voice dictation settings: model tier (small/medium/large), hotkey, download/clear cache.
+/// Interactive Voice dictation settings: single unified medium model, language, hotkey, download/clear cache.
 pub async fn change_voice_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
     let mut changed = false;
     let mut cursor = 0usize;
 
     loop {
         let ready = voice::is_voice_ready(cfg.voice.model);
-        let model_status = if ready { "installed" } else { "not downloaded" };
         let has_cache = voice::has_cached_models();
         let mut opts = vec![
-            PollOption {
-                label: "Model".to_string(),
-                hint: Some(format!(
-                    "{} · {} MB ({model_status})",
-                    cfg.voice.model.display_name(),
-                    cfg.voice.model.approx_mb()
-                )),
-            },
             PollOption {
                 label: "Language".to_string(),
                 hint: Some(cfg.voice.language.clone()),
@@ -923,7 +914,7 @@ pub async fn change_voice_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiRe
         ];
         if !ready {
             opts.push(PollOption {
-                label: "Download model now".to_string(),
+                label: "Download voice model".to_string(),
                 hint: Some(format!(
                     "{} · ~{} MB",
                     cfg.voice.model.display_name(),
@@ -933,7 +924,11 @@ pub async fn change_voice_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiRe
         } else if has_cache {
             opts.push(PollOption {
                 label: "Clear voice cache".to_string(),
-                hint: Some("remove downloaded .bin models".to_string()),
+                hint: Some(format!(
+                    "{} installed · {} MB",
+                    cfg.voice.model.display_name(),
+                    cfg.voice.model.approx_mb()
+                )),
             });
         }
         opts.push(PollOption {
@@ -949,24 +944,18 @@ pub async fn change_voice_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiRe
             None => return Ok(changed),
             Some(PollAnswer::Selected(0, _)) => {
                 cursor = 0;
-                if pick_voice_model_interactive(ui, cfg).await? {
+                if pick_voice_language_interactive(ui, cfg).await? {
                     changed = true;
                 }
             }
             Some(PollAnswer::Selected(1, _)) => {
                 cursor = 1;
-                if pick_voice_language_interactive(ui, cfg).await? {
-                    changed = true;
-                }
-            }
-            Some(PollAnswer::Selected(2, _)) => {
-                cursor = 2;
                 if pick_voice_hotkey_interactive(ui, cfg).await? {
                     changed = true;
                 }
             }
-            Some(PollAnswer::Selected(3, _)) if back_idx == 4 => {
-                cursor = 3;
+            Some(PollAnswer::Selected(2, _)) if back_idx == 3 => {
+                cursor = 2;
                 if !ready {
                     let ok = ui.download_voice_model_overlay(cfg.voice.model).await?;
                     if ok {
@@ -979,48 +968,6 @@ pub async fn change_voice_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiRe
             }
             _ => return Ok(changed),
         }
-    }
-}
-
-async fn pick_voice_model_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
-    let opts: Vec<PollOption> = VoiceModelSize::ALL
-        .iter()
-        .map(|&m| {
-            let inst = if voice::is_model_installed(m) {
-                " · installed"
-            } else {
-                ""
-            };
-            let active = if m == cfg.voice.model {
-                "active · "
-            } else {
-                ""
-            };
-            PollOption {
-                label: m.display_name().to_string(),
-                hint: Some(format!("{active}{}{inst}", m.hint())),
-            }
-        })
-        .collect();
-    let initial = VoiceModelSize::ALL
-        .iter()
-        .position(|&m| m == cfg.voice.model)
-        .unwrap_or(1);
-
-    match ui
-        .ask_menu_backable("Voice model".to_string(), opts, initial)
-        .await?
-    {
-        Some(PollAnswer::Selected(idx, _)) => {
-            if let Some(&picked) = VoiceModelSize::ALL.get(idx) {
-                cfg.voice.model = picked;
-                ui.set_voice_config(cfg.voice.clone());
-                ui.set_mood(MascotMood::Success);
-                return Ok(true);
-            }
-            Ok(false)
-        }
-        _ => Ok(false),
     }
 }
 

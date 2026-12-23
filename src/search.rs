@@ -1,9 +1,18 @@
-use crate::config::{AgentMode, SearchConfig, SearchProviderKind};
+use crate::config::{SearchConfig, SearchProviderKind};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const KIKO_UA: &str = "kiko-cli/1.1 (https://github.com/maxy618/kiko)";
+const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0";
+
+fn ddg_gate() -> &'static tokio::sync::Mutex<Option<Instant>> {
+    static GATE: OnceLock<tokio::sync::Mutex<Option<Instant>>> = OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(None))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
@@ -12,19 +21,30 @@ pub struct SearchResult {
     pub snippet: String,
 }
 
+#[derive(Clone)]
 pub struct WebSearcher {
     client: Client,
+    api_client: Client,
     config: SearchConfig,
 }
 
 impl WebSearcher {
     pub fn new(config: SearchConfig) -> Self {
         let client = Client::builder()
-            .timeout(Duration::from_secs(12))
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0")
+            .timeout(Duration::from_secs(10))
+            .user_agent(BROWSER_UA)
             .build()
             .unwrap_or_default();
-        Self { client, config }
+        let api_client = Client::builder()
+            .timeout(Duration::from_secs(8))
+            .user_agent(KIKO_UA)
+            .build()
+            .unwrap_or_default();
+        Self {
+            client,
+            api_client,
+            config,
+        }
     }
 
     pub fn search_config_clone(&self) -> SearchConfig {
@@ -36,6 +56,8 @@ impl WebSearcher {
             "flathub" => self.search_flathub(query).await,
             "archwiki" | "arch" => self.search_archwiki(query).await,
             "github" | "gh" => self.search_github(query).await,
+            "news" => self.search_google_news_rss(query).await,
+            "qa" | "so" | "stackexchange" => self.search_qa(query).await,
             "docs" | "man" | "tldr" => self.search_local_docs(query).await,
             _ => self.search_web(query).await,
         }
@@ -162,25 +184,73 @@ impl WebSearcher {
         match self.config.provider {
             SearchProviderKind::Tavily => {
                 if let Some(key) = self.effective_key("TAVILY_API_KEY") {
-                    return self.search_tavily(query, &key).await;
+                    if let Ok(hits) = self.search_tavily(query, &key).await {
+                        if !hits.is_empty() {
+                            return Ok(hits);
+                        }
+                    }
                 }
-                self.search_duckduckgo(query).await
+                self.search_builtin_web(query).await
             }
             SearchProviderKind::Brave => {
                 if let Some(key) = self.effective_key("BRAVE_API_KEY") {
-                    return self.search_brave(query, &key).await;
+                    if let Ok(hits) = self.search_brave(query, &key).await {
+                        if !hits.is_empty() {
+                            return Ok(hits);
+                        }
+                    }
                 }
-                self.search_duckduckgo(query).await
+                self.search_builtin_web(query).await
             }
             SearchProviderKind::Searxng => {
                 if let Some(url) = &self.config.searxng_url {
                     if !url.trim().is_empty() {
-                        return self.search_searxng(query, url).await;
+                        if let Ok(hits) = self.search_searxng(query, url).await {
+                            if !hits.is_empty() {
+                                return Ok(hits);
+                            }
+                        }
                     }
                 }
-                self.search_duckduckgo(query).await
+                self.search_builtin_web(query).await
             }
-            SearchProviderKind::Builtin => self.search_duckduckgo(query).await,
+            SearchProviderKind::Builtin => self.search_builtin_web(query).await,
+        }
+    }
+
+    /// Resilient zero-key search waterfall: tries paced DDG HTML first, then fans out across
+    /// StackExchange, Hacker News Algolia, Wikipedia, Google News RSS, and DDG Instant Answer.
+    async fn search_builtin_web(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let mut collected: Vec<SearchResult> = Vec::new();
+        if let Ok(ddg) = self.search_duckduckgo(query).await {
+            if ddg.len() >= 2 {
+                return Ok(crate::research::rank_search_results(query, ddg)
+                    .into_iter()
+                    .take(6)
+                    .collect());
+            }
+            collected.extend(ddg);
+        }
+
+        // Parallel zero-key API fallback fan-out
+        let (se, hn, wiki, news, ia) = tokio::join!(
+            self.search_stackexchange(query, "unix"),
+            self.search_hn_algolia(query),
+            self.search_wikipedia(query),
+            self.search_google_news_rss(query),
+            self.search_ddg_instant(query),
+        );
+        for res in [se, hn, wiki, news, ia] {
+            if let Ok(items) = res {
+                collected.extend(items);
+            }
+        }
+
+        let ranked = crate::research::rank_search_results(query, collected);
+        if ranked.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Ok(ranked.into_iter().take(6).collect())
         }
     }
 
@@ -194,6 +264,19 @@ impl WebSearcher {
     }
 
     async fn search_duckduckgo(&self, query: &str) -> Result<Vec<SearchResult>> {
+        // Space DDG requests >= 550 ms apart to avoid burst HTTP 202 throttling.
+        {
+            let mut last = ddg_gate().lock().await;
+            if let Some(prev) = *last {
+                let min_gap = Duration::from_millis(550);
+                let elapsed = prev.elapsed();
+                if elapsed < min_gap {
+                    tokio::time::sleep(min_gap - elapsed).await;
+                }
+            }
+            *last = Some(Instant::now());
+        }
+
         let encoded = urlencoding::encode(query);
         let url = format!("https://html.duckduckgo.com/html/?q={encoded}");
         let resp = self
@@ -202,11 +285,158 @@ impl WebSearcher {
             .send()
             .await
             .context("DuckDuckGo search request failed")?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("DuckDuckGo returned HTTP {}", resp.status()));
+        let status = resp.status();
+        if status.as_u16() != 200 {
+            return Err(anyhow!("DuckDuckGo throttled (HTTP {status})"));
         }
         let body = resp.text().await.context("Failed reading search HTML")?;
-        Ok(parse_duckduckgo_html(&body, 6))
+        let hits = parse_duckduckgo_html(&body, 6);
+        if hits.is_empty() {
+            return Err(anyhow!("DuckDuckGo returned empty results page"));
+        }
+        Ok(hits)
+    }
+
+    async fn search_qa(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let (unix, so) = tokio::join!(
+            self.search_stackexchange(query, "unix"),
+            self.search_stackexchange(query, "stackoverflow"),
+        );
+        let mut combined = Vec::new();
+        if let Ok(u) = unix {
+            combined.extend(u);
+        }
+        if let Ok(s) = so {
+            combined.extend(s);
+        }
+        Ok(crate::research::rank_search_results(query, combined)
+            .into_iter()
+            .take(6)
+            .collect())
+    }
+
+    async fn search_stackexchange(&self, query: &str, site: &str) -> Result<Vec<SearchResult>> {
+        let encoded = urlencoding::encode(query);
+        let url = format!(
+            "https://api.stackexchange.com/2.3/search/excerpts?order=desc&sort=relevance&pagesize=6&site={site}&q={encoded}"
+        );
+        let resp = self
+            .api_client
+            .get(url)
+            .send()
+            .await
+            .context("StackExchange API failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("StackExchange returned HTTP {}", resp.status()));
+        }
+        let json: serde_json::Value = resp.json().await.context("Invalid StackExchange JSON")?;
+        Ok(parse_stackexchange_json(&json, site))
+    }
+
+    async fn search_wikipedia(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let has_cyrillic = query.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+        let host = if has_cyrillic {
+            "ru.wikipedia.org"
+        } else {
+            "en.wikipedia.org"
+        };
+        let encoded = urlencoding::encode(query);
+        let url = format!(
+            "https://{host}/w/api.php?action=query&list=search&srlimit=5&format=json&srsearch={encoded}"
+        );
+        let resp = self
+            .api_client
+            .get(url)
+            .send()
+            .await
+            .context("Wikipedia API failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("Wikipedia returned HTTP {}", resp.status()));
+        }
+        let json: serde_json::Value = resp.json().await.context("Invalid Wikipedia JSON")?;
+        Ok(parse_mediawiki_search_json(&json, &format!("https://{host}/wiki/")))
+    }
+
+    async fn search_hn_algolia(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let encoded = urlencoding::encode(query);
+        let url = format!(
+            "https://hn.algolia.com/api/v1/search?query={encoded}&hitsPerPage=6"
+        );
+        let resp = self
+            .api_client
+            .get(url)
+            .send()
+            .await
+            .context("HN Algolia API failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("HN Algolia returned HTTP {}", resp.status()));
+        }
+        let json: serde_json::Value = resp.json().await.context("Invalid HN JSON")?;
+        Ok(parse_hn_algolia_json(&json))
+    }
+
+    async fn search_google_news_rss(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let has_cyrillic = query.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+        let encoded = urlencoding::encode(query);
+        let url = if has_cyrillic {
+            format!("https://news.google.com/rss/search?q={encoded}&hl=ru&gl=RU&ceid=RU:ru")
+        } else {
+            format!("https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en")
+        };
+        let resp = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .context("Google News RSS failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("Google News RSS returned HTTP {}", resp.status()));
+        }
+        let xml = resp.text().await.context("Failed reading RSS XML")?;
+        Ok(parse_rss_items(&xml, 6))
+    }
+
+    async fn search_ddg_instant(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let encoded = urlencoding::encode(query);
+        let url = format!(
+            "https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1&skip_disambig=1"
+        );
+        let resp = self
+            .api_client
+            .get(url)
+            .send()
+            .await
+            .context("DDG Instant Answer failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("DDG Instant returned HTTP {}", resp.status()));
+        }
+        let json: serde_json::Value = resp.json().await.context("Invalid DDG Instant JSON")?;
+        let mut out = Vec::new();
+        let abs = json.get("AbstractText").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let abs_url = json.get("AbstractURL").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let heading = json.get("Heading").and_then(|v| v.as_str()).unwrap_or(query).trim();
+        if !abs.is_empty() && !abs_url.is_empty() {
+            out.push(SearchResult {
+                title: heading.to_string(),
+                url: abs_url.to_string(),
+                snippet: abs.to_string(),
+            });
+        }
+        if let Some(topics) = json.get("RelatedTopics").and_then(|v| v.as_array()) {
+            for t in topics.iter().take(4) {
+                let text = t.get("Text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let link = t.get("FirstURL").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !text.is_empty() && !link.is_empty() {
+                    let title = text.split(" - ").next().unwrap_or(text).to_string();
+                    out.push(SearchResult {
+                        title,
+                        url: link.to_string(),
+                        snippet: text.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn search_flathub(&self, query: &str) -> Result<Vec<SearchResult>> {
@@ -250,11 +480,27 @@ impl WebSearcher {
 
     async fn search_archwiki(&self, query: &str) -> Result<Vec<SearchResult>> {
         let encoded = urlencoding::encode(query);
+        // Prefer full-text MediaWiki search (handles multi-word queries far better than prefix opensearch)
+        let ft_url = format!(
+            "https://wiki.archlinux.org/api.php?action=query&list=search&srlimit=6&format=json&srsearch={encoded}"
+        );
+        if let Ok(resp) = self.api_client.get(ft_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    let hits = parse_mediawiki_search_json(&json, "https://wiki.archlinux.org/title/");
+                    if !hits.is_empty() {
+                        return Ok(hits);
+                    }
+                }
+            }
+        }
+
+        // Fallback to opensearch
         let url = format!(
             "https://wiki.archlinux.org/api.php?action=opensearch&search={encoded}&limit=6&format=json"
         );
         let resp = self
-            .client
+            .api_client
             .get(url)
             .send()
             .await
@@ -422,10 +668,16 @@ impl WebSearcher {
     }
 
     pub async fn fetch_url(&self, url: &str) -> Result<String> {
+        let (text, _) = self.fetch_page_with_links(url).await?;
+        Ok(text)
+    }
+
+    /// Fetches readable text and outgoing HTTP links `(url, anchor_text)` for recursive research.
+    pub async fn fetch_page_with_links(&self, url: &str) -> Result<(String, Vec<(String, String)>)> {
         let resp = self
             .client
             .get(url)
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(8))
             .send()
             .await
             .with_context(|| format!("Failed fetching {url}"))?;
@@ -438,14 +690,237 @@ impl WebSearcher {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_lowercase();
+        if content_type.starts_with("image/")
+            || content_type.starts_with("video/")
+            || content_type.starts_with("audio/")
+            || content_type.contains("pdf")
+            || content_type.contains("octet-stream")
+            || content_type.contains("zip")
+        {
+            return Err(anyhow!("Skipped binary content-type: {content_type}"));
+        }
         let body = resp.text().await.context("Failed reading response body")?;
-        let text = if content_type.contains("html") || body.contains("<html") {
-            extract_clean_text(&body)
+        let is_html = content_type.contains("html") || body.contains("<html");
+        let (text, links) = if is_html {
+            (extract_clean_text(&body), extract_http_links(&body, url, 24))
         } else {
-            collapse_whitespace(&body)
+            (collapse_whitespace(&body), Vec::new())
         };
-        Ok(truncate_chars(&text, 20000))
+        Ok((truncate_chars(&text, 20000), links))
     }
+}
+
+fn parse_mediawiki_search_json(json: &serde_json::Value, url_prefix: &str) -> Vec<SearchResult> {
+    let mut out = Vec::new();
+    if let Some(items) = json
+        .get("query")
+        .and_then(|q| q.get("search"))
+        .and_then(|s| s.as_array())
+    {
+        for item in items.iter().take(6) {
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if title.is_empty() {
+                continue;
+            }
+            let underscored = title.replace(' ', "_");
+            let slug = urlencoding::encode(&underscored);
+            let snippet_raw = item.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+            let snippet = strip_tags(snippet_raw);
+            out.push(SearchResult {
+                title: title.to_string(),
+                url: format!("{url_prefix}{slug}"),
+                snippet,
+            });
+        }
+    }
+    out
+}
+
+fn parse_stackexchange_json(json: &serde_json::Value, site: &str) -> Vec<SearchResult> {
+    let mut out = Vec::new();
+    let base = if site == "stackoverflow" {
+        "https://stackoverflow.com/q/"
+    } else {
+        "https://unix.stackexchange.com/q/"
+    };
+    if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
+        for item in items.iter().take(6) {
+            let qid = item.get("question_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let title_raw = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let excerpt_raw = item.get("excerpt").and_then(|v| v.as_str()).unwrap_or("");
+            let title = decode_html_entities(&strip_tags(title_raw));
+            let snippet = decode_html_entities(&strip_tags(excerpt_raw));
+            if qid > 0 && !title.is_empty() {
+                out.push(SearchResult {
+                    title,
+                    url: format!("{base}{qid}"),
+                    snippet,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn parse_hn_algolia_json(json: &serde_json::Value) -> Vec<SearchResult> {
+    let mut out = Vec::new();
+    if let Some(hits) = json.get("hits").and_then(|v| v.as_array()) {
+        for h in hits.iter().take(6) {
+            let title = h.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if title.is_empty() {
+                continue;
+            }
+            let obj_id = h.get("objectID").and_then(|v| v.as_str()).unwrap_or("");
+            let ext_url = h.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let url = if !ext_url.is_empty() {
+                ext_url.to_string()
+            } else if !obj_id.is_empty() {
+                format!("https://news.ycombinator.com/item?id={obj_id}")
+            } else {
+                continue;
+            };
+            let pts = h.get("points").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cmts = h.get("num_comments").and_then(|v| v.as_u64()).unwrap_or(0);
+            let snippet = h
+                .get("story_text")
+                .and_then(|v| v.as_str())
+                .map(|s| truncate_chars(&strip_tags(s), 240))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("HN discussion ({pts} points, {cmts} comments)"));
+            out.push(SearchResult {
+                title: title.to_string(),
+                url,
+                snippet,
+            });
+        }
+    }
+    out
+}
+
+fn extract_xml_tag(block: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let Some(start) = block.find(&open) else {
+        return String::new();
+    };
+    let after_open = start + open.len();
+    let Some(gt_rel) = block[after_open..].find('>') else {
+        return String::new();
+    };
+    let inner_start = after_open + gt_rel + 1;
+    let Some(end_rel) = block[inner_start..].find(&close) else {
+        return String::new();
+    };
+    let raw = block[inner_start..inner_start + end_rel].trim();
+    let un_cdata = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(raw);
+    decode_html_entities(&strip_tags(un_cdata))
+}
+
+fn parse_rss_items(xml: &str, max: usize) -> Vec<SearchResult> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while out.len() < max {
+        let Some(rel) = xml[pos..].find("<item>") else {
+            break;
+        };
+        let item_start = pos + rel + 6;
+        let Some(end_rel) = xml[item_start..].find("</item>") else {
+            break;
+        };
+        let block = &xml[item_start..item_start + end_rel];
+        let title = extract_xml_tag(block, "title");
+        let link = extract_xml_tag(block, "link");
+        let pub_date = extract_xml_tag(block, "pubDate");
+        let source = extract_xml_tag(block, "source");
+        if !title.is_empty() && link.starts_with("http") {
+            let mut snippet = String::new();
+            if !source.is_empty() {
+                snippet.push_str(&source);
+            }
+            if !pub_date.is_empty() {
+                if !snippet.is_empty() {
+                    snippet.push_str(" · ");
+                }
+                let short_date: String = pub_date.chars().take(16).collect();
+                snippet.push_str(short_date.trim());
+            }
+            if snippet.is_empty() {
+                let desc = extract_xml_tag(block, "description");
+                snippet = truncate_chars(&desc, 220);
+            }
+            out.push(SearchResult {
+                title,
+                url: link,
+                snippet,
+            });
+        }
+        pos = item_start + end_rel + 7;
+    }
+    out
+}
+
+fn extract_http_links(html: &str, base_url: &str, max: usize) -> Vec<(String, String)> {
+    let base_origin = base_url
+        .split_once("://")
+        .map(|(sc, rest)| {
+            let host = rest.split('/').next().unwrap_or(rest);
+            format!("{sc}://{host}")
+        })
+        .unwrap_or_default();
+    let lower = html.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while out.len() < max {
+        let Some(rel) = lower[pos..].find("<a") else {
+            break;
+        };
+        let tag_start = pos + rel;
+        let after_a = tag_start + 2;
+        if let Some(next_b) = lower.as_bytes().get(after_a) {
+            if !next_b.is_ascii_whitespace() {
+                pos = after_a;
+                continue;
+            }
+        } else {
+            break;
+        }
+        let Some(gt_rel) = lower[after_a..].find('>') else {
+            break;
+        };
+        let tag_end = after_a + gt_rel;
+        let attrs_raw = &html[after_a..tag_end];
+        let attrs_lower = &lower[after_a..tag_end];
+        let content_start = tag_end + 1;
+        if let Some(href_raw) = extract_attr(attrs_raw, attrs_lower, "href") {
+            let href_dec = decode_html_entities(&href_raw);
+            let resolved = if href_dec.starts_with("http://") || href_dec.starts_with("https://") {
+                href_dec
+            } else if href_dec.starts_with('/') && !href_dec.starts_with("//") && !base_origin.is_empty() {
+                format!("{base_origin}{href_dec}")
+            } else {
+                String::new()
+            };
+            if let Some(close_rel) = lower[content_start..].find("</a>") {
+                let close_start = content_start + close_rel;
+                let anchor = strip_tags(&html[content_start..close_start]);
+                if resolved.starts_with("http")
+                    && !resolved.contains('#')
+                    && !resolved.contains("javascript:")
+                    && anchor.chars().count() >= 4
+                    && !out.iter().any(|(u, _)| u == &resolved)
+                {
+                    out.push((resolved, truncate_chars(&anchor, 100)));
+                }
+                pos = close_start + 4;
+                continue;
+            }
+        }
+        pos = content_start;
+    }
+    out
 }
 
 pub fn format_results_for_llm(results: &[SearchResult]) -> String {
@@ -466,148 +941,6 @@ pub fn format_results_for_llm(results: &[SearchResult]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
-}
-
-/// Plans 0..=2 smart parallel prefetch searches before turn 1.
-/// Skips greetings, tiny chat, and purely local status commands so prefetch never feels wasteful.
-pub fn plan_smart_prefetch(
-    prompt: &str,
-    distro: &str,
-    mode: AgentMode,
-    always_search: bool,
-) -> Vec<(String, String, String)> {
-    if !always_search && mode != AgentMode::Deep {
-        return Vec::new();
-    }
-
-    let lower = prompt.trim().to_lowercase();
-    let words: Vec<&str> = lower.split_whitespace().collect();
-    if words.is_empty() {
-        return Vec::new();
-    }
-
-    const GREETINGS: &[&str] = &[
-        "hi", "hey", "hello", "yo", "sup", "thanks", "thank", "ok", "okay", "bye", "test",
-        "привет", "здравствуй", "здравствуйте", "спасибо", "ок", "хорошо", "пока", "тест", "да", "нет",
-    ];
-    if words.len() <= 3 && words.iter().all(|w| {
-        let c = w.trim_matches(|ch: char| !ch.is_alphanumeric());
-        GREETINGS.contains(&c)
-    }) {
-        return Vec::new();
-    }
-
-    const LOCAL_ONLY: &[&str] = &[
-        "uptime", "whoami", "pwd", "ls", "df", "free", "top", "htop", "date", "time", "ip",
-        "disk space", "free space", "ram usage", "memory usage", "cpu usage", "battery level",
-        "сколько места", "место на диске", "оперативк", "время", "аптайм", "мой ip", "кто я",
-    ];
-    if LOCAL_ONLY.iter().any(|p| lower == *p || (words.len() <= 5 && lower.contains(p))) {
-        return Vec::new();
-    }
-
-    let is_install = [
-        "install", "uninstall", "reinstall", "setup", "download", "get ", "add ",
-        "установ", "постав", "переустанов", "скача", "удали",
-    ]
-    .iter()
-    .any(|k| lower.contains(k));
-
-    let is_troubleshoot = [
-        "fix", "error", "fail", "broken", "crash", "bug", "issue", "not working", "slow",
-        "config", "configure", "enable", "disable", "service", "systemd", "grub", "kernel",
-        "driver", "nvidia", "amd", "wifi", "bluetooth", "audio", "pipewire", "turbo", "battery",
-        "почини", "ошибк", "сломал", "не работ", "медленн", "настро", "включ", "выключ", "отключ",
-        "драйвер", "турбобуст", "звук", "блютуз", "вайфай", "ядро",
-    ]
-    .iter()
-    .any(|k| lower.contains(k));
-
-    // Skip automatic web prefetch for purely local file/archive/sandbox tasks
-    // unless the prompt explicitly asks about distro packages, services, or docs.
-    let targets_local_path = [
-        "/tmp/", "/home/", "/var/", "/opt/", "./", "~/",
-        ".zip", ".tar", ".gz", ".xz", ".zst", ".bz2", ".7z",
-        ".log", ".txt", ".json", ".toml", ".yaml", ".yml", ".csv", ".ini", ".conf",
-    ]
-    .iter()
-    .any(|p| lower.contains(p));
-    let asks_distro_or_docs = [
-        "dnf", "apt", "pacman", "zypper", "flatpak", "flathub", "systemd",
-        "grub", "kernel", "driver", "nvidia", "amd", "wayland", "x11",
-        "pipewire", "wireplumber", "how to", "docs", "wiki", "archwiki",
-        "upstream", "release notes", "changelog", "install ", "установ",
-    ]
-    .iter()
-    .any(|k| lower.contains(k));
-    if targets_local_path && !asks_distro_or_docs {
-        return Vec::new();
-    }
-
-    if mode == AgentMode::Fast && !is_install && !is_troubleshoot {
-        return Vec::new();
-    }
-
-    let clean_terms: String = prompt
-        .split_whitespace()
-        .filter(|w| {
-            let l = w.to_lowercase();
-            let c = l.trim_matches(|ch: char| !ch.is_alphanumeric());
-            !matches!(
-                c,
-                "please" | "can" | "could" | "you" | "me" | "my" | "the" | "a" | "an" | "for"
-                    | "on" | "in" | "to" | "of" | "how" | "do" | "i" | "want" | "need" | "hey"
-                    | "install" | "setup" | "установи" | "поставь" | "скачай" | "пожалуйста"
-                    | "мне" | "мой" | "на" | "в" | "как" | "что" | "это" | "тут" | "помоги"
-            )
-        })
-        .take(6)
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let query_core = if clean_terms.trim().is_empty() {
-        prompt.chars().take(60).collect::<String>()
-    } else {
-        clean_terms
-    };
-
-    let distro_short = distro.split_whitespace().next().unwrap_or("linux");
-
-    if is_install {
-        vec![
-            (
-                "flathub".to_string(),
-                query_core.clone(),
-                format!("flathub {query_core}"),
-            ),
-            (
-                "web".to_string(),
-                format!("{distro_short} install {query_core}"),
-                format!("web {distro_short} {query_core}"),
-            ),
-        ]
-    } else if is_troubleshoot {
-        vec![
-            (
-                "archwiki".to_string(),
-                query_core.clone(),
-                format!("archwiki {query_core}"),
-            ),
-            (
-                "web".to_string(),
-                format!("{distro_short} {query_core}"),
-                format!("web {distro_short} {query_core}"),
-            ),
-        ]
-    } else if words.len() >= 2 {
-        vec![(
-            "web".to_string(),
-            format!("{distro_short} {query_core}"),
-            format!("web {query_core}"),
-        )]
-    } else {
-        Vec::new()
-    }
 }
 
 fn parse_duckduckgo_html(html: &str, max: usize) -> Vec<SearchResult> {
@@ -955,42 +1288,6 @@ mod tests {
     }
 
     #[test]
-    fn smart_prefetch_skips_greetings_and_local_queries() {
-        assert!(plan_smart_prefetch("hi", "fedora 45", AgentMode::Normal, true).is_empty());
-        assert!(plan_smart_prefetch("привет", "fedora 45", AgentMode::Deep, true).is_empty());
-        assert!(plan_smart_prefetch("check disk space", "fedora 45", AgentMode::Normal, true).is_empty());
-        assert!(plan_smart_prefetch("uptime", "fedora 45", AgentMode::Normal, true).is_empty());
-        assert!(plan_smart_prefetch("install discord", "fedora 45", AgentMode::Normal, false).is_empty());
-
-        let inst = plan_smart_prefetch("install discord", "fedora 45", AgentMode::Normal, true);
-        assert_eq!(inst.len(), 2);
-        assert_eq!(inst[0].0, "flathub");
-        assert_eq!(inst[1].0, "web");
-
-        let fix = plan_smart_prefetch("disable cpu turbo boost", "fedora 45", AgentMode::Deep, false);
-        assert_eq!(fix.len(), 2);
-        assert_eq!(fix[0].0, "archwiki");
-        assert_eq!(fix[1].0, "web");
-
-        // Local file/archive sandbox prompts must NOT trigger web prefetch!
-        assert!(plan_smart_prefetch(
-            "In /tmp/kiko-sandbox there is mods_sample.zip, extract and inspect it",
-            "fedora 45",
-            AgentMode::Deep,
-            true
-        )
-        .is_empty());
-        assert!(plan_smart_prefetch(
-            "parse ./server.log and summarize errors",
-            "fedora 45",
-            AgentMode::Normal,
-            true
-        )
-        .is_empty());
-        assert!(!plan_smart_prefetch("fix nvidia wayland flicker", "fedora 45", AgentMode::Deep, false).is_empty());
-    }
-
-    #[test]
     fn extract_clean_text_and_entities_are_utf8_safe() {
         // Multi-byte UTF-8 immediately after `<` must never panic
         let tricky = "<ЯЖ привет <!-- comment --> мир <script>bad()</script><p>ok &amp; &#x2713; &#65; &invalid; &#99999999;</p>";
@@ -1018,5 +1315,45 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].title, "One & Only");
         assert_eq!(hits[1].url, "https://b.example");
+    }
+
+    #[test]
+    fn parses_stackexchange_mediawiki_hn_rss_and_links() {
+        let se = serde_json::json!({
+            "items": [{
+                "question_id": 4242,
+                "title": "GNOME &amp; Blur extension",
+                "excerpt": "Use <b>blur-my-shell</b> on Fedora."
+            }]
+        });
+        let se_hits = parse_stackexchange_json(&se, "unix");
+        assert_eq!(se_hits.len(), 1);
+        assert_eq!(se_hits[0].url, "https://unix.stackexchange.com/q/4242");
+        assert!(se_hits[0].title.contains("GNOME & Blur"));
+
+        let mw = serde_json::json!({
+            "query": { "search": [{ "title": "GNOME Shell", "snippet": "Desktop <span class=\"searchmatch\">shell</span>." }] }
+        });
+        let mw_hits = parse_mediawiki_search_json(&mw, "https://wiki.archlinux.org/title/");
+        assert_eq!(mw_hits.len(), 1);
+        assert_eq!(mw_hits[0].url, "https://wiki.archlinux.org/title/GNOME_Shell");
+
+        let hn = serde_json::json!({
+            "hits": [{ "objectID": "99", "title": "Fedora 45 notes", "url": "https://fedoraproject.org/45", "points": 120, "num_comments": 45 }]
+        });
+        let hn_hits = parse_hn_algolia_json(&hn);
+        assert_eq!(hn_hits.len(), 1);
+        assert!(hn_hits[0].snippet.contains("120 points"));
+
+        let rss = r#"<rss><channel><item><title>Linux Kernel 6.14</title><link>https://kernel.org/614</link><pubDate>Tue, 23 Dec 2026 10:00:00 GMT</pubDate><source url="https://kernel.org">Kernel.org</source></item></channel></rss>"#;
+        let rss_hits = parse_rss_items(rss, 5);
+        assert_eq!(rss_hits.len(), 1);
+        assert_eq!(rss_hits[0].url, "https://kernel.org/614");
+        assert!(rss_hits[0].snippet.contains("Kernel.org"));
+
+        let html = r#"<a href="/docs/blur">Blur My Shell Docs</a><a href="https://gnome.org/ext">GNOME Ext</a>"#;
+        let links = extract_http_links(html, "https://wiki.archlinux.org/title/GNOME", 10);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].0, "https://wiki.archlinux.org/docs/blur");
     }
 }

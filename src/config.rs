@@ -267,6 +267,7 @@ pub enum AgentMode {
     #[default]
     Normal,
     Deep,
+    Research,
     Safe,
 }
 
@@ -275,6 +276,7 @@ impl AgentMode {
         AgentMode::Fast,
         AgentMode::Normal,
         AgentMode::Deep,
+        AgentMode::Research,
         AgentMode::Safe,
     ];
 
@@ -283,6 +285,7 @@ impl AgentMode {
             AgentMode::Fast => "fast",
             AgentMode::Normal => "normal",
             AgentMode::Deep => "deep",
+            AgentMode::Research => "research",
             AgentMode::Safe => "safe",
         }
     }
@@ -296,6 +299,7 @@ impl AgentMode {
             AgentMode::Fast => "batch-first · minimal turns",
             AgentMode::Normal => "balanced planning & verification",
             AgentMode::Deep => "thorough audit · multi-source verify",
+            AgentMode::Research => "recursive multi-step semantic research",
             AgentMode::Safe => "read-only · never runs mutations",
         }
     }
@@ -304,7 +308,8 @@ impl AgentMode {
         match self {
             AgentMode::Fast => AgentMode::Normal,
             AgentMode::Normal => AgentMode::Deep,
-            AgentMode::Deep => AgentMode::Safe,
+            AgentMode::Deep => AgentMode::Research,
+            AgentMode::Research => AgentMode::Safe,
             AgentMode::Safe => AgentMode::Fast,
         }
     }
@@ -314,6 +319,7 @@ impl AgentMode {
             "fast" | "quick" => Some(AgentMode::Fast),
             "normal" | "default" | "balanced" => Some(AgentMode::Normal),
             "deep" | "thorough" => Some(AgentMode::Deep),
+            "research" | "deep-research" | "investigate" => Some(AgentMode::Research),
             "safe" | "readonly" | "read-only" | "audit" => Some(AgentMode::Safe),
             _ => None,
         }
@@ -393,49 +399,22 @@ impl ReasoningEffort {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceModelSize {
-    Small,
     #[default]
+    #[serde(alias = "small", alias = "large")]
     Medium,
-    Large,
 }
 
 impl VoiceModelSize {
-    pub const ALL: &'static [VoiceModelSize] = &[
-        VoiceModelSize::Small,
-        VoiceModelSize::Medium,
-        VoiceModelSize::Large,
-    ];
-
     pub fn display_name(self) -> &'static str {
-        match self {
-            VoiceModelSize::Small => "small",
-            VoiceModelSize::Medium => "medium",
-            VoiceModelSize::Large => "large",
-        }
+        "medium"
     }
 
     pub fn filename(self) -> &'static str {
-        match self {
-            VoiceModelSize::Small => "ggml-base-q5_1.bin",
-            VoiceModelSize::Medium => "ggml-small-q5_1.bin",
-            VoiceModelSize::Large => "ggml-large-v3-turbo-q5_0.bin",
-        }
+        "ggml-small-q5_1.bin"
     }
 
     pub fn approx_mb(self) -> u32 {
-        match self {
-            VoiceModelSize::Small => 56,
-            VoiceModelSize::Medium => 181,
-            VoiceModelSize::Large => 547,
-        }
-    }
-
-    pub fn hint(self) -> &'static str {
-        match self {
-            VoiceModelSize::Small => "56 MB · fastest",
-            VoiceModelSize::Medium => "181 MB · balanced (default)",
-            VoiceModelSize::Large => "547 MB · best accuracy",
-        }
+        181
     }
 
     pub fn download_urls(self) -> Vec<String> {
@@ -829,9 +808,12 @@ mod tests {
         assert_eq!(decoded.voice.language, "auto");
         assert_eq!(AgentMode::Fast.next(), AgentMode::Normal);
         assert_eq!(AgentMode::Normal.next(), AgentMode::Deep);
-        assert_eq!(AgentMode::Deep.next(), AgentMode::Safe);
+        assert_eq!(AgentMode::Deep.next(), AgentMode::Research);
+        assert_eq!(AgentMode::Research.next(), AgentMode::Safe);
         assert_eq!(AgentMode::Safe.next(), AgentMode::Fast);
         assert_eq!(AgentMode::from_cli_str("deep"), Some(AgentMode::Deep));
+        assert_eq!(AgentMode::from_cli_str("research"), Some(AgentMode::Research));
+        assert_eq!(AgentMode::from_cli_str("deep-research"), Some(AgentMode::Research));
         assert_eq!(AgentMode::from_cli_str("read-only"), Some(AgentMode::Safe));
         let allowed = [ReasoningEffort::Default, ReasoningEffort::Off, ReasoningEffort::High];
         assert_eq!(cycle_effort_in(ReasoningEffort::Default, &allowed), ReasoningEffort::Off);
@@ -851,6 +833,13 @@ mod tests {
         let decoded: Config = toml::from_str(legacy).unwrap();
         assert_eq!(decoded.voice.model, VoiceModelSize::Medium);
         assert_eq!(decoded.voice.hotkey, "ctrl+u");
+        for old_size in ["small", "medium", "large"] {
+            let raw = format!(
+                "provider = \"open_router\"\nmodel = \"test/model\"\n\n[voice]\nmodel = \"{old_size}\"\n"
+            );
+            let parsed: Config = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.voice.model, VoiceModelSize::Medium);
+        }
         assert_eq!(hotkey_badge("ctrl+u"), "ctrl+u");
         assert_eq!(hotkey_display("ctrl+u"), "Ctrl+U");
         assert_eq!(hotkey_badge("alt+v"), "alt+v");

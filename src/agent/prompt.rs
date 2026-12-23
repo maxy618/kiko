@@ -66,10 +66,17 @@ pub fn build_system_prompt(
         AgentMode::Deep => {
             "## Mode: DEEP (exhaustive engineering audit)\n\
              - MANDATORY PLAN: Call `update_todo(reason, items)` FIRST with 4-8 ordered steps covering audit, multi-source research, cross-verification, execution, post-change verification, and edge-case checks.\n\
-             - MULTI-SOURCE VERIFY: Cross-check at least TWO independent sources (`web_search` scopes `archwiki`/`web`/`github`/`flathub`/`docs` + `fetch_url` primary docs) before proposing any system change. Never rely on a single snippet or memory.\n\
+             - MULTI-SOURCE VERIFY: Cross-check at least TWO independent sources (`deep_research` or `web_search` scopes `archwiki`/`web`/`github`/`flathub`/`qa`/`news`/`docs` + `fetch_url`) before proposing any system change. Never rely on a single snippet or memory.\n\
              - DEEP INSPECTION: Inspect all relevant configs, systemd units, logs, kernel params, and call `memory_read` for prior machine quirks. When a tool output is stored in `#N`, call `query_output` to verify exact lines instead of guessing.\n\
              - POST-CHANGE AUDIT: After EVERY mutation (`run_command` or `edit_file`), run a verification `check_system` confirming the new state is active, persisted, and error-free before calling `finish`.\n\
              - Thoroughly surface caveats, trade-offs, and rollback steps in `finish.summary` (still compact, <= 5 lines)."
+        }
+        AgentMode::Research => {
+            "## Mode: RESEARCH (recursive multi-step semantic investigation)\n\
+             - Decompose non-trivial questions into 2-4 distinct research angles and call `deep_research(topic, sub_queries, depth=2..3)` FIRST alongside your `title`.\n\
+             - Inspect local machine state via `check_system` if relevant. If sources conflict or gaps remain, run a follow-up `deep_research` or `fetch_url`, and drill into `#N` with `query_output`.\n\
+             - Still NEVER search or call tools for greetings, chitchat, or questions about yourself (e.g. 'hi', 'привет ты кто')—reply directly with `[title: ...]`.\n\
+             - Deliver a clear, well-structured, source-cited answer in `finish.summary` using `[1]`, `[2]` citations (<= 10 lines)."
         }
         AgentMode::Safe => {
             "## Mode: SAFE (strict read-only audit)\n\
@@ -80,9 +87,9 @@ pub fn build_system_prompt(
     };
 
     let search_line = if always_search {
-        "- **Search policy (always-search ON):** Always verify packages, flags, distro quirks, and errors via `web_search` (`web`/`flathub`/`archwiki`/`github`/`docs`) and `fetch_url` before answering or acting."
+        "- **Turn-1 prefetch & search (always-search ON):** On Turn 1, alongside your `title`, issue your own targeted English `research_batch` (combining `searches` + `checks`) ONLY when the task needs external facts, packages, docs, distro quirks, or news. NEVER search or call tools for greetings, chitchat, or questions about yourself (e.g. 'hi', 'привет ты кто', 'who are you')—reply directly with `[title: ...]` in 1-2 lines. Skip web search for purely local checks or vague/ambiguous requests (call `ask_user` first instead of guessing)."
     } else {
-        "- **Search policy:** Verify uncertainty with `web_search` (`web`/`flathub`/`archwiki`/`github`/`docs`) and `fetch_url` instead of guessing from memory."
+        "- **Search policy:** Verify uncertainty with `web_search` (`web`/`flathub`/`archwiki`/`github`/`docs`) or `research_batch` + `fetch_url` instead of guessing from memory. NEVER call tools for greetings, chitchat, or questions about yourself—reply directly with `[title: ...]`. If a request is vague or ambiguous, call `ask_user` first."
     };
 
     let memory_section = match memory_block.filter(|s| !s.trim().is_empty()) {
@@ -169,7 +176,7 @@ pub fn build_tools(mode: AgentMode) -> Vec<ToolDef> {
                             "type": "object",
                             "properties": {
                                 "query": { "type": "string" },
-                                "scope": { "type": "string", "enum": ["web", "flathub", "archwiki", "github", "docs"] },
+                                "scope": { "type": "string", "enum": ["web", "flathub", "archwiki", "github", "qa", "news", "docs"] },
                                 "label": { "type": "string" }
                             },
                             "required": ["query", "label"],
@@ -208,16 +215,32 @@ pub fn build_tools(mode: AgentMode) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "web_search".to_string(),
-            description: "Search web, flathub, archwiki, github, or local docs (tldr/man).".to_string(),
+            description: "Fast search: web, flathub, archwiki, github, qa, news, or docs.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "query": { "type": "string" },
-                    "scope": { "type": "string", "enum": ["web", "flathub", "archwiki", "github", "docs"] },
+                    "scope": { "type": "string", "enum": ["web", "flathub", "archwiki", "github", "qa", "news", "docs"] },
                     "label": { "type": "string" }
                 },
                 "required": ["query", "label"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "deep_research".to_string(),
+            description: "Multi-round recursive semantic web research with citation traversal and ranked passages.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "topic": { "type": "string" },
+                    "sub_queries": { "type": "array", "items": { "type": "string" } },
+                    "depth": { "type": "integer", "minimum": 1, "maximum": 3 },
+                    "label": { "type": "string" }
+                },
+                "required": ["topic", "label"],
                 "additionalProperties": false
             }),
         },
@@ -420,12 +443,13 @@ mod tests {
     #[test]
     fn prompt_and_toolsets_vary_cleanly_across_all_modes() {
         let profile = SystemProfile::probe();
-        for mode in [AgentMode::Fast, AgentMode::Normal, AgentMode::Deep, AgentMode::Safe] {
+        for mode in [AgentMode::Fast, AgentMode::Normal, AgentMode::Deep, AgentMode::Research, AgentMode::Safe] {
             let sys = build_system_prompt(&profile, mode, false, None);
             assert!(!sys.contains("## Host Memory"));
             assert!(!sys.trim().is_empty());
             let tools = build_tools(mode);
             assert!(tools.iter().any(|t| t.name == "check_system"));
+            assert!(tools.iter().any(|t| t.name == "deep_research"));
             assert!(tools.iter().any(|t| t.name == "finish"));
             if mode == AgentMode::Safe {
                 assert!(!tools.iter().any(|t| t.name == "run_command" || t.name == "edit_file"));
@@ -437,5 +461,10 @@ mod tests {
         let search_on = build_system_prompt(&profile, AgentMode::Normal, true, None);
         let search_off = build_system_prompt(&profile, AgentMode::Normal, false, None);
         assert_ne!(search_on, search_off);
+        assert!(search_on.contains("Turn-1 prefetch"));
+        assert!(search_on.contains("`title`"));
+        assert!(search_on.contains("привет ты кто"));
+        assert!(search_on.contains("NEVER search or call tools for greetings"));
+        assert!(search_off.contains("NEVER call tools for greetings"));
     }
 }

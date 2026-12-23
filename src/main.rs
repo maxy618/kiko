@@ -3,6 +3,7 @@ mod config;
 mod llm;
 mod log;
 mod memory;
+mod research;
 mod search;
 mod sysprobe;
 mod tui;
@@ -37,7 +38,7 @@ struct Cli {
     #[arg(short, long)]
     model: Option<String>,
 
-    /// Override agent mode for this run (fast, normal, deep, safe)
+    /// Override agent mode for this run (fast, normal, deep, research, safe)
     #[arg(long)]
     mode: Option<String>,
 

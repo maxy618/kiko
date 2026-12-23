@@ -5,7 +5,7 @@ use crate::config::{AgentMode, Config, ReasoningEffort};
 use crate::llm::{LlmClient, Message, ToolCall};
 use crate::log::SessionLog;
 use crate::memory::{MemoryStore, MemoryTier};
-use crate::search::{format_results_for_llm, plan_smart_prefetch, WebSearcher};
+use crate::search::{format_results_for_llm, WebSearcher};
 use crate::sysprobe::SystemProfile;
 use crate::tui::mascot::MascotMood;
 use crate::tui::{
@@ -192,47 +192,6 @@ pub async fn run_agent(
     ui.set_voice_config(config.voice.clone());
     ui.set_mode_badge(config.mode);
     ui.set_pipe_badge(pipe_line_count);
-
-    // Smart parallel prefetch on Turn 1 when `always_search` is on or in `Deep` mode
-    let prefetch_plan = plan_smart_prefetch(
-        &prompt,
-        &profile.short_distro(),
-        config.mode,
-        config.always_search,
-    );
-    if !prefetch_plan.is_empty() {
-        let tasks: Vec<ReadonlyTask> = prefetch_plan
-            .into_iter()
-            .map(|(scope, query, label)| ReadonlyTask::Search {
-                scope: Some(scope),
-                query,
-                label,
-            })
-            .collect();
-        if let Ok(results) = execute_parallel_readonly_batch(
-            &mut ui,
-            &searcher,
-            &mut guard,
-            &mut output_store,
-            &mut memory_store,
-            tasks,
-            &prompt,
-            &mut session_log,
-        )
-        .await
-        {
-            let non_empty: Vec<String> = results
-                .into_iter()
-                .filter(|r| !r.contains("No search results found.") && !r.starts_with("Search error:"))
-                .collect();
-            if !non_empty.is_empty() {
-                if let Some(first_user) = messages.first_mut() {
-                    first_user.content.push_str("\n\n[Prefetched context]\n");
-                    first_user.content.push_str(&non_empty.join("\n\n"));
-                }
-            }
-        }
-    }
 
     loop {
         let outcome = run_loop(
@@ -633,12 +592,12 @@ async fn run_loop(
     let mut last_fail_sig: Option<String> = None;
     let mut consecutive_same_fail = 0usize;
 
-    let deep_max_tokens = if config.mode == AgentMode::Deep {
+    let deep_max_tokens = if matches!(config.mode, AgentMode::Deep | AgentMode::Research) {
         Some(4096)
     } else {
         None
     };
-    let deep_effort = if config.mode == AgentMode::Deep
+    let deep_effort = if matches!(config.mode, AgentMode::Deep | AgentMode::Research)
         && config.reasoning_effort == ReasoningEffort::Default
     {
         Some(ReasoningEffort::High)
@@ -1115,6 +1074,60 @@ async fn run_loop(
                             ));
                         }
                     }
+                }
+
+                "deep_research" => {
+                    let topic = str_arg(args, "topic");
+                    let label = str_arg_or(args, "label", &format!("researching {topic}"));
+                    let sub_queries: Vec<String> = args
+                        .get("sub_queries")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                                .take(4)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let depth = args
+                        .get("depth")
+                        .and_then(|v| v.as_u64())
+                        .map(|d| d.clamp(1, 3) as u8)
+                        .unwrap_or(if config.mode == AgentMode::Research { 3 } else { 2 });
+
+                    session_log.log_event(
+                        "research",
+                        &format!("{label} :: {topic} (depth={depth}, subs={})", sub_queries.len()),
+                    );
+                    let report = ui
+                        .run_with_spinner(
+                            MascotMood::Searching,
+                            StepKind::Search,
+                            label.clone(),
+                            Some(format!("deep:\"{topic}\"")),
+                            crate::research::run_deep_research(
+                                searcher,
+                                &topic,
+                                &sub_queries,
+                                depth,
+                                10,
+                                |_stage| {},
+                            ),
+                        )
+                        .await?;
+                    let idx = ui.steps.len().saturating_sub(1);
+                    let handle = output_store.store(&format!("research:{topic}"), report.full_dossier.clone());
+                    let pill = report.stats_pill.clone();
+                    session_log.log_event("research_done", &format!("{pill} ({handle})"));
+                    ui.update_step_with_output(
+                        idx,
+                        StepStatus::Done,
+                        Some(label),
+                        Some(pill),
+                        Some(report.full_dossier.chars().take(12_000).collect()),
+                    );
+                    let compact = report.compact_for_llm(4200, Some(&handle));
+                    messages.push(Message::tool_result(call.id, call.name, compact));
                 }
 
                 "fetch_url" => {

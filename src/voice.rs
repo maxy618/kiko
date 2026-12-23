@@ -596,19 +596,107 @@ impl Drop for AudioRecorder {
     }
 }
 
-pub fn encode_wav_s16le(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
-    // Strip hardware DC bias with a 1-pole high-pass filter before Whisper processes the audio.
-    let mut filtered = Vec::with_capacity(pcm.len());
-    let mut prev_x = 0.0f64;
-    let mut prev_y = 0.0f64;
-    for chunk in pcm.chunks_exact(2) {
-        let x = i16::from_le_bytes([chunk[0], chunk[1]]) as f64;
-        let y = (x - prev_x + 0.995 * prev_y).clamp(i16::MIN as f64, i16::MAX as f64);
-        prev_x = x;
-        prev_y = y;
-        filtered.extend_from_slice(&(y.round() as i16).to_le_bytes());
+/// Cleans raw 16-bit mono PCM for Whisper:
+/// 1) 80 Hz 1-pole high-pass filter (strips DC bias and fan/desk rumble)
+/// 2) Adaptive energy-VAD leading/trailing silence trimming (keeps 240 ms margins)
+/// 3) Gentle 99th-percentile AGC normalization (up to 14x) + tanh soft limiter
+/// 4) 150 ms zero-silence framing on both ends so Whisper does not clip syllables
+pub fn preprocess_pcm_s16le(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+    if pcm.len() < 2 || sample_rate == 0 {
+        return Vec::new();
     }
 
+    let raw_samples: Vec<f32> = pcm
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+        .collect();
+    if raw_samples.is_empty() {
+        return Vec::new();
+    }
+
+    // 1) 80 Hz 1-pole high-pass filter
+    let rc = 1.0f32 / (2.0 * std::f32::consts::PI * 80.0);
+    let dt = 1.0f32 / sample_rate as f32;
+    let alpha = rc / (rc + dt);
+    let mut filtered = Vec::with_capacity(raw_samples.len());
+    let mut prev_x = 0.0f32;
+    let mut prev_y = 0.0f32;
+    for &x in &raw_samples {
+        let y = alpha * (prev_y + x - prev_x);
+        prev_x = x;
+        prev_y = y;
+        filtered.push(y);
+    }
+
+    // 2) Adaptive energy-VAD leading/trailing silence trimming (20 ms frames)
+    let frame_len = ((sample_rate / 50) as usize).max(1);
+    let min_keep = ((sample_rate * 35) / 100) as usize; // 0.35 s
+    let pad_frames = 12usize; // 240 ms pad each side
+    let trimmed: &[f32] = if filtered.len() >= frame_len * 4 {
+        let mut frame_rms: Vec<f32> = filtered
+            .chunks(frame_len)
+            .map(|fr| {
+                let sum_sq: f32 = fr.iter().map(|s| s * s).sum();
+                (sum_sq / fr.len() as f32).sqrt()
+            })
+            .collect();
+        let mut sorted = frame_rms.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p20_idx = sorted.len() / 5;
+        let noise_floor = sorted[p20_idx];
+        let thresh = (noise_floor * 2.5).max(0.0035);
+
+        let first = frame_rms.iter().position(|&r| r >= thresh);
+        let last = frame_rms.iter().rposition(|&r| r >= thresh);
+        frame_rms.clear();
+
+        if let (Some(f), Some(l)) = (first, last) {
+            let start_frame = f.saturating_sub(pad_frames);
+            let end_frame = (l + pad_frames + 1) * frame_len;
+            let start = (start_frame * frame_len).min(filtered.len());
+            let end = end_frame.min(filtered.len());
+            if end.saturating_sub(start) >= min_keep {
+                &filtered[start..end]
+            } else {
+                &filtered[..]
+            }
+        } else {
+            &filtered[..]
+        }
+    } else {
+        &filtered[..]
+    };
+
+    // 3) Gentle 99th-percentile AGC normalization + smooth soft limiter
+    let mut mags: Vec<f32> = trimmed.iter().map(|s| s.abs()).collect();
+    mags.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p99_idx = ((mags.len().saturating_sub(1)) * 99) / 100;
+    let p99 = mags[p99_idx];
+    let gain = if p99 > 0.0015 {
+        (0.65 / p99).clamp(1.0, 14.0)
+    } else {
+        1.0
+    };
+
+    // 4) Prepend and append 150 ms zero-silence framing
+    let pad_samples = ((sample_rate * 15) / 100) as usize;
+    let mut out = Vec::with_capacity((trimmed.len() + pad_samples * 2) * 2);
+    out.resize(pad_samples * 2, 0u8);
+    for &x in trimmed {
+        let mut y = x * gain;
+        let ay = y.abs();
+        if ay > 0.90 {
+            y = y.signum() * (0.90 + 0.10 * ((ay - 0.90) / 0.10).tanh());
+        }
+        let s = (y.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out.resize(out.len() + pad_samples * 2, 0u8);
+    out
+}
+
+pub fn encode_wav_s16le(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+    let filtered = preprocess_pcm_s16le(pcm, sample_rate);
     let data_len = filtered.len() as u32;
     let byte_rate = sample_rate * 2;
     let mut out = Vec::with_capacity(44 + filtered.len());
@@ -653,11 +741,11 @@ pub fn compute_rms_bar(pcm_s16le: &[u8]) -> u8 {
         sum_sq += ac * ac;
     }
     let ac_rms = (sum_sq / count as f64).sqrt();
-    if ac_rms < 0.0035 {
+    if ac_rms < 0.0018 {
         return 0;
     }
     let db = 20.0 * ac_rms.max(1e-6).log10();
-    let norm = ((db + 46.0) / 38.0).clamp(0.0, 1.0);
+    let norm = ((db + 52.0) / 42.0).clamp(0.0, 1.0);
     (norm * 8.0).round() as u8
 }
 
@@ -746,17 +834,6 @@ pub fn render_waveform_spans(
     spans
 }
 
-pub fn compute_audio_ctx(wav_bytes: u64) -> Option<usize> {
-    let pcm_bytes = wav_bytes.saturating_sub(44);
-    let secs = pcm_bytes as f64 / (SAMPLE_RATE as f64 * 2.0);
-    if secs >= 24.0 {
-        return None;
-    }
-    let raw = ((secs + 2.0) * 50.0).ceil() as usize;
-    let rounded = raw.div_ceil(64) * 64;
-    Some(rounded.clamp(192, 1500))
-}
-
 async fn run_whisper_once(
     exe: &Path,
     use_sh: bool,
@@ -828,10 +905,7 @@ pub async fn transcribe_wav(
         .map(|n| n.get())
         .unwrap_or(4)
         / 2)
-    .clamp(4, 12);
-    let audio_ctx = fs::metadata(wav_path)
-        .ok()
-        .and_then(|m| compute_audio_ctx(m.len()));
+    .clamp(2, 8);
 
     let resolved = find_system_whisper_cli()
         .or_else(|| engine.map(PathBuf::from))
@@ -848,7 +922,7 @@ pub async fn transcribe_wav(
         language.trim()
     };
 
-    let mut base_args = vec![
+    let base_args = vec![
         "-m".to_string(),
         model_str,
         "-f".to_string(),
@@ -857,37 +931,48 @@ pub async fn transcribe_wav(
         lang.to_string(),
         "-t".to_string(),
         threads.to_string(),
-        "-bo".to_string(),
-        "1".to_string(),
-        "-bs".to_string(),
-        "1".to_string(),
-        "-nf".to_string(),
+        "-mc".to_string(),
+        "0".to_string(),
+        "-et".to_string(),
+        "2.2".to_string(),
+        "-lpt".to_string(),
+        "-1.0".to_string(),
+        "-nth".to_string(),
+        "0.6".to_string(),
+        "-tp".to_string(),
+        "0.0".to_string(),
+        "-tpi".to_string(),
+        "0.2".to_string(),
         "-nt".to_string(),
         "-np".to_string(),
         "-sns".to_string(),
     ];
-    if let Some(ctx) = audio_ctx {
-        base_args.push("-ac".to_string());
-        base_args.push(ctx.to_string());
-    }
+
+    let with_decode = |best_of: &str, beam: &str, no_gpu: bool| -> Vec<String> {
+        let mut a = base_args.clone();
+        a.extend([
+            "-bo".to_string(),
+            best_of.to_string(),
+            "-bs".to_string(),
+            beam.to_string(),
+        ]);
+        if no_gpu {
+            a.push("-ng".to_string());
+        }
+        a
+    };
 
     let out = if use_sh {
-        run_whisper_once(&exe, true, &base_args, None, 45).await
+        run_whisper_once(&exe, true, &with_decode("1", "1", false), None, 45).await
     } else if let Some(vk_dev) = detect_fast_vulkan_device() {
-        // Prefer discrete GPU Vulkan with tight timeout; fall back cleanly to AVX2 CPU `-ng` on failure/hang.
-        match run_whisper_once(&exe, false, &base_args, Some(vk_dev), 15).await {
+        // Prefer discrete GPU Vulkan with tight timeout; fall back cleanly to fast CPU greedy `-ng`.
+        match run_whisper_once(&exe, false, &with_decode("2", "2", false), Some(vk_dev), 15).await {
             Ok(res) if res.status.success() => Ok(res),
-            _ => {
-                let mut cpu_args = base_args.clone();
-                cpu_args.push("-ng".to_string());
-                run_whisper_once(&exe, false, &cpu_args, None, 45).await
-            }
+            _ => run_whisper_once(&exe, false, &with_decode("1", "1", true), None, 45).await,
         }
     } else {
-        // Intel iGPU / CPU-only: go straight to `-ng` (AVX2+FMA+F16C) to skip Intel Mesa Vulkan hang.
-        let mut cpu_args = base_args.clone();
-        cpu_args.push("-ng".to_string());
-        run_whisper_once(&exe, false, &cpu_args, None, 45).await
+        // Intel iGPU / CPU-only: go straight to `-ng` greedy decoding (fast even on weak CPUs).
+        run_whisper_once(&exe, false, &with_decode("1", "1", true), None, 45).await
     };
 
     let _ = fs::remove_file(wav_path);
@@ -910,23 +995,149 @@ pub async fn transcribe_wav(
     Ok(clean_transcript(&stdout))
 }
 
-pub fn clean_transcript(raw: &str) -> String {
-    let mut cleaned = raw.to_string();
-    for noise in [
-        "[BLANK_AUDIO]",
-        "[SILENCE]",
-        "[silence]",
-        "(music)",
-        "[MUSIC]",
-        "[music]",
-        "(applause)",
-        "[BLANK AUDIO]",
-        "[_BEG_]",
-        "[_TT_0]",
-    ] {
-        cleaned = cleaned.replace(noise, " ");
+fn strip_delimited_spans(input: &str, open: char, close: char) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut depth = 0usize;
+    for ch in input.chars() {
+        if open == close {
+            if ch == open {
+                depth = if depth == 0 { 1 } else { 0 };
+                if depth == 0 {
+                    out.push(' ');
+                }
+                continue;
+            }
+        } else if ch == open {
+            depth += 1;
+            continue;
+        } else if ch == close && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                out.push(' ');
+            }
+            continue;
+        }
+        if depth == 0 {
+            out.push(ch);
+        }
     }
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
+}
+
+fn norm_token(tok: &str) -> String {
+    tok.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn is_silence_hallucination(text: &str) -> bool {
+    let lowered: String = text
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if lowered.is_empty() {
+        return true;
+    }
+    if lowered.starts_with("субтитры ") || lowered.starts_with("редактор субтитров") {
+        return true;
+    }
+    const KNOWN: &[&str] = &[
+        "thank you",
+        "thank you for watching",
+        "thanks for watching",
+        "please subscribe",
+        "subscribe",
+        "subtitles by",
+        "субтитры сделал",
+        "редактор субтитров",
+        "спасибо за просмотр",
+        "продолжение следует",
+        "подписывайтесь на канал",
+        "субтитры создавал",
+        "dimatorzok",
+        "dima torzok",
+        "amara.org",
+    ];
+    KNOWN.contains(&lowered.as_str())
+}
+
+pub fn clean_transcript(raw: &str) -> String {
+    // 1) Strip all [...], (...), and ♪...♪ non-speech markers (EN, RU, etc.)
+    let s1 = strip_delimited_spans(raw, '[', ']');
+    let s2 = strip_delimited_spans(&s1, '(', ')');
+    let s3 = strip_delimited_spans(&s2, '♪', '♪');
+
+    let mut tokens: Vec<String> = s3.split_whitespace().map(|w| w.to_string()).collect();
+    if tokens.is_empty() {
+        return String::new();
+    }
+
+    // Check if raw output is dominated by a single repeating word hallucination (>=5 repeats, >=75%)
+    {
+        let normed: Vec<String> = tokens.iter().map(|t| norm_token(t)).collect();
+        let non_empty: Vec<&str> = normed.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+        if non_empty.len() >= 5 {
+            let mut max_count = 0usize;
+            for (i, w) in non_empty.iter().enumerate() {
+                if non_empty[..i].contains(w) {
+                    continue;
+                }
+                let cnt = non_empty.iter().filter(|x| *x == w).count();
+                if cnt > max_count {
+                    max_count = cnt;
+                }
+            }
+            if max_count >= 5 && max_count * 4 >= non_empty.len() * 3 {
+                return String::new();
+            }
+        }
+    }
+
+    // 2) Collapse 3+ consecutive repeating 1..=6 word n-gram loops until stable
+    loop {
+        let mut changed = false;
+        let norms: Vec<String> = tokens.iter().map(|t| norm_token(t)).collect();
+        'outer: for n in 1..=6 {
+            if tokens.len() < n * 3 {
+                break;
+            }
+            let mut i = 0usize;
+            while i + n * 3 <= tokens.len() {
+                let pat = &norms[i..i + n];
+                if pat.iter().all(|p| p.is_empty()) {
+                    i += 1;
+                    continue;
+                }
+                let mut reps = 1usize;
+                while i + (reps + 1) * n <= tokens.len()
+                    && &norms[i + reps * n..i + (reps + 1) * n] == pat
+                {
+                    reps += 1;
+                }
+                if reps >= 3 {
+                    tokens.drain(i + n..i + reps * n);
+                    changed = true;
+                    break 'outer;
+                }
+                i += 1;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let joined = tokens.join(" ");
+    // 3) Drop known Whisper silence hallucinations
+    if is_silence_hallucination(&joined) {
+        String::new()
+    } else {
+        joined
+    }
 }
 
 #[cfg(test)]
@@ -937,13 +1148,43 @@ mod tests {
     fn encodes_valid_wav_header() {
         let pcm = vec![0u8; 320];
         let wav = encode_wav_s16le(&pcm, 16_000);
-        assert_eq!(wav.len(), 44 + 320);
+        // 150 ms zero pad on each end: 2400 * 2 bytes * 2 ends = 9600 bytes + 320 = 9920
+        let expected_data = 320 + 16_000 * 15 / 100 * 2 * 2;
+        assert_eq!(wav.len(), 44 + expected_data);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(&wav[12..16], b"fmt ");
         assert_eq!(&wav[36..40], b"data");
-        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 320);
+        assert_eq!(
+            u32::from_le_bytes(wav[40..44].try_into().unwrap()),
+            expected_data as u32
+        );
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+    }
+
+    #[test]
+    fn preprocess_trims_silence_boosts_quiet_mic_and_soft_limits() {
+        let sr = 16_000u32;
+        // 1s silence + 0.5s quiet 440Hz tone (~0.02 amp) + 1s silence
+        let mut pcm = Vec::with_capacity((sr as usize) * 5);
+        pcm.resize((sr as usize) * 2, 0u8); // 1s lead silence
+        for i in 0..(sr as usize / 2) {
+            let t = i as f32 / sr as f32;
+            let s = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 700.0) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        pcm.resize(pcm.len() + (sr as usize) * 2, 0u8); // 1s tail silence
+
+        let out = preprocess_pcm_s16le(&pcm, sr);
+        // Should be significantly shorter than original 2.5s (1.0s trimmed down to ~0.24s+0.15s per side)
+        assert!(out.len() < pcm.len(), "expected silence trimming: {} vs {}", out.len(), pcm.len());
+        // Peak should be boosted from ~700 toward ~0.65 * 32767 (~21300) without hard clipping
+        let peak = out
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(peak > 5_000 && peak < 32_767, "unexpected normalized peak: {peak}");
     }
 
     #[test]
@@ -980,17 +1221,30 @@ mod tests {
     #[test]
     fn cleans_whisper_noise_tokens() {
         assert_eq!(
-            clean_transcript("  [BLANK_AUDIO]  установи\n  obsidian  (music) "),
+            clean_transcript("  [BLANK_AUDIO]  установи\n  obsidian  (music) [Музыка] ♪lalala♪ "),
             "установи obsidian"
         );
         assert_eq!(clean_transcript("[BLANK_AUDIO]"), "");
+        assert_eq!(clean_transcript("Itt. Itt. Itt. Itt. Itt. Itt."), "");
+        assert_eq!(
+            clean_transcript("it's a lot it's a lot it's a lot it's a lot"),
+            "it's a lot"
+        );
+        assert_eq!(
+            clean_transcript("проверь диск проверь диск проверь диск проверь диск"),
+            "проверь диск"
+        );
+        assert_eq!(clean_transcript("Спасибо за просмотр!"), "");
+        assert_eq!(clean_transcript("Субтитры сделал DimaTorzok"), "");
+        assert_eq!(clean_transcript("Thank you for watching."), "");
+        assert_eq!(clean_transcript("Посмотри, установлен ли Discord."), "Посмотри, установлен ли Discord.");
     }
 
     #[test]
     fn download_urls_include_mirror_and_parse_content_range() {
-        let urls = VoiceModelSize::Small.download_urls();
-        assert!(urls.iter().any(|u| u.contains("huggingface.co")));
-        assert!(urls.iter().any(|u| u.contains("hf-mirror.com")));
+        let urls = VoiceModelSize::Medium.download_urls();
+        assert!(urls.iter().any(|u| u.contains("huggingface.co") && u.contains("ggml-small-q5_1.bin")));
+        assert!(urls.iter().any(|u| u.contains("hf-mirror.com") && u.contains("ggml-small-q5_1.bin")));
         assert_eq!(parse_content_range_total("bytes 0-99/12345"), Some(12345));
         assert_eq!(parse_content_range_total("bytes 1024-2047/59707625"), Some(59707625));
         assert_eq!(parse_content_range_total("bytes */123"), Some(123));
@@ -999,17 +1253,12 @@ mod tests {
     }
 
     #[test]
-    fn dc_biased_silence_and_audio_ctx_bounds() {
+    fn dc_biased_silence_returns_zero() {
         let dc_silence: Vec<u8> = (0..1600)
             .flat_map(|_| (9400i16).to_le_bytes())
             .collect();
         assert_eq!(compute_rms_bar(&dc_silence), 0);
         assert!(!has_speech(&dc_silence));
-
-        // 5s WAV (16kHz * 2 bytes * 5s + 44 header) -> ((5+2)*50)=350 -> multiple of 64 = 384
-        assert_eq!(compute_audio_ctx(44 + 160_000), Some(384));
-        // >= 24s uses full model context
-        assert_eq!(compute_audio_ctx(44 + 16_000 * 2 * 25), None);
     }
 
     #[test]

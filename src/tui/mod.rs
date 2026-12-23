@@ -208,6 +208,125 @@ pub struct ExitLogData<'a> {
     pub done_steps: usize,
 }
 
+/// Formats the plain exit session log lines, preserving multiline bullets up to 12 wrapped lines.
+pub fn format_exit_log_lines(data: &ExitLogData<'_>, full_w: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let title = strip_markdown_plain(data.title);
+    if title.is_empty() {
+        out.push("\x1b[2mkiko\x1b[0m".to_string());
+    } else {
+        out.push(format!("\x1b[2mkiko ·\x1b[0m {title}"));
+    }
+
+    if data.cancelled {
+        if data.done_steps == 0 {
+            out.push("  \x1b[2mcancelled (no changes)\x1b[0m".to_string());
+        } else {
+            let unit = if data.done_steps == 1 { "step" } else { "steps" };
+            out.push(format!("  \x1b[2mcancelled ({} {unit})\x1b[0m", data.done_steps));
+        }
+    } else {
+        let mut wrapped: Vec<String> = Vec::new();
+        for raw_line in strip_markdown_plain(data.summary).lines() {
+            let trimmed = raw_line.trim_end();
+            if trimmed.trim().is_empty() {
+                continue;
+            }
+            let pieces = wrap_words(trimmed.trim_start(), full_w);
+            if pieces.is_empty() {
+                continue;
+            }
+            wrapped.extend(pieces);
+        }
+
+        let sum_col = if data.is_error {
+            "\x1b[38;2;248;113;113m"
+        } else {
+            ""
+        };
+        let sum_end = if data.is_error { "\x1b[0m" } else { "" };
+        if wrapped.is_empty() {
+            out.push("  done".to_string());
+        } else if wrapped.len() <= 12 {
+            for line in wrapped {
+                out.push(format!("  {sum_col}{line}{sum_end}"));
+            }
+        } else {
+            for line in &wrapped[..11] {
+                out.push(format!("  {sum_col}{line}{sum_end}"));
+            }
+            let rem = wrapped.len() - 11;
+            out.push(format!("  \x1b[2m… (+{rem} more lines in log)\x1b[0m"));
+        }
+    }
+
+    // Collect deduped change entries: explicit changes + executed commands
+    let mut change_items: Vec<String> = Vec::new();
+    for c in data.changes {
+        let clean = strip_markdown_plain(c).trim().to_string();
+        if !clean.is_empty() && !change_items.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
+            change_items.push(clean);
+        }
+    }
+    for (cmd, code) in data.executed {
+        let tag = if *code == 0 {
+            "ok".to_string()
+        } else {
+            format!("exit {code}")
+        };
+        change_items.push(format!("ran {} ({tag})", fit_single_line(cmd, 42)));
+    }
+
+    let log_part = if data.log_path.is_empty() {
+        String::new()
+    } else {
+        format!("log: {}", data.log_path)
+    };
+
+    if change_items.is_empty() {
+        if log_part.is_empty() {
+            out.push("  \x1b[2mno changes\x1b[0m".to_string());
+        } else {
+            let single = format!("no changes · {log_part}");
+            if single.width() <= full_w {
+                out.push(format!("  \x1b[2m{single}\x1b[0m"));
+            } else {
+                out.push("  \x1b[2mno changes\x1b[0m".to_string());
+                out.push(format!("  \x1b[2m{log_part}\x1b[0m"));
+            }
+        }
+    } else {
+        let joined = change_items.join("; ");
+        let combined = if log_part.is_empty() {
+            format!("changed: {joined}")
+        } else {
+            format!("changed: {joined} · {log_part}")
+        };
+        if change_items.len() == 1 && combined.width() <= full_w {
+            out.push(format!("  \x1b[2m{combined}\x1b[0m"));
+        } else {
+            let wrapped_changes = wrap_words(&joined, full_w.saturating_sub(9).max(20));
+            for (i, line) in wrapped_changes.iter().take(3).enumerate() {
+                if i == 0 {
+                    out.push(format!("  \x1b[2mchanged:\x1b[0m {line}"));
+                } else {
+                    out.push(format!("           {line}"));
+                }
+            }
+            if wrapped_changes.len() > 3 {
+                out.push(format!(
+                    "           \x1b[2m… (+{} more)\x1b[0m",
+                    wrapped_changes.len() - 3
+                ));
+            }
+            if !log_part.is_empty() {
+                out.push(format!("  \x1b[2m{log_part}\x1b[0m"));
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub enum UiError {
     Cancelled,
@@ -723,104 +842,13 @@ impl KikoUi {
         self.restored = true;
     }
 
-    /// Erases the interactive rounded box and prints an ultra-compact plain session log (2–3 lines).
+    /// Erases the interactive rounded box and prints a clean multiline plain session log.
     pub fn finish_session_log(&mut self, data: &ExitLogData<'_>) {
         self.cancel_and_restore();
-
         let (term_w, _) = term_size().unwrap_or((80, 24));
         let full_w = (term_w as usize).saturating_sub(4).max(36);
-
-        let title = strip_markdown_plain(data.title);
-        if title.is_empty() {
-            println!("\x1b[2mkiko\x1b[0m");
-        } else {
-            println!("\x1b[2mkiko ·\x1b[0m {title}");
-        }
-
-        if data.cancelled {
-            if data.done_steps == 0 {
-                println!("  \x1b[2mcancelled (no changes)\x1b[0m");
-            } else {
-                let unit = if data.done_steps == 1 { "step" } else { "steps" };
-                println!("  \x1b[2mcancelled ({} {unit})\x1b[0m", data.done_steps);
-            }
-        } else {
-            let one_line = strip_markdown_plain(data.summary)
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("; ");
-            let wrapped = wrap_words(&one_line, full_w);
-            let sum_col = if data.is_error { "\x1b[38;2;248;113;113m" } else { "" };
-            let sum_end = if data.is_error { "\x1b[0m" } else { "" };
-            match wrapped.len() {
-                0 => println!("  done"),
-                1 => println!("  {sum_col}{}{sum_end}", wrapped[0]),
-                2 => {
-                    println!("  {sum_col}{}{sum_end}", wrapped[0]);
-                    println!("  {sum_col}{}{sum_end}", wrapped[1]);
-                }
-                _ => {
-                    println!("  {sum_col}{}{sum_end}", wrapped[0]);
-                    println!("  {sum_col}{}{sum_end}", fit_single_line(&wrapped[1..].join(" "), full_w));
-                }
-            }
-        }
-
-        // Collect deduped change entries: explicit changes + executed commands
-        let mut change_items: Vec<String> = Vec::new();
-        for c in data.changes {
-            let clean = strip_markdown_plain(c).trim().to_string();
-            if !clean.is_empty() && !change_items.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
-                change_items.push(clean);
-            }
-        }
-        for (cmd, code) in data.executed {
-            let tag = if *code == 0 {
-                "ok".to_string()
-            } else {
-                format!("exit {code}")
-            };
-            change_items.push(format!("ran {} ({tag})", fit_single_line(cmd, 36)));
-        }
-
-        let log_part = if data.log_path.is_empty() {
-            String::new()
-        } else {
-            format!("log: {}", data.log_path)
-        };
-
-        if change_items.is_empty() {
-            if log_part.is_empty() {
-                println!("  \x1b[2mno changes\x1b[0m");
-            } else {
-                let single = format!("no changes · {log_part}");
-                if single.width() <= full_w {
-                    println!("  \x1b[2m{single}\x1b[0m");
-                } else {
-                    println!("  \x1b[2mno changes\x1b[0m");
-                    println!("  \x1b[2m{log_part}\x1b[0m");
-                }
-            }
-        } else {
-            let joined = change_items.join("; ");
-            let combined = if log_part.is_empty() {
-                format!("changed: {joined}")
-            } else {
-                format!("changed: {joined} · {log_part}")
-            };
-            if change_items.len() == 1 && combined.width() <= full_w {
-                println!("  \x1b[2m{combined}\x1b[0m");
-            } else {
-                println!(
-                    "  \x1b[2mchanged:\x1b[0m {}",
-                    fit_single_line(&joined, full_w.saturating_sub(9))
-                );
-                if !log_part.is_empty() {
-                    println!("  \x1b[2m{log_part}\x1b[0m");
-                }
-            }
+        for line in format_exit_log_lines(data, full_w) {
+            println!("{line}");
         }
         let _ = io::stdout().flush();
     }
@@ -2918,6 +2946,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 let (mfg, mbg) = match mtag.as_str() {
                     "fast" => (Color::Rgb(103, 232, 249), Color::Rgb(24, 54, 66)),
                     "deep" => (Color::Rgb(196, 181, 253), Color::Rgb(45, 43, 72)),
+                    "research" => (Color::Rgb(244, 114, 182), Color::Rgb(56, 26, 52)),
                     "safe" => (GREEN, Color::Rgb(24, 52, 42)),
                     _ => (TEXT_MUTED, SURFACE_KEYCAP),
                 };
@@ -5099,10 +5128,12 @@ fn render_expanded_trace_row(
         ),
         Span::styled(" ", Style::default().bg(row_bg)),
     ];
+    // Only marquee-scroll the actively selected row; unselected rows stay cleanly anchored at col 0 with `…`.
+    let scroll_age = if is_selected { trace_age } else { 0 };
     spans.extend(marquee_styled_spans(
         &parts,
         avail,
-        trace_age,
+        scroll_age,
         row_bg,
         TEXT_DIM,
     ));
@@ -6307,5 +6338,70 @@ mod tests {
         for bad in ["^o", "^c", "^u", "^p", "⌥", "⇧⇥"] {
             assert!(!txt.contains(bad), "unexpected legacy symbol {bad} in:\n{txt}");
         }
+    }
+
+    #[test]
+    fn exit_log_preserves_multiline_bullets_and_caps_at_12_lines() {
+        let strip_ansi = |s: &str| -> String {
+            let mut out = String::new();
+            let mut in_esc = false;
+            for ch in s.chars() {
+                if in_esc {
+                    if ch == 'm' {
+                        in_esc = false;
+                    }
+                } else if ch == '\x1b' {
+                    in_esc = true;
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        };
+
+        let summary = "Summary header:\n- first item on disk\n- second item checked\n- third item ok";
+        let data = ExitLogData {
+            title: "check system",
+            summary,
+            changes: &["edited /etc/foo.conf".to_string()],
+            executed: &[("echo ok".to_string(), 0)],
+            log_path: "~/.local/state/kiko/logs/test.log",
+            is_error: false,
+            cancelled: false,
+            done_steps: 2,
+        };
+        let plain: Vec<String> = format_exit_log_lines(&data, 76)
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect();
+        assert!(plain[0].contains("kiko · check system"));
+        assert!(plain.iter().any(|l| l.trim() == "Summary header:"));
+        assert!(plain.iter().any(|l| l.trim() == "- first item on disk"));
+        assert!(plain.iter().any(|l| l.trim() == "- second item checked"));
+        assert!(plain.iter().any(|l| l.trim() == "- third item ok"));
+        assert!(!plain.iter().any(|l| l.contains(";;")), "unexpected ;; join: {plain:?}");
+        assert!(plain.iter().any(|l| l.contains("changed:")));
+        assert!(plain.iter().any(|l| l.contains("log: ~/.local/state/kiko/logs/test.log")));
+
+        let long_summary = (1..=16)
+            .map(|i| format!("line {i} details"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_data = ExitLogData {
+            title: "long run",
+            summary: &long_summary,
+            changes: &[],
+            executed: &[],
+            log_path: "~/.local/state/kiko/logs/long.log",
+            is_error: false,
+            cancelled: false,
+            done_steps: 1,
+        };
+        let long_plain: Vec<String> = format_exit_log_lines(&long_data, 76)
+            .iter()
+            .map(|l| strip_ansi(l))
+            .collect();
+        assert!(long_plain.iter().any(|l| l.contains("(+5 more lines in log)")), "{long_plain:?}");
+        assert!(long_plain.iter().any(|l| l.contains("no changes · log:")), "{long_plain:?}");
     }
 }

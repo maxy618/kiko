@@ -835,10 +835,11 @@ async fn read_inline_action_with_toggles(
     let mut guard = RawGuard::enable()?;
 
     let reserve_rows = |w: u16, h: u16| -> u16 {
+        let gap: u16 = if h >= 12 { 1 } else { 0 };
         if can_show_walker(show_mascot, w, h) {
-            8 // input (1) + sky/walker (4) + ground (1) + toggle grid (2)
+            8 + gap // input (1) + sky/walker (4) + ground (1) + toggle grid (2) + optional gap (1)
         } else {
-            3 // input (1) + toggle grid (2)
+            3 + gap // input (1) + toggle grid (2) + optional gap (1)
         }
     };
 
@@ -935,7 +936,8 @@ async fn read_inline_action_with_toggles(
                 render_voice_transcribing_bar(origin_y, tick, w as usize)
             }
         };
-        let walker_on = can_show_walker(show_mascot, w, h) && origin_y + 7 < h;
+        let extra_gap: u16 = if h >= 12 { 1 } else { 0 };
+        let walker_on = can_show_walker(show_mascot, w, h) && origin_y + 7 + extra_gap < h;
         if walker_on {
             let listening = matches!(voice_state, BarVoiceState::Recording { .. });
             let loud = match voice_state {
@@ -956,7 +958,7 @@ async fn read_inline_action_with_toggles(
             );
             render_toggle_grid(
                 origin_y + 6,
-                origin_y + 7,
+                origin_y + 7 + extra_gap,
                 mode,
                 model_tag,
                 effort,
@@ -965,10 +967,10 @@ async fn read_inline_action_with_toggles(
                 &voice_badge,
                 w as usize,
             );
-        } else if origin_y + 2 < h {
+        } else if origin_y + 2 + extra_gap < h {
             render_toggle_grid(
                 origin_y + 1,
-                origin_y + 2,
+                origin_y + 2 + extra_gap,
                 mode,
                 model_tag,
                 effort,
@@ -1685,12 +1687,15 @@ fn render_toggle_grid(
     total_cols: usize,
 ) {
     let mut stdout = io::stdout();
-    const COL1_W: usize = 19; // fits ` ctrl+f `` web:off ` (17) + 2-col gap
+    const KEY_W: usize = 8; // uniform keycap width: "  tab   ", " ctrl+f ", " ctrl+k ", " ctrl+t "
+    const COL1_VAL_W: usize = 10; // uniform col-1 pill: " research ", " normal   ", " web:off  "
+    const COL1_W: usize = KEY_W + 1 + COL1_VAL_W + 4; // 23: clean 4-col gutter between col 1 & col 2
 
     let (m_fg, m_bg) = match mode {
         AgentMode::Fast => ("103;232;249", "24;54;66"),
         AgentMode::Normal => ("196;181;253", "42;35;64"),
         AgentMode::Deep => ("224;231;255", "49;46;129"),
+        AgentMode::Research => ("244;114;182", "56;26;52"),
         AgentMode::Safe => ("74;222;128", "24;52;42"),
     };
     let mode_lbl = mode.display_name();
@@ -1716,16 +1721,23 @@ fn render_toggle_grid(
     } else {
         total_cols.saturating_sub(COL1_W)
     };
-    let model_max = col2_budget.saturating_sub(" ctrl+k ".width() + 2).min(28);
+    let model_max = col2_budget.saturating_sub(KEY_W + 1 + 2).min(28);
 
-    // Row 1: ` tab  mode `   |   ` ctrl+k  model `   |   `ctrl+u voice`
+    // Clear breathing row(s) between toggle rows when height allows
+    if y2 > y1 + 1 {
+        for mid in (y1 + 1)..y2 {
+            let _ = execute!(stdout, MoveTo(0, mid), Clear(ClearType::CurrentLine));
+        }
+    }
+
+    // Row 1: `  tab    ` ` normal  `   |   ` ctrl+k ` ` model `   |   `ctrl+u voice`
     let _ = execute!(stdout, MoveTo(0, y1), Clear(ClearType::CurrentLine));
-    let m_key = " tab ";
-    let m_val = format!(" {mode_lbl} ");
-    let mut used1 = m_key.width() + m_val.width();
+    let m_key = "  tab   ";
+    let m_val = format!(" {mode_lbl:<8} ");
+    let mut used1 = m_key.width() + 1 + m_val.width();
     let _ = write!(
         stdout,
-        "\x1b[38;2;203;213;225;48;2;34;37;54m{m_key}\x1b[0m\x1b[1;38;2;{m_fg};48;2;{m_bg}m{m_val}\x1b[0m"
+        "\x1b[38;2;203;213;225;48;2;34;37;54m{m_key}\x1b[0m \x1b[1;38;2;{m_fg};48;2;{m_bg}m{m_val}\x1b[0m"
     );
     if total_cols >= COL1_W + 12 && model_max >= 4 {
         let pad1 = COL1_W.saturating_sub(used1);
@@ -1734,10 +1746,10 @@ fn render_toggle_grid(
         let k_val = format!(" {m_short} ");
         let _ = write!(
             stdout,
-            "{}\x1b[38;2;203;213;225;48;2;34;37;54m{k_key}\x1b[0m\x1b[38;2;226;232;240;48;2;42;45;64m{k_val}\x1b[0m",
+            "{}\x1b[38;2;203;213;225;48;2;34;37;54m{k_key}\x1b[0m \x1b[38;2;226;232;240;48;2;42;45;64m{k_val}\x1b[0m",
             " ".repeat(pad1)
         );
-        used1 += pad1 + k_key.width() + k_val.width();
+        used1 += pad1 + k_key.width() + 1 + k_val.width();
     }
     if show_right {
         let gap1 = total_cols.saturating_sub(used1 + right1_plain.width());
@@ -1750,25 +1762,25 @@ fn render_toggle_grid(
         }
     }
 
-    // Row 2: ` ctrl+f  web:on/off `   |   ` ctrl+t  effort `   |   `ctrl+p settings`
+    // Row 2: ` ctrl+f ` ` web:on  `   |   ` ctrl+t ` ` effort `   |   `ctrl+p settings`
     let _ = execute!(stdout, MoveTo(0, y2), Clear(ClearType::CurrentLine));
     let s_key = " ctrl+f ";
-    let s_val = format!(" {s_txt} ");
-    let mut used2 = s_key.width() + s_val.width();
+    let s_val = format!(" {s_txt:<8} ");
+    let mut used2 = s_key.width() + 1 + s_val.width();
     let _ = write!(
         stdout,
-        "\x1b[38;2;203;213;225;48;2;34;37;54m{s_key}\x1b[0m\x1b[38;2;{s_fg};48;2;{s_bg}m{s_val}\x1b[0m"
+        "\x1b[38;2;203;213;225;48;2;34;37;54m{s_key}\x1b[0m \x1b[38;2;{s_fg};48;2;{s_bg}m{s_val}\x1b[0m"
     );
     let e_key = " ctrl+t ";
     let e_val = format!(" {eff_lbl} ");
-    if total_cols >= COL1_W + e_key.width() + e_val.width() {
+    if total_cols >= COL1_W + e_key.width() + 1 + e_val.width() {
         let pad2 = COL1_W.saturating_sub(used2);
         let _ = write!(
             stdout,
-            "{}\x1b[38;2;203;213;225;48;2;34;37;54m{e_key}\x1b[0m\x1b[38;2;{eff_fg};48;2;42;45;64m{e_val}\x1b[0m",
+            "{}\x1b[38;2;203;213;225;48;2;34;37;54m{e_key}\x1b[0m \x1b[38;2;{eff_fg};48;2;42;45;64m{e_val}\x1b[0m",
             " ".repeat(pad2)
         );
-        used2 += pad2 + e_key.width() + e_val.width();
+        used2 += pad2 + e_key.width() + 1 + e_val.width();
     }
     if show_right {
         let gap2 = total_cols.saturating_sub(used2 + right2_plain.width());
