@@ -190,6 +190,7 @@ pub async fn run_agent(
                 last_summary = final_msg.summary.clone();
                 last_is_error = final_msg.is_error;
 
+                ui.set_todos(None, Vec::new());
                 match ui
                     .ask_followup(final_msg.summary, final_msg.next_tip, final_msg.is_error)
                     .await
@@ -1201,6 +1202,7 @@ pub async fn run_demo(
 
     match flow {
         Ok(final_msg) => {
+            ui.set_todos(None, Vec::new());
             let _ = ui
                 .ask_followup(final_msg.summary.clone(), final_msg.next_tip, final_msg.is_error)
                 .await;

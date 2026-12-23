@@ -890,9 +890,17 @@ pub async fn read_inline_action(
             voice_state = next;
         }
 
-        let wait_ms = Duration::from_millis(75)
-            .saturating_sub(last_anim.elapsed())
-            .max(Duration::from_millis(10));
+        let async_voice_busy = matches!(
+            voice_state,
+            BarVoiceState::Downloading { .. } | BarVoiceState::Transcribing { .. }
+        );
+        let wait_ms = if async_voice_busy {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(75)
+                .saturating_sub(last_anim.elapsed())
+                .max(Duration::from_millis(10))
+        };
         let got_ev = poll(wait_ms);
         match got_ev {
             Ok(true) => {
@@ -1098,6 +1106,9 @@ pub async fn read_inline_action(
                     h,
                     tick,
                 );
+                if async_voice_busy {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
             }
             Err(e) => {
                 guard.restore();
@@ -1123,17 +1134,22 @@ fn format_sky_row(
 ) -> String {
     let target = (width / 15).clamp(2, 5);
     let usable = width.saturating_sub(2).max(1);
-    let mut h = seed
-        .wrapping_mul(2654435761)
-        .wrapping_add(row_idx.wrapping_mul(97531))
-        .wrapping_add(23);
     let mut stars: Vec<(usize, usize)> = Vec::with_capacity(target);
     for slot in 0..target {
-        h = h.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mut z = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (row_idx as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ (slot as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
+            ^ 0x517c_c1b7_2722_0a95;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let h = z ^ (z >> 31);
+        if (h >> 48) % 4 == 0 && !(stars.is_empty() && slot + 1 == target) {
+            continue;
+        }
         let seg_start = (slot * usable) / target;
         let seg_end = (((slot + 1) * usable) / target).max(seg_start + 1);
         let seg_w = (seg_end - seg_start).max(1);
-        let col = 1 + seg_start + (h % seg_w);
+        let col = 1 + seg_start + ((h as usize) % seg_w);
         if stars.last().is_some_and(|&(prev, _)| col < prev + 10) {
             continue;
         }
@@ -1143,7 +1159,7 @@ fn format_sky_row(
             }
         }
         if col < width {
-            stars.push((col, (h >> 8) % 48));
+            stars.push((col, ((h >> 16) as usize) % 48));
         }
     }
 

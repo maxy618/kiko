@@ -378,11 +378,12 @@ impl VoiceModelSize {
         }
     }
 
-    pub fn download_url(self) -> String {
-        format!(
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
-            self.filename()
-        )
+    pub fn download_urls(self) -> Vec<String> {
+        let name = self.filename();
+        vec![
+            format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{name}"),
+            format!("https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/{name}"),
+        ]
     }
 }
 

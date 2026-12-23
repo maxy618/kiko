@@ -1,6 +1,6 @@
 [package]
 name = "kiko"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 description = "Small, distro-aware Linux terminal assistant"
 license = "CC-BY-NC-ND-4.0"
@@ -14,8 +14,8 @@ name = "kiko"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "process"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

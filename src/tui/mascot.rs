@@ -136,7 +136,7 @@ pub const CONFIRM_QUIPS: &[&str] = &[
 
 pub const LISTENING_QUIPS: &[&str] = &["listening", "recording", "all ears"];
 
-pub const SUCCESS_QUIPS: &[&str] = &["done", "all set", "ready", "finished", "sorted", "complete"];
+pub const SUCCESS_QUIPS: &[&str] = &["done!", "all set!!", "ready!!", "finished!", "sorted!", "complete!"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MascotMood {
@@ -312,7 +312,7 @@ pub fn active_phrase(mood: MascotMood, tick: usize, seed: usize) -> (&'static st
         MascotMood::Asking => (ASKING_QUIPS[seed % ASKING_QUIPS.len()], false),
         MascotMood::Confirm => (CONFIRM_QUIPS[seed % CONFIRM_QUIPS.len()], false),
         MascotMood::Success => (SUCCESS_QUIPS[seed % SUCCESS_QUIPS.len()], false),
-        MascotMood::Error => ("failed", false),
+        MascotMood::Error => ("failed!", false),
     }
 }
 
@@ -505,15 +505,12 @@ pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Li
     };
     let r_feet = Line::from(vec![Span::raw("     "), Span::styled(feet_glyph, feet)]);
 
-    // Center caption on buddy's exact center (col 7.0 of span 15).
-    // Base padding uses the word length without trailing dots so dots never shift the word,
-    // and integer floor division naturally leans even-length words half a cell left.
-    let (word, _) = active_phrase(mood, tick, seed);
+    // Center caption on buddy's exact center (col 7.0 of span 15), including animated dots
+    // so the word + dots always re-center smoothly as dots grow or shrink.
     let spans = render_shimmer_spans(mood, tick, seed, MASCOT_STAGE_WIDTH as usize);
     let actual_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let base_w = word.chars().count().min(actual_w);
     let max_pad = (MASCOT_STAGE_WIDTH as usize).saturating_sub(actual_w);
-    let pad = (BUDDY_CENTER_SPAN.saturating_sub(base_w) / 2).min(max_pad);
+    let pad = (BUDDY_CENTER_SPAN.saturating_sub(actual_w) / 2).min(max_pad);
     let mut r_caption_spans = Vec::with_capacity(spans.len() + 1);
     if pad > 0 {
         r_caption_spans.push(Span::raw(" ".repeat(pad)));
@@ -570,12 +567,27 @@ mod tests {
     }
 
     #[test]
-    fn even_length_caption_leans_left_below_feet() {
-        // SUCCESS_QUIPS[0] == "done" (len 4) -> pad = (15 - 4) / 2 = 5 (cols 5..9, half-cell left of 7.0)
+    fn success_captions_are_dead_centered_below_feet() {
+        for q in SUCCESS_QUIPS {
+            assert_eq!(
+                q.chars().count() % 2,
+                1,
+                "success caption must be odd length for exact centering: {q}"
+            );
+        }
+        // SUCCESS_QUIPS[0] == "done!" (len 5) -> pad = (15 - 5) / 2 = 5 (5 left, 5 word, 5 right = 15)
         let lines = render_mascot_lines(MascotMood::Success, 0, 0);
         assert_eq!(lines.len(), 4);
         let caption: String = lines[3].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(caption, "     done");
+        assert_eq!(caption, "     done!");
+
+        // Dotted active captions re-center as dots appear (tick/9 % 4 -> 0..=3 dots)
+        let t0_lines = render_mascot_lines(MascotMood::Thinking, 0, 0);
+        let t0_cap: String = t0_lines[3].spans.iter().map(|s| s.content.as_ref()).collect();
+        let t27_lines = render_mascot_lines(MascotMood::Thinking, 27, 0);
+        let t27_cap: String = t27_lines[3].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(t0_cap, "   thinking");
+        assert_eq!(t27_cap, "  thinking...");
     }
 
     #[test]

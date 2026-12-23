@@ -135,13 +135,6 @@ pub async fn ensure_voice_ready(
     let dir = voice_dir();
     fs::create_dir_all(&dir).with_context(|| format!("Failed creating {}", dir.display()))?;
 
-    let client = Client::builder()
-        .http1_only()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600))
-        .build()
-        .context("Failed creating HTTP client")?;
-
     let sys_cli = find_system_whisper_cli();
     let local_engine = engine_path();
     let resolved_engine = if sys_cli.is_some() {
@@ -149,7 +142,7 @@ pub async fn ensure_voice_ready(
     } else {
         if !is_engine_installed() {
             progress.set_stage("engine");
-            download_with_retry(&client, WHISPERFILE_URL, &local_engine, &progress).await?;
+            download_from_mirrors(&[WHISPERFILE_URL.to_string()], &local_engine, &progress).await?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -162,73 +155,143 @@ pub async fn ensure_voice_ready(
     let mpath = model_path(size);
     if !is_model_installed(size) {
         progress.set_stage(size.display_name());
-        download_with_retry(&client, &size.download_url(), &mpath, &progress).await?;
+        download_from_mirrors(&size.download_urls(), &mpath, &progress).await?;
     }
 
     Ok((resolved_engine, mpath))
 }
 
-async fn download_with_retry(
-    client: &Client,
-    url: &str,
+fn build_download_client(http1_only: bool) -> Result<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(600))
+        .tcp_keepalive(Duration::from_secs(15))
+        .pool_max_idle_per_host(0)
+        .user_agent(concat!("kiko/", env!("CARGO_PKG_VERSION")));
+    if http1_only {
+        builder = builder.http1_only();
+    }
+    builder.build().context("Failed creating HTTP client")
+}
+
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, total) = header_val.trim().rsplit_once('/')?;
+    if total == "*" {
+        return None;
+    }
+    total.trim().parse::<u64>().ok()
+}
+
+async fn download_from_mirrors(
+    urls: &[String],
     dest: &Path,
     progress: &Arc<DownloadProgress>,
 ) -> Result<()> {
+    if urls.is_empty() {
+        return Err(anyhow!("No download URLs configured."));
+    }
+    let backoffs = [0u64, 1, 1, 2, 2, 3];
     let mut last_err = None;
-    for attempt in 0..3 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+    for (attempt, &delay) in backoffs.iter().enumerate() {
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
-        match download_file_streaming(client, url, dest, progress).await {
+        let url = &urls[attempt % urls.len()];
+        let http1_only = (attempt / urls.len()) % 2 == 1;
+        let client = match build_download_client(http1_only) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        match download_file_resumable(&client, url, dest, progress).await {
             Ok(()) => return Ok(()),
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("Download failed from {url}")))
+    Err(last_err.unwrap_or_else(|| anyhow!("Download failed from {}", urls[0])))
 }
 
-async fn download_file_streaming(
+async fn download_file_resumable(
     client: &Client,
     url: &str,
     dest: &Path,
     progress: &Arc<DownloadProgress>,
 ) -> Result<()> {
+    use reqwest::header::{CONTENT_RANGE, RANGE};
+    use reqwest::StatusCode;
+    use std::io::Write;
+
     let part = dest.with_extension(format!(
         "{}.part",
         dest.extension().and_then(|e| e.to_str()).unwrap_or("dl")
     ));
-    let _ = fs::remove_file(&part);
+    let existing = fs::metadata(&part)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .unwrap_or(0);
 
-    let mut resp = client
-        .get(url)
+    let mut req = client.get(url);
+    if existing > 0 {
+        req = req.header(RANGE, format!("bytes={existing}-"));
+    }
+
+    let mut resp = req
         .send()
         .await
-        .with_context(|| format!("Failed connecting to {url}"))?
-        .error_for_status()
-        .with_context(|| format!("Download failed from {url}"))?;
+        .with_context(|| format!("Failed connecting to {url}"))?;
 
-    let total = resp.content_length().unwrap_or(0);
+    if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        let _ = fs::remove_file(&part);
+        return Err(anyhow!("Range reset required for {url}"));
+    }
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!("HTTP {status} from {url}"));
+    }
+
+    let (mut file, mut written, total) = if status == StatusCode::PARTIAL_CONTENT && existing > 0 {
+        let range_total = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_total);
+        let total = range_total
+            .or_else(|| resp.content_length().map(|len| existing.saturating_add(len)))
+            .unwrap_or(0);
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part)
+            .with_context(|| format!("Failed opening {}", part.display()))?;
+        (f, existing, total)
+    } else {
+        let total = resp.content_length().unwrap_or(0);
+        let f = fs::File::create(&part)
+            .with_context(|| format!("Failed creating {}", part.display()))?;
+        (f, 0u64, total)
+    };
+
+    progress.downloaded.store(written, Ordering::Relaxed);
     progress.total.store(total, Ordering::Relaxed);
 
-    let mut file = fs::File::create(&part)
-        .with_context(|| format!("Failed creating {}", part.display()))?;
-    let mut written = 0u64;
-
-    let res: Result<()> = async {
-        use std::io::Write;
-        while let Some(chunk) = resp.chunk().await.context("Download stream error")? {
-            file.write_all(&chunk).context("Disk write failed")?;
-            written += chunk.len() as u64;
-            progress.downloaded.store(written, Ordering::Relaxed);
-        }
-        file.flush().ok();
-        Ok(())
+    while let Some(chunk) = resp.chunk().await.context("Download stream error")? {
+        file.write_all(&chunk).context("Disk write failed")?;
+        written = written.saturating_add(chunk.len() as u64);
+        progress.downloaded.store(written, Ordering::Relaxed);
     }
-    .await;
+    file.flush().ok();
 
-    if let Err(e) = res {
+    if total > 0 && written < total {
+        return Err(anyhow!("Incomplete download: {written}/{total} bytes"));
+    }
+    if written <= 1_000_000 {
         let _ = fs::remove_file(&part);
-        return Err(e);
+        return Err(anyhow!("Downloaded file too small ({written} bytes)"));
     }
 
     fs::rename(&part, dest)
@@ -556,5 +619,17 @@ mod tests {
             "установи obsidian"
         );
         assert_eq!(clean_transcript("[BLANK_AUDIO]"), "");
+    }
+
+    #[test]
+    fn download_urls_include_mirror_and_parse_content_range() {
+        let urls = VoiceModelSize::Small.download_urls();
+        assert!(urls.iter().any(|u| u.contains("huggingface.co")));
+        assert!(urls.iter().any(|u| u.contains("hf-mirror.com")));
+        assert_eq!(parse_content_range_total("bytes 0-99/12345"), Some(12345));
+        assert_eq!(parse_content_range_total("bytes 1024-2047/59707625"), Some(59707625));
+        assert_eq!(parse_content_range_total("bytes */123"), Some(123));
+        assert_eq!(parse_content_range_total("bytes 0-10/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
     }
 }

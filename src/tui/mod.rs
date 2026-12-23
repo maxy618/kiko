@@ -39,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::interval;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub const INLINE_HEIGHT: u16 = 16;
+pub const INLINE_HEIGHT: u16 = 18;
 pub const MAX_CARD_WIDTH: u16 = 86;
 pub const MIN_MASCOT_TERMINAL_WIDTH: u16 = 56;
 const MODEL_PILL_INNER_W: usize = 16;
@@ -1824,7 +1824,7 @@ impl KikoUi {
                 return Ok(ok);
             }
 
-            if let Some(ev) = poll_event_wait(TICK_MS) {
+            while let Some(ev) = poll_event_wait(0) {
                 if let Event::Key(key) = ev {
                     if key.kind == KeyEventKind::Release {
                         continue;
@@ -1844,6 +1844,7 @@ impl KikoUi {
                 }
             }
             self.tick = self.tick.wrapping_add(1);
+            tokio::time::sleep(Duration::from_millis(TICK_MS)).await;
         }
     }
 
@@ -1853,7 +1854,7 @@ impl KikoUi {
             stage: VoiceUiStage::Notice(msg),
         };
         self.render()?;
-        let until = Instant::now() + Duration::from_millis(1600);
+        let until = Instant::now() + Duration::from_millis(3500);
         while Instant::now() < until {
             if let Some(ev) = poll_event_wait(TICK_MS) {
                 if let Event::Key(key) = ev {
@@ -1996,7 +1997,7 @@ impl KikoUi {
                 return Ok(out);
             }
 
-            if let Some(ev) = poll_event_wait(TICK_MS) {
+            while let Some(ev) = poll_event_wait(0) {
                 if let Event::Key(key) = ev {
                     if key.kind == KeyEventKind::Release {
                         continue;
@@ -2017,6 +2018,7 @@ impl KikoUi {
             }
             self.tick = self.tick.wrapping_add(1);
             let _ = self.render();
+            tokio::time::sleep(Duration::from_millis(TICK_MS)).await;
         }
     }
 
@@ -2112,22 +2114,64 @@ impl KikoUi {
                 height: inner_raw.height,
             };
 
+            let show_todos = !todos.is_empty()
+                && !matches!(
+                    panel,
+                    ActivePanel::FollowUp { .. }
+                        | ActivePanel::ModelPicker(_)
+                        | ActivePanel::TextInput { .. }
+                        | ActivePanel::VoiceDictation { .. }
+                        | ActivePanel::KeyCapture { .. }
+                );
+
+            // Top header row, middle body+mascot row, optional full-width todo bar, full-width footer.
+            let (header_chunk, middle_chunk, todo_chunk, footer_chunk) =
+                if show_todos && inner.height >= 12 {
+                    let rows = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                            Constraint::Min(4),
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                        ])
+                        .split(inner);
+                    (rows[0], rows[2], Some(rows[4]), rows[6])
+                } else if show_todos {
+                    let rows = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                            Constraint::Min(3),
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                        ])
+                        .split(inner);
+                    (rows[0], rows[2], Some(rows[3]), rows[4])
+                } else {
+                    let rows = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                            Constraint::Min(4),
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                        ])
+                        .split(inner);
+                    (rows[0], rows[2], None, rows[4])
+                };
+
             let has_side_buddy = show_mascot
                 && card_w >= MIN_MASCOT_TERMINAL_WIDTH
-                && inner.height >= MASCOT_HEIGHT + 2;
+                && middle_chunk.height >= MASCOT_HEIGHT + 2;
             let show_inline_buddy = show_mascot && !has_side_buddy;
 
-            // Top header row + 1 clean breathing row before main content
-            let outer_rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1),
-                    Constraint::Length(1),
-                    Constraint::Min(4),
-                ])
-                .split(inner);
-
-            let header_w = outer_rows[0].width as usize;
+            let header_w = header_chunk.width as usize;
             let mut h_spans = vec![
                 Span::styled(
                     " kiko ",
@@ -2197,10 +2241,10 @@ impl KikoUi {
                     ));
                 }
             }
-            frame.render_widget(Paragraph::new(Line::from(h_spans)), outer_rows[0]);
+            frame.render_widget(Paragraph::new(Line::from(h_spans)), header_chunk);
 
-            // Below header spacer: main left column + 1-col gutter (scrollbar when overflowing) + 16-col right buddy stage
-            let (left_area, gutter_area, mascot_area) = if has_side_buddy {
+            // Middle row: main left column + 1-col gutter (scrollbar when overflowing) + 16-col right buddy stage
+            let (body_chunk, gutter_area, mascot_area) = if has_side_buddy {
                 let cols = Layout::default()
                     .direction(Direction::Horizontal)
                     .constraints([
@@ -2208,44 +2252,16 @@ impl KikoUi {
                         Constraint::Length(1),
                         Constraint::Length(MASCOT_STAGE_WIDTH),
                     ])
-                    .split(outer_rows[2]);
+                    .split(middle_chunk);
                 (cols[0], Some(cols[1]), Some(cols[2]))
             } else {
-                (outer_rows[2], None, None)
+                (middle_chunk, None, None)
             };
             let mut followup_scrollbar: Option<(usize, usize, usize, bool)> = None;
 
-            let left_w = left_area.width as usize;
-            let (body_chunk, todo_sep_chunk, todo_chunk, footer_chunk) = if todos.is_empty() {
-                let main_rows = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Min(3),
-                        Constraint::Length(1),
-                        Constraint::Length(1),
-                    ])
-                    .split(left_area);
-                (main_rows[0], None, None, main_rows[2])
-            } else {
-                let main_rows = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Min(3),
-                        Constraint::Length(1),
-                        Constraint::Length(1),
-                        Constraint::Length(1),
-                        Constraint::Length(1),
-                    ])
-                    .split(left_area);
-                (
-                    main_rows[0],
-                    Some(main_rows[1]),
-                    Some(main_rows[2]),
-                    main_rows[4],
-                )
-            };
-
+            let left_w = body_chunk.width as usize;
             let body_h = body_chunk.height as usize;
+            let footer_w = footer_chunk.width as usize;
             let mut lines: Vec<Line<'static>> = Vec::with_capacity(body_h);
             let panel_is_interactive = matches!(
                 panel,
@@ -2277,7 +2293,7 @@ impl KikoUi {
                         i == last_idx,
                     ));
                 }
-                render_keycap_footer(&[("^o", "back"), ("^c", "exit")], left_w)
+                render_keycap_footer(&[("^o", "back"), ("^c", "exit")], footer_w)
             } else if !panel_is_interactive {
                 let visible: Vec<&StepEntry> = steps
                     .iter()
@@ -2301,7 +2317,7 @@ impl KikoUi {
                     caps.push(("^o", "trace"));
                 }
                 caps.push(("^c", "cancel"));
-                render_keycap_footer(&caps, left_w)
+                render_keycap_footer(&caps, footer_w)
             } else {
                 match &panel {
                     ActivePanel::None => unreachable!(),
@@ -2467,7 +2483,7 @@ impl KikoUi {
                     if *typing_custom {
                         render_keycap_footer(
                             &[("⏎", ok_lbl), (voice_badge.as_str(), "voice"), ("esc", "back"), ("^c", "exit")],
-                            left_w,
+                            footer_w,
                         )
                     } else {
                         let mut caps = vec![("↑↓", "pick"), ("⏎", ok_lbl)];
@@ -2477,7 +2493,7 @@ impl KikoUi {
                             caps.push(("^o", if expanded { "hide" } else { "trace" }));
                         }
                         caps.push(("^c", "exit"));
-                        render_keycap_footer(&caps, left_w)
+                        render_keycap_footer(&caps, footer_w)
                     }
                 }
                 ActivePanel::ModelPicker(state) => {
@@ -2606,7 +2622,7 @@ impl KikoUi {
 
                     render_keycap_footer(
                         &[("↑↓", "move"), ("type", "filter"), ("⏎", "ok"), ("esc", "back")],
-                        left_w,
+                        footer_w,
                     )
                 }
                 ActivePanel::Confirm {
@@ -2701,9 +2717,9 @@ impl KikoUi {
                         lines.push(pad_card_line(c_spans, left_w, SURFACE_CARD));
                     }
 
-                    // Subtle hairline separator between command preview and controls
+                    // Clean breathing row between command preview and controls (no horizontal rule)
                     if lines.len() < body_h {
-                        lines.push(render_hairline(left_w));
+                        lines.push(Line::default());
                     }
 
                     if *editing {
@@ -2720,7 +2736,7 @@ impl KikoUi {
                         }
                         render_keycap_footer(
                             &[("⏎", "send"), (voice_badge.as_str(), "voice"), ("tab", "cmd"), ("esc", "back"), ("^c", "exit")],
-                            left_w,
+                            footer_w,
                         )
                     } else {
                         if lines.len() < body_h {
@@ -2766,7 +2782,7 @@ impl KikoUi {
                         let t_lbl = if expanded { "hide" } else { "trace" };
                         render_keycap_footer(
                             &[("←→", "pick"), ("⏎", "ok"), ("^o", t_lbl), ("^c", "exit")],
-                            left_w,
+                            footer_w,
                         )
                     }
                 }
@@ -2881,12 +2897,12 @@ impl KikoUi {
                         "anything else?"
                     };
 
-                    // Pin hairline divider + unified follow-up input cleanly to bottom of body
+                    // Pin breathing space + unified follow-up input cleanly to bottom of body (no horizontal rule)
                     while lines.len() + 2 < body_h {
                         lines.push(render_ambient_star_row(lines.len(), left_w, tick, seed, mood));
                     }
                     if lines.len() + 1 < body_h {
-                        lines.push(render_hairline(left_w));
+                        lines.push(Line::default());
                     }
                     if lines.len() < body_h {
                         lines.push(render_scrolling_input_row(
@@ -2914,7 +2930,7 @@ impl KikoUi {
                         caps.push(("^o", if expanded { "hide" } else { "trace" }));
                     }
                     caps.push(("^c", "exit"));
-                    render_keycap_footer(&caps, left_w)
+                    render_keycap_footer(&caps, footer_w)
                 }
                 ActivePanel::TextInput {
                     title,
@@ -2965,9 +2981,9 @@ impl KikoUi {
                         )));
                     }
                     if *allow_back {
-                        render_keycap_footer(&[("⏎", "ok"), ("esc", "back"), ("^c", "exit")], left_w)
+                        render_keycap_footer(&[("⏎", "ok"), ("esc", "back"), ("^c", "exit")], footer_w)
                     } else {
-                        render_keycap_footer(&[("⏎", "ok"), ("^c", "exit")], left_w)
+                        render_keycap_footer(&[("⏎", "ok"), ("^c", "exit")], footer_w)
                     }
                 }
                 ActivePanel::VoiceDictation { stage } => {
@@ -2995,7 +3011,7 @@ impl KikoUi {
                                     Span::styled(format!("  {detail}"), Style::default().fg(TEXT_MUTED)),
                                 ]));
                             }
-                            render_keycap_footer(&[("esc", "cancel"), ("^c", "exit")], left_w)
+                            render_keycap_footer(&[("esc", "cancel"), ("^c", "exit")], footer_w)
                         }
                         VoiceUiStage::Recording { elapsed_secs, bars } => {
                             let dot = if (tick / 4) % 2 == 0 { "●" } else { "○" };
@@ -3025,7 +3041,7 @@ impl KikoUi {
                             }
                             render_keycap_footer(
                                 &[("⏎", "stop"), (voice_badge.as_str(), "stop"), ("esc", "cancel")],
-                                left_w,
+                                footer_w,
                             )
                         }
                         VoiceUiStage::Transcribing => {
@@ -3033,7 +3049,7 @@ impl KikoUi {
                                 Span::styled(format!("{spinner} "), Style::default().fg(ACCENT)),
                                 Span::styled("transcribing voice...", Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD)),
                             ]));
-                            render_keycap_footer(&[("esc", "cancel"), ("^c", "exit")], left_w)
+                            render_keycap_footer(&[("esc", "cancel"), ("^c", "exit")], footer_w)
                         }
                         VoiceUiStage::Notice(msg) => {
                             lines.push(Line::from(vec![
@@ -3041,7 +3057,7 @@ impl KikoUi {
                                 Span::raw(" "),
                                 Span::styled(fit_single_line(msg, left_w.saturating_sub(8)), Style::default().fg(TEXT_BRIGHT)),
                             ]));
-                            render_keycap_footer(&[("⏎", "ok")], left_w)
+                            render_keycap_footer(&[("⏎", "ok")], footer_w)
                         }
                     }
                 }
@@ -3062,7 +3078,7 @@ impl KikoUi {
                             Style::default().fg(if status.is_some() { AMBER } else { TEXT_MUTED }),
                         )));
                     }
-                    render_keycap_footer(&[("esc", "back"), ("^c", "exit")], left_w)
+                    render_keycap_footer(&[("esc", "back"), ("^c", "exit")], footer_w)
                 }
                 }
             };
@@ -3083,12 +3099,13 @@ impl KikoUi {
             }
 
             frame.render_widget(Paragraph::new(lines), body_chunk);
-            if let Some(sep_chunk) = todo_sep_chunk {
-                frame.render_widget(Paragraph::new(render_todo_header(&todos, left_w)), sep_chunk);
-            }
             if let Some(t_chunk) = todo_chunk {
                 frame.render_widget(
-                    Paragraph::new(render_bottom_todo_strip(&todos, left_w, tick)),
+                    Paragraph::new(render_bottom_todo_strip(
+                        &todos,
+                        t_chunk.width as usize,
+                        tick,
+                    )),
                     t_chunk,
                 );
             }
@@ -3200,13 +3217,6 @@ pub fn compute_scrollbar(
     let travel = track_h - thumb_len;
     let thumb_top = (clamped * travel + max_scroll / 2) / max_scroll;
     Some((thumb_top.min(travel), thumb_len))
-}
-
-fn render_hairline(width: usize) -> Line<'static> {
-    Line::from(Span::styled(
-        "─".repeat(width),
-        Style::default().fg(DIVIDER_COLOR),
-    ))
 }
 
 /// Renders a sleek cycling random-character placeholder while waiting for the LLM's turn-1 title.
@@ -3475,6 +3485,17 @@ pub fn wrap_words(text: &str, max_cols: usize) -> Vec<String> {
     lines
 }
 
+#[inline]
+fn star_hash(seed: usize, row: usize, slot: usize) -> u64 {
+    let mut z = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (row as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (slot as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
+        ^ 0x517c_c1b7_2722_0a95;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 fn render_ambient_star_row(
     row_idx: usize,
     width: usize,
@@ -3495,26 +3516,24 @@ fn render_ambient_star_row(
     let rest_color = Color::Rgb(40, 44, 66);
     let mid_color = Color::Rgb(74, 80, 114);
 
-    // Deterministic airy placement: 3–5 stars max across width, >= 10 cols apart.
+    // Organic SplitMix64 star scatter (never forms LCG diagonal lines), >= 10 cols apart.
     let target = (width / 13).clamp(2, 5);
     let mut stars: Vec<(usize, usize)> = Vec::with_capacity(target);
-    let mut h = seed
-        .wrapping_mul(2654435761)
-        .wrapping_add(row_idx.wrapping_mul(97531))
-        .wrapping_add(17);
-
     let usable = width.saturating_sub(2);
     for slot in 0..target {
-        h = h.wrapping_mul(1664525).wrapping_add(1013904223);
+        let h = star_hash(seed, row_idx, slot);
+        if (h >> 48) % 4 == 0 && !(stars.is_empty() && slot + 1 == target) {
+            continue;
+        }
         let seg_start = (slot * usable) / target;
         let seg_end = (((slot + 1) * usable) / target).max(seg_start + 1);
         let seg_w = (seg_end - seg_start).max(1);
-        let col = 1 + seg_start + (h % seg_w);
+        let col = 1 + seg_start + ((h as usize) % seg_w);
         if stars.last().is_some_and(|&(prev, _)| col < prev + 10) {
             continue;
         }
         if col < width {
-            stars.push((col, (h >> 8) % 48));
+            stars.push((col, ((h >> 16) as usize) % 48));
         }
     }
 
@@ -3552,12 +3571,12 @@ fn render_buddy_margin_stars(
         MascotMood::Confirm => Color::Rgb(176, 146, 98),
         _ => Color::Rgb(126, 120, 184),
     };
-    let h = seed
-        .wrapping_mul(1103515245)
-        .wrapping_add(row_idx.wrapping_mul(31337))
-        .wrapping_add(7);
-    let col = 1 + (h % (width.saturating_sub(2).max(1)));
-    let phase = (tick + ((h >> 7) % 48)) % 48;
+    let h = star_hash(seed ^ 0x5a5a, row_idx, 99);
+    if (h >> 48) % 3 == 0 {
+        return Line::default();
+    }
+    let col = 1 + ((h as usize) % (width.saturating_sub(2).max(1)));
+    let phase = (tick + (((h >> 16) as usize) % 48)) % 48;
     let (glyph, color) = match phase {
         0 | 1 | 47 => ("✧", peak_color),
         2..=5 | 43..=46 => ("∙", Color::Rgb(68, 74, 108)),
@@ -3918,245 +3937,213 @@ fn pad_card_line(mut spans: Vec<Span<'static>>, width: usize, bg: Color) -> Line
     Line::from(spans)
 }
 
-/// Crisp ` TODO  2/5 ──────────` header row directly above the pill checklist.
-fn render_todo_header(todos: &[TodoItem], width: usize) -> Line<'static> {
-    if todos.is_empty() || width == 0 {
-        return render_hairline(width);
-    }
-    let done_count = todos
-        .iter()
-        .filter(|t| matches!(t.status, TodoStatus::Done | TodoStatus::Skipped))
-        .count();
-    let tag = " TODO ";
-    let count = format!(" {done_count}/{} ", todos.len());
-    let used = tag.width() + 1 + count.width() + 1;
-    let line_len = width.saturating_sub(used);
-
-    let mut spans = vec![
-        Span::styled(
-            tag,
-            Style::default()
-                .fg(ACCENT_SOFT)
-                .bg(SURFACE_KEYCAP)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            count,
-            Style::default().fg(TEXT_MUTED).bg(SURFACE_TRACE),
-        ),
-    ];
-    if line_len > 0 {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(
-            "─".repeat(line_len),
-            Style::default().fg(DIVIDER_COLOR),
-        ));
-    }
-    Line::from(spans)
-}
-
-/// Numbered sliding-window pill Todo strip with zero hard item cap.
-/// Each item sits on its own subtle badge; done/skipped items slide left crossed-out while active pops bright.
+/// Single-line full-width Todo strip: `todo: <smooth scrolling pills>   done/total`.
+/// Zero separator lines above it; active item pops bright while completed ones stay crossed out.
 fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Line<'static> {
     if todos.is_empty() || width == 0 {
         return Line::default();
     }
-    const SEP_W: usize = 1;
     const ITEM_MAX_TEXT: usize = 22;
     let pending_fg = Color::Rgb(110, 122, 148);
     let skipped_fg = Color::Rgb(86, 98, 122);
 
+    let done_count = todos
+        .iter()
+        .filter(|t| matches!(t.status, TodoStatus::Done | TodoStatus::Skipped))
+        .count();
     let active_idx = todos
         .iter()
         .position(|t| t.status == TodoStatus::InProgress)
         .or_else(|| todos.iter().position(|t| t.status == TodoStatus::Pending))
         .unwrap_or(todos.len() - 1);
 
-    let make_pill_spans = |idx: usize| -> Vec<Span<'static>> {
+    let prefix_txt = "todo:";
+    let count_txt = format!(" {done_count}/{} ", todos.len());
+    let prefix_w = prefix_txt.width();
+    let count_w = count_txt.width();
+    let mid_w = width.saturating_sub(prefix_w + 1 + 1 + count_w);
+
+    if mid_w < 6 {
+        let compact = fit_single_line(&format!("{prefix_txt} {done_count}/{}", todos.len()), width);
+        return Line::from(Span::styled(
+            compact,
+            Style::default()
+                .fg(ACCENT_SOFT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let win_start = active_idx.saturating_sub(1);
+    let mut raw_spans: Vec<Span<'static>> = Vec::new();
+    for idx in win_start..todos.len() {
+        if idx > win_start {
+            raw_spans.push(Span::raw(" "));
+        }
         let item = &todos[idx];
         let num = idx + 1;
         let short_txt = fit_single_line(&item.text, ITEM_MAX_TEXT);
         match item.status {
-            TodoStatus::Done => vec![
-                Span::styled(
+            TodoStatus::Done => {
+                raw_spans.push(Span::styled(
                     format!(" ✓ {num} "),
                     Style::default().fg(TEXT_DIM).bg(SURFACE_TRACE),
-                ),
-                Span::styled(
+                ));
+                raw_spans.push(Span::styled(
                     short_txt,
                     Style::default()
                         .fg(TEXT_DIM)
                         .bg(SURFACE_TRACE)
                         .add_modifier(Modifier::CROSSED_OUT),
-                ),
-                Span::styled(" ", Style::default().bg(SURFACE_TRACE)),
-            ],
-            TodoStatus::Skipped => vec![
-                Span::styled(
+                ));
+                raw_spans.push(Span::styled(" ", Style::default().bg(SURFACE_TRACE)));
+            }
+            TodoStatus::Skipped => {
+                raw_spans.push(Span::styled(
                     format!(" - {num} "),
                     Style::default().fg(skipped_fg).bg(SURFACE_TRACE),
-                ),
-                Span::styled(
+                ));
+                raw_spans.push(Span::styled(
                     short_txt,
                     Style::default()
                         .fg(skipped_fg)
                         .bg(SURFACE_TRACE)
                         .add_modifier(Modifier::CROSSED_OUT),
-                ),
-                Span::styled(" ", Style::default().bg(SURFACE_TRACE)),
-            ],
-            TodoStatus::InProgress => vec![
-                Span::styled(
+                ));
+                raw_spans.push(Span::styled(" ", Style::default().bg(SURFACE_TRACE)));
+            }
+            TodoStatus::InProgress => {
+                raw_spans.push(Span::styled(
                     " ● ".to_string(),
                     Style::default()
                         .fg(ACCENT)
                         .bg(SURFACE_ACTIVE)
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
+                ));
+                raw_spans.push(Span::styled(
                     format!("{num} "),
                     Style::default()
                         .fg(ACCENT_SOFT)
                         .bg(SURFACE_ACTIVE)
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
+                ));
+                raw_spans.push(Span::styled(
                     format!("{short_txt} "),
                     Style::default()
                         .fg(TEXT_BRIGHT)
                         .bg(SURFACE_ACTIVE)
                         .add_modifier(Modifier::BOLD),
-                ),
-            ],
-            TodoStatus::Pending => vec![Span::styled(
-                format!(" ○ {num} {short_txt} "),
-                Style::default().fg(pending_fg).bg(SURFACE_CARD),
-            )],
+                ));
+            }
+            TodoStatus::Pending => {
+                raw_spans.push(Span::styled(
+                    format!(" ○ {num} {short_txt} "),
+                    Style::default().fg(pending_fg).bg(SURFACE_CARD),
+                ));
+            }
         }
-    };
+    }
 
-    let widths: Vec<usize> = (0..todos.len())
-        .map(|i| {
-            let num_w = (i + 1).to_string().len();
-            let short_w = fit_single_line(&todos[i].text, ITEM_MAX_TEXT).width();
-            // " ● " (3) + num + " " (1) + short + " " (1)
-            5 + num_w + short_w
-        })
-        .collect();
+    let mut cells: Vec<(char, Style, usize)> = Vec::new();
+    let mut strip_w = 0usize;
+    for sp in &raw_spans {
+        for ch in sp.content.chars() {
+            let cw = ch.width().unwrap_or(1);
+            if cw == 0 {
+                continue;
+            }
+            cells.push((ch, sp.style, cw));
+            strip_w += cw;
+        }
+    }
 
-    let render_single_badge = || -> Line<'static> {
-        let active = &todos[active_idx];
-        let badge = format!(" {}/{} ", active_idx + 1, todos.len());
-        let (marker, marker_col, text_style, bg) = match active.status {
-            TodoStatus::Done => (
-                " ✓ ",
-                TEXT_DIM,
-                Style::default()
-                    .fg(TEXT_DIM)
-                    .bg(SURFACE_TRACE)
-                    .add_modifier(Modifier::CROSSED_OUT),
-                SURFACE_TRACE,
-            ),
-            TodoStatus::Skipped => (
-                " - ",
-                skipped_fg,
-                Style::default()
-                    .fg(skipped_fg)
-                    .bg(SURFACE_TRACE)
-                    .add_modifier(Modifier::CROSSED_OUT),
-                SURFACE_TRACE,
-            ),
-            TodoStatus::InProgress | TodoStatus::Pending => (
-                " ● ",
-                ACCENT,
-                Style::default()
-                    .fg(TEXT_BRIGHT)
-                    .bg(SURFACE_ACTIVE)
-                    .add_modifier(Modifier::BOLD),
-                SURFACE_ACTIVE,
-            ),
+    let mut out: Vec<Span<'static>> = vec![
+        Span::styled(
+            prefix_txt,
+            Style::default()
+                .fg(ACCENT_SOFT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+    ];
+
+    if strip_w <= mid_w {
+        out.extend(raw_spans);
+        let pad = mid_w - strip_w;
+        if pad > 0 {
+            out.push(Span::raw(" ".repeat(pad)));
+        }
+    } else {
+        for _ in 0..3 {
+            cells.push((' ', Style::default(), 1));
+        }
+        let loop_len = strip_w + 3;
+        let cycle = 14 + loop_len;
+        let pos = (tick / 2) % cycle;
+        let offset = pos.saturating_sub(14);
+
+        // Locate starting cell corresponding to column `offset`
+        let mut col = 0usize;
+        let mut cell_idx = 0usize;
+        let mut skip_lead_pad = 0usize;
+        for (i, &(_, _, cw)) in cells.iter().enumerate() {
+            if col + cw > offset {
+                cell_idx = i;
+                if col < offset {
+                    skip_lead_pad = col + cw - offset;
+                }
+                break;
+            }
+            col += cw;
+        }
+
+        let mut emitted_w = 0usize;
+        let mut cur_style: Option<Style> = None;
+        let mut cur_buf = String::new();
+        let mut push_ch = |ch: char, st: Style| {
+            if cur_style == Some(st) {
+                cur_buf.push(ch);
+            } else {
+                if let Some(prev) = cur_style.take() {
+                    if !cur_buf.is_empty() {
+                        out.push(Span::styled(std::mem::take(&mut cur_buf), prev));
+                    }
+                }
+                cur_style = Some(st);
+                cur_buf.push(ch);
+            }
         };
-        let used = badge.width() + marker.width() + 1;
-        let mut spans = vec![
-            Span::styled(
-                badge,
-                Style::default()
-                    .fg(ACCENT_SOFT)
-                    .bg(SURFACE_KEYCAP)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                marker,
-                Style::default()
-                    .fg(marker_col)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ];
-        spans.extend(marquee_styled_spans(
-            &[(active.text.as_str(), text_style)],
-            width.saturating_sub(used),
-            tick,
-            bg,
-            TEXT_DIM,
-        ));
-        spans.push(Span::styled(" ", Style::default().bg(bg)));
-        Line::from(spans)
-    };
 
-    if widths[active_idx] > width {
-        return render_single_badge();
-    }
-
-    let mut win_start = active_idx;
-    let mut win_end = active_idx;
-    let mut used = widths[active_idx];
-
-    // Priority 1: keep just-finished item on the left so step 2 slides left crossed-out when step 3 activates.
-    if active_idx > 0 && used + SEP_W + widths[active_idx - 1] <= width {
-        win_start = active_idx - 1;
-        used += SEP_W + widths[win_start];
-    }
-
-    // Priority 2: fill upcoming items to the right.
-    while win_end + 1 < todos.len() && used + SEP_W + widths[win_end + 1] <= width {
-        win_end += 1;
-        used += SEP_W + widths[win_end];
-    }
-
-    // Priority 3: backfill earlier items to the left when room remains.
-    while win_start > 0 && used + SEP_W + widths[win_start - 1] <= width {
-        win_start -= 1;
-        used += SEP_W + widths[win_start];
-    }
-
-    if win_start == win_end && todos.len() > 1 {
-        return render_single_badge();
-    }
-
-    let mut spans = Vec::new();
-    for idx in win_start..=win_end {
-        if idx > win_start {
-            spans.push(Span::raw(" "));
+        if skip_lead_pad > 0 {
+            for _ in 0..skip_lead_pad.min(mid_w) {
+                push_ch(' ', Style::default());
+                emitted_w += 1;
+            }
+            cell_idx = (cell_idx + 1) % cells.len();
         }
-        spans.extend(make_pill_spans(idx));
-    }
-
-    // Show a clean `+N` count pill if more items remain hidden to the right (never awkward double colons or ellipses)
-    let hidden_right = todos.len().saturating_sub(win_end + 1);
-    if hidden_right > 0 {
-        let more_pill = format!(" +{hidden_right} ");
-        if used + SEP_W + more_pill.width() <= width {
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(
-                more_pill,
-                Style::default().fg(TEXT_DIM).bg(SURFACE_KEYCAP),
-            ));
+        while emitted_w < mid_w {
+            let (ch, st, cw) = cells[cell_idx];
+            if emitted_w + cw > mid_w {
+                push_ch(' ', Style::default());
+                emitted_w += 1;
+            } else {
+                push_ch(ch, st);
+                emitted_w += cw;
+            }
+            cell_idx = (cell_idx + 1) % cells.len();
+        }
+        if let Some(prev) = cur_style.take() {
+            if !cur_buf.is_empty() {
+                out.push(Span::styled(cur_buf, prev));
+            }
         }
     }
 
-    Line::from(spans)
+    out.push(Span::raw(" "));
+    out.push(Span::styled(
+        count_txt,
+        Style::default().fg(TEXT_MUTED).bg(SURFACE_TRACE),
+    ));
+    Line::from(out)
 }
 
 /// Truncates any string cleanly to `max_cols` terminal display columns with `…` — never wraps.
@@ -4309,69 +4296,49 @@ mod tests {
                 .collect()
         };
 
-        // Narrow window (~30 cols) fits two pill items: slides [1,2] -> [2̶,3] -> ... -> [5̶,6]
-        let s0: String = render_bottom_todo_strip(&make_state(0), 30, 0)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(s0.contains("● 1 Audit"));
-        assert!(s0.contains("○ 2 Search"));
-        assert!(!s0.contains("…"));
+        let line_text = |line: &Line<'_>| -> String {
+            line.spans.iter().map(|s| s.content.as_ref()).collect()
+        };
+        let line_width = |line: &Line<'_>| -> usize {
+            line.spans.iter().map(|s| s.content.width()).sum()
+        };
 
-        let s1 = render_bottom_todo_strip(&make_state(1), 30, 0);
-        let s1_txt: String = s1.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(s1_txt.contains("✓ 1 Audit"));
-        assert!(s1_txt.contains("● 2 Search"));
-        assert!(s1
+        // Normal full-width bar: `todo:` left, pills middle, `done/total` flush right
+        let l1 = render_bottom_todo_strip(&make_state(1), 80, 0);
+        let t1 = line_text(&l1);
+        assert!(t1.starts_with("todo: "));
+        assert!(t1.ends_with(" 1/6 "));
+        assert_eq!(line_width(&l1), 80);
+        assert!(t1.contains("✓ 1 Audit"));
+        assert!(t1.contains("● 2 Search"));
+        assert!(l1
             .spans
             .iter()
             .any(|sp| sp.content == "Audit" && sp.style.add_modifier.contains(Modifier::CROSSED_OUT)));
 
-        let s2 = render_bottom_todo_strip(&make_state(2), 30, 0);
-        let s2_txt: String = s2.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(s2_txt.contains("✓ 2 Search"));
-        assert!(s2_txt.contains("● 3 Method"));
-        assert!(!s2_txt.contains("1 Audit"));
-        assert!(s2
-            .spans
-            .iter()
-            .any(|sp| sp.content == "Search" && sp.style.add_modifier.contains(Modifier::CROSSED_OUT)));
+        // Overflowing window scrolls smoothly across ticks after initial pause
+        let narrow_t0 = render_bottom_todo_strip(&make_state(1), 36, 0);
+        let narrow_t40 = render_bottom_todo_strip(&make_state(1), 36, 40);
+        assert_eq!(line_width(&narrow_t0), 36);
+        assert_eq!(line_width(&narrow_t40), 36);
+        assert!(line_text(&narrow_t0).starts_with("todo: "));
+        assert!(line_text(&narrow_t0).ends_with(" 1/6 "));
+        assert_ne!(line_text(&narrow_t0), line_text(&narrow_t40));
 
-        let s5: String = render_bottom_todo_strip(&make_state(5), 30, 0)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(s5.contains("✓ 5 Service"));
-        assert!(s5.contains("● 6 Verify"));
+        // Wide screen fits all items from active-1..end with exact padding
+        let wide = render_bottom_todo_strip(&make_state(2), 95, 0);
+        let wt = line_text(&wide);
+        assert_eq!(line_width(&wide), 95);
+        assert!(wt.starts_with("todo: "));
+        assert!(wt.ends_with(" 2/6 "));
+        assert!(wt.contains("✓ 2 Search"));
+        assert!(wt.contains("● 3 Method"));
+        assert!(wt.contains("○ 6 Verify"));
 
-        // Wide screen shows all 6 pill items at once with zero cap
-        let wide: String = render_bottom_todo_strip(&make_state(2), 95, 0)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        for (i, lbl) in labels.iter().enumerate() {
-            assert!(wide.contains(&format!("{} {lbl}", i + 1)));
-        }
-
-        // Ultra-narrow screen collapses to single numbered pill badge
-        let tiny: String = render_bottom_todo_strip(&make_state(2), 18, 0)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(tiny.starts_with(" 3/6  ● Method"));
-
-        // Header shows TODO pill and progress count
-        let hdr: String = render_todo_header(&make_state(2), 40)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(hdr.contains(" TODO "));
-        assert!(hdr.contains("2/6"));
+        // Tiny terminal degrades cleanly without overflowing width
+        let tiny = render_bottom_todo_strip(&make_state(2), 12, 0);
+        assert!(line_width(&tiny) <= 12);
+        assert!(line_text(&tiny).contains("todo:"));
     }
 
     #[test]
@@ -4437,7 +4404,7 @@ mod tests {
     #[test]
     fn compute_resize_anchor_stays_monotonic_and_in_bounds() {
         let (a1, h1) = compute_resize_anchor(8, 24);
-        assert_eq!((a1, h1), (8, 16));
+        assert_eq!((a1, h1), (6, 18));
         assert!(a1 + h1 <= 24);
 
         // Zooming in (fewer rows) clamps anchor cleanly so card stays fully visible
@@ -4454,7 +4421,7 @@ mod tests {
 
         // Zooming back out preserves the smaller anchor (never smears downward over stale lines)
         let (a4, h4) = compute_resize_anchor(a3, 30);
-        assert_eq!(h4, 16);
+        assert_eq!(h4, 18);
         assert_eq!(a4, 2);
         assert!(a4 + h4 <= 30);
     }
