@@ -898,6 +898,7 @@ async fn read_inline_action_with_toggles(
                     &bars,
                     tick,
                     w as usize,
+                    &voice_badge,
                 )
             }
             BarVoiceState::Transcribing { .. } => {
@@ -1123,13 +1124,16 @@ async fn read_inline_action_with_toggles(
                             guard.restore();
                             return Ok(PromptBarAction::OpenSettings(origin_y));
                         }
-                        if key.code == KeyCode::BackTab || is_alt(&key, 'm') {
+                        if key.code == KeyCode::Tab
+                            || key.code == KeyCode::BackTab
+                            || is_alt(&key, 'm')
+                        {
                             *mode = mode.next();
                             persist_toggles(*mode, *effort, *always_search);
-                        } else if is_alt(&key, 'e') {
+                        } else if is_ctrl(&key, 't') || is_alt(&key, 'e') {
                             *effort = effort.cycle_next();
                             persist_toggles(*mode, *effort, *always_search);
-                        } else if is_alt(&key, 's') {
+                        } else if is_ctrl(&key, 'f') || is_alt(&key, 's') {
                             *always_search = !*always_search;
                             persist_toggles(*mode, *effort, *always_search);
                         } else if is_voice_key {
@@ -1499,6 +1503,7 @@ fn render_voice_recording_bar(
     bars: &[u8; 12],
     tick: usize,
     total_cols: usize,
+    voice_badge: &str,
 ) -> usize {
     let mut stdout = io::stdout();
     let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::CurrentLine));
@@ -1512,13 +1517,14 @@ fn render_voice_recording_bar(
         "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m \x1b[1;38;2;244;114;182;48;2;64;26;46m {dot} {time_str} \x1b[0m {eq} \x1b[38;2;148;163;184m{listen_txt}\x1b[0m"
     );
     let left_plain = 6 + 1 + 8 + 1 + 19 + 1 + 12;
-    let wide_right = 6 + 1 + 14; // " ⏎ ok " + " " + " esc/^u cancel "
+    let cancel_pill = format!(" esc/{voice_badge} cancel ");
+    let wide_right = 6 + 1 + cancel_pill.width();
     let tight_right = 6 + 1 + 5; // " ⏎ ok " + " " + " esc "
     if total_cols >= left_plain + wide_right + 2 {
         let gap = total_cols - left_plain - wide_right;
         let _ = write!(
             stdout,
-            "{}\x1b[38;2;203;213;225;48;2;34;37;54m ⏎ ok \x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m esc/^u cancel \x1b[0m",
+            "{}\x1b[38;2;203;213;225;48;2;34;37;54m ⏎ ok \x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m{cancel_pill}\x1b[0m",
             " ".repeat(gap)
         );
     } else if total_cols >= left_plain + tight_right + 2 {
@@ -1577,41 +1583,50 @@ fn render_toggle_strip(
     };
 
     let mut used = 0usize;
-    let m_pill = format!(" ⇧⇥ {mode_lbl} ");
+    let m_key = " tab ";
+    let m_val = format!(" {mode_lbl} ");
     let _ = write!(
         stdout,
-        "\x1b[1;38;2;{m_fg};48;2;{m_bg}m{m_pill}\x1b[0m"
+        "\x1b[38;2;203;213;225;48;2;34;37;54m{m_key}\x1b[0m\x1b[1;38;2;{m_fg};48;2;{m_bg}m{m_val}\x1b[0m"
     );
-    used += m_pill.width();
+    used += m_key.width() + m_val.width();
 
-    let e_pill = format!(" ⌥e {eff_lbl} ");
-    if total_cols >= used + 1 + e_pill.width() {
+    let e_key = " ctrl+t ";
+    let e_val = format!(" {eff_lbl} ");
+    if total_cols >= used + 1 + e_key.width() + e_val.width() {
         let _ = write!(
             stdout,
-            " \x1b[38;2;{eff_fg};48;2;34;37;54m{e_pill}\x1b[0m"
+            " \x1b[38;2;203;213;225;48;2;34;37;54m{e_key}\x1b[0m\x1b[38;2;{eff_fg};48;2;42;45;64m{e_val}\x1b[0m"
         );
-        used += 1 + e_pill.width();
+        used += 1 + e_key.width() + e_val.width();
     }
 
-    let s_pill = format!(" ⌥s {s_txt} ");
-    if total_cols >= used + 1 + s_pill.width() {
+    let s_key = " ctrl+f ";
+    let s_val = format!(" {s_txt} ");
+    if total_cols >= used + 1 + s_key.width() + s_val.width() {
         let _ = write!(
             stdout,
-            " \x1b[38;2;{s_fg};48;2;{s_bg}m{s_pill}\x1b[0m"
+            " \x1b[38;2;203;213;225;48;2;34;37;54m{s_key}\x1b[0m\x1b[38;2;{s_fg};48;2;{s_bg}m{s_val}\x1b[0m"
         );
-        used += 1 + s_pill.width();
+        used += 1 + s_key.width() + s_val.width();
     }
 
-    if total_cols >= used + 22 {
-        let right = format!(" {voice_badge} voice  ^p settings ");
-        let gap = total_cols.saturating_sub(used + right.width());
-        if gap >= 2 {
-            let _ = write!(
-                stdout,
-                "{}\x1b[38;2;100;116;139m{right}\x1b[0m",
-                " ".repeat(gap)
-            );
-        }
+    let right_full_plain = format!("{voice_badge} voice  ctrl+p settings");
+    let right_short_plain = format!("{voice_badge}  ctrl+p");
+    if total_cols >= used + right_full_plain.width() + 2 {
+        let gap = total_cols.saturating_sub(used + right_full_plain.width());
+        let _ = write!(
+            stdout,
+            "{}\x1b[38;2;244;114;182m{voice_badge}\x1b[0m \x1b[38;2;100;116;139mvoice  \x1b[38;2;148;163;184mctrl+p\x1b[0m \x1b[38;2;100;116;139msettings\x1b[0m",
+            " ".repeat(gap)
+        );
+    } else if total_cols >= used + right_short_plain.width() + 2 {
+        let gap = total_cols.saturating_sub(used + right_short_plain.width());
+        let _ = write!(
+            stdout,
+            "{}\x1b[38;2;244;114;182m{voice_badge}\x1b[0m  \x1b[38;2;148;163;184mctrl+p\x1b[0m",
+            " ".repeat(gap)
+        );
     }
     let _ = stdout.flush();
 }
@@ -1623,7 +1638,7 @@ fn render_bar(
     state: &PromptLineState,
     tick: usize,
     finalized: bool,
-    voice_badge: &str,
+    _voice_badge: &str,
     notice: Option<&str>,
     pipe_lines: Option<usize>,
 ) -> usize {
@@ -1635,11 +1650,10 @@ fn render_bar(
     let pipe_w = pipe_chip.as_deref().map(|s| s.width() + 1).unwrap_or(0);
     let prefix_plain_len = if show_chip { 9 + pipe_w } else { 2 };
 
-    let v_pill = format!(" {voice_badge} ");
     let right_plain_len = if finalized {
         model_tag.chars().count() + 2
     } else {
-        v_pill.width() + 1 + 13
+        12 // " ⏎ " + " " + " ctrl+c "
     };
     let show_right = total_cols >= prefix_plain_len + right_plain_len + 18;
     let right_reserved = if show_right { right_plain_len + 1 } else { 0 };
@@ -1718,7 +1732,7 @@ fn render_bar(
             } else {
                 let _ = write!(
                     stdout,
-                    "\x1b[38;2;244;114;182;48;2;34;37;54m{v_pill}\x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m ^p \x1b[0m \x1b[38;2;203;213;225;48;2;34;37;54m ⏎ \x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m ^c \x1b[0m"
+                    "\x1b[38;2;203;213;225;48;2;34;37;54m ⏎ \x1b[0m \x1b[38;2;148;163;184;48;2;34;37;54m ctrl+c \x1b[0m"
                 );
             }
         }

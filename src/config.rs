@@ -512,10 +512,10 @@ pub const PRESET_VOICE_HOTKEYS: &[(&str, &str)] = &[
 pub fn hotkey_badge(spec: &str) -> String {
     let s = spec.trim().to_lowercase();
     if let Some(ch) = s.strip_prefix("ctrl+") {
-        return format!("^{ch}");
+        return format!("ctrl+{ch}");
     }
     if let Some(ch) = s.strip_prefix("alt+") {
-        return format!("⌥{ch}");
+        return format!("alt+{ch}");
     }
     s
 }
@@ -541,7 +541,7 @@ pub fn format_captured_key(key: &crossterm::event::KeyEvent) -> Option<String> {
         KeyCode::Char(c) if c.is_ascii_alphabetic() => {
             let lc = c.to_ascii_lowercase();
             if key.modifiers.contains(KeyModifiers::CONTROL)
-                && !matches!(lc, 'c' | 'o' | 'e' | 'p' | 'a' | 'w')
+                && !matches!(lc, 'c' | 'o' | 'e' | 'p' | 'a' | 'w' | 't' | 'f')
             {
                 Some(format!("ctrl+{lc}"))
             } else if key.modifiers.contains(KeyModifiers::ALT) {
@@ -816,9 +816,9 @@ mod tests {
         let decoded: Config = toml::from_str(legacy).unwrap();
         assert_eq!(decoded.voice.model, VoiceModelSize::Medium);
         assert_eq!(decoded.voice.hotkey, "ctrl+u");
-        assert_eq!(hotkey_badge("ctrl+u"), "^u");
+        assert_eq!(hotkey_badge("ctrl+u"), "ctrl+u");
         assert_eq!(hotkey_display("ctrl+u"), "Ctrl+U");
-        assert_eq!(hotkey_badge("alt+v"), "⌥v");
+        assert_eq!(hotkey_badge("alt+v"), "alt+v");
         assert_eq!(hotkey_display("f2"), "F2");
 
         let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);

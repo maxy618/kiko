@@ -3038,12 +3038,12 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 if overflow {
                     active_scrollbar = Some((body_h, detail_lines.len(), body_h, start, false));
                     render_keycap_footer(
-                        &[("↑↓", "scroll"), ("esc", "list"), ("^o", "close"), ("^c", "exit")],
+                        &[("↑↓", "scroll"), ("esc", "list"), ("ctrl+o", "close"), ("ctrl+c", "exit")],
                         footer_w,
                     )
                 } else {
                     render_keycap_footer(
-                        &[("esc", "list"), ("^o", "close"), ("^c", "exit")],
+                        &[("esc", "list"), ("ctrl+o", "close"), ("ctrl+c", "exit")],
                         footer_w,
                     )
                 }
@@ -3069,12 +3069,12 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 if steps.len() > body_h {
                     active_scrollbar = Some((body_h, steps.len(), body_h, start, false));
                     render_keycap_footer(
-                        &[("↑↓", "pick"), ("⏎", "detail"), ("esc", "back"), ("^o", "close")],
+                        &[("↑↓", "pick"), ("⏎", "detail"), ("esc", "back"), ("ctrl+o", "close")],
                         footer_w,
                     )
                 } else {
                     render_keycap_footer(
-                        &[("↑↓", "pick"), ("⏎", "detail"), ("esc", "back"), ("^o", "close")],
+                        &[("↑↓", "pick"), ("⏎", "detail"), ("esc", "back"), ("ctrl+o", "close")],
                         footer_w,
                     )
                 }
@@ -3098,9 +3098,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 }
                 let mut caps = Vec::new();
                 if has_trace {
-                    caps.push(("^o", "trace"));
+                    caps.push(("ctrl+o", "trace"));
                 }
-                caps.push(("^c", "cancel"));
+                caps.push(("ctrl+c", "cancel"));
                 render_keycap_footer(&caps, footer_w)
             } else {
                 match &panel {
@@ -3290,7 +3290,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     let ok_lbl = if *current + 1 < q_total { "next" } else { "ok" };
                     if *typing_custom {
                         render_keycap_footer(
-                            &[("⏎", ok_lbl), (voice_badge.as_str(), "voice"), ("esc", "back"), ("^c", "exit")],
+                            &[("⏎", ok_lbl), (voice_badge.as_str(), "voice"), ("esc", "back"), ("ctrl+c", "exit")],
                             footer_w,
                         )
                     } else {
@@ -3298,9 +3298,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         if *current > 0 || *allow_back {
                             caps.push(("esc", "back"));
                         } else if has_trace {
-                            caps.push(("^o", if expanded { "hide" } else { "trace" }));
+                            caps.push(("ctrl+o", if expanded { "hide" } else { "trace" }));
                         }
-                        caps.push(("^c", "exit"));
+                        caps.push(("ctrl+c", "exit"));
                         render_keycap_footer(&caps, footer_w)
                     }
                 }
@@ -3543,7 +3543,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             ));
                         }
                         render_keycap_footer(
-                            &[("⏎", "send"), (voice_badge.as_str(), "voice"), ("tab", "cmd"), ("esc", "back"), ("^c", "exit")],
+                            &[("⏎", "send"), (voice_badge.as_str(), "voice"), ("tab", "cmd"), ("esc", "back"), ("ctrl+c", "exit")],
                             footer_w,
                         )
                     } else {
@@ -3589,7 +3589,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
 
                         let t_lbl = if expanded { "hide" } else { "trace" };
                         render_keycap_footer(
-                            &[("←→", "pick"), ("⏎", "ok"), ("^o", t_lbl), ("^c", "exit")],
+                            &[("←→", "pick"), ("⏎", "ok"), ("ctrl+o", t_lbl), ("ctrl+c", "exit")],
                             footer_w,
                         )
                     }
@@ -3704,7 +3704,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             ));
                         }
                         render_keycap_footer(
-                            &[("⏎", "send"), (voice_badge.as_str(), "voice"), ("esc", "back"), ("^c", "exit")],
+                            &[("⏎", "send"), (voice_badge.as_str(), "voice"), ("esc", "back"), ("ctrl+c", "exit")],
                             footer_w,
                         )
                     } else {
@@ -3735,9 +3735,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             caps.push(("↑↓", "scroll"));
                         }
                         if has_trace {
-                            caps.push(("^o", "trace"));
+                            caps.push(("ctrl+o", "trace"));
                         }
-                        caps.push(("^c", "exit"));
+                        caps.push(("ctrl+c", "exit"));
                         render_keycap_footer(&caps, footer_w)
                     }
                 }
@@ -3968,9 +3968,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     }
                     caps.push((voice_badge.as_str(), "voice"));
                     if has_trace {
-                        caps.push(("^o", if expanded { "hide" } else { "trace" }));
+                        caps.push(("ctrl+o", if expanded { "hide" } else { "trace" }));
                     }
-                    caps.push(("^c", "exit"));
+                    caps.push(("ctrl+c", "exit"));
                     render_keycap_footer(&caps, footer_w)
                 }
                 ActivePanel::TextInput {
@@ -4022,9 +4022,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         )));
                     }
                     if *allow_back {
-                        render_keycap_footer(&[("⏎", "ok"), ("esc", "back"), ("^c", "exit")], footer_w)
+                        render_keycap_footer(&[("⏎", "ok"), ("esc", "back"), ("ctrl+c", "exit")], footer_w)
                     } else {
-                        render_keycap_footer(&[("⏎", "ok"), ("^c", "exit")], footer_w)
+                        render_keycap_footer(&[("⏎", "ok"), ("ctrl+c", "exit")], footer_w)
                     }
                 }
                 ActivePanel::VoiceDictation { stage } => {
@@ -4053,7 +4053,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                     Span::styled(format!("  {detail}"), Style::default().fg(TEXT_MUTED)),
                                 ]));
                             }
-                            render_keycap_footer(&[("esc", "cancel"), ("^c", "exit")], footer_w)
+                            render_keycap_footer(&[("esc", "cancel"), ("ctrl+c", "exit")], footer_w)
                         }
                         VoiceUiStage::Recording { elapsed_secs, bars } => {
                             let dot = if (tick / 5) % 2 == 0 { "●" } else { "○" };
@@ -4086,7 +4086,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 Span::styled(format!("{spinner} "), Style::default().fg(ACCENT)),
                                 Span::styled("transcribing voice...", Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD)),
                             ]));
-                            render_keycap_footer(&[("esc", "cancel"), ("^c", "exit")], footer_w)
+                            render_keycap_footer(&[("esc", "cancel"), ("ctrl+c", "exit")], footer_w)
                         }
                         VoiceUiStage::Notice(msg) => {
                             lines.push(Line::from(vec![
@@ -4115,7 +4115,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             Style::default().fg(if status.is_some() { AMBER } else { TEXT_MUTED }),
                         )));
                     }
-                    render_keycap_footer(&[("esc", "back"), ("^c", "exit")], footer_w)
+                    render_keycap_footer(&[("esc", "back"), ("ctrl+c", "exit")], footer_w)
                 }
                 }
             };
@@ -5212,7 +5212,7 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
         used += dots_w.saturating_sub(1);
     }
 
-    let right_hint = " ^o plan ";
+    let right_hint = " ctrl+o plan ";
     let show_hint = width >= used + right_hint.width() + 20;
     let right_w = if show_hint { right_hint.width() } else { 0 };
 
@@ -5428,7 +5428,7 @@ mod tests {
         assert!(tw.contains("● ◉ ○"));
         assert!(tw.contains("▸ install discord"));
         assert!(!tw.contains("uninstall discord"));
-        assert!(tw.ends_with(" ^o plan "));
+        assert!(tw.ends_with(" ctrl+o plan "));
 
         let narrow = render_bottom_todo_strip(&make_items(&labels3, 1), 38, 0);
         let tn = line_text(&narrow);
@@ -5656,7 +5656,7 @@ mod tests {
             steps: Vec::new(),
             todos: Vec::new(),
             expanded: false,
-            voice_badge: "^u".to_string(),
+            voice_badge: "ctrl+u".to_string(),
             panel,
             poll_scroll_out: 0,
         }
@@ -6293,5 +6293,19 @@ mod tests {
         assert!(ui.trace_detail_scroll > 0);
         assert!(ui.handle_trace_scroll_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(!ui.trace_detail_open);
+    }
+
+    #[test]
+    fn test_backend_uses_clear_linux_hotkey_badges_without_mac_symbols() {
+        let mut st = make_draw_state(ActivePanel::None);
+        st.steps = sample_steps(4);
+        st.todos = sample_todos(3);
+        let (buf, _) = render_buf(&mut st, 80, 19);
+        let txt = buf_text(&buf);
+        assert!(txt.contains("ctrl+o"), "expected ctrl+o badge:\n{txt}");
+        assert!(txt.contains("ctrl+c"), "expected ctrl+c badge:\n{txt}");
+        for bad in ["^o", "^c", "^u", "^p", "⌥", "⇧⇥"] {
+            assert!(!txt.contains(bad), "unexpected legacy symbol {bad} in:\n{txt}");
+        }
     }
 }
