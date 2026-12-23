@@ -835,26 +835,30 @@ async fn read_inline_action_with_toggles(
     let mut guard = RawGuard::enable()?;
 
     let reserve_rows = |w: u16, h: u16| -> u16 {
+        let bottom_pad: u16 = if h >= 12 { 2 } else { 0 };
         if can_show_walker(show_mascot, w, h) {
-            8 // input (1) + sky/walker (4) + ground (1) + toggle grid (2)
+            8 + bottom_pad // input (1) + sky/walker (4) + ground (1) + toggle grid (2) + bottom margin
         } else {
-            3 // input (1) + toggle grid (2)
+            3 + bottom_pad // input (1) + toggle grid (2) + bottom margin
         }
     };
 
     // Query cursor position BEFORE any loop so CPR replies are clean.
     let (init_w, init_h) = term_size().unwrap_or((80, 24));
+    let init_res = reserve_rows(init_w, init_h);
     let mut origin_y = match fixed_origin_y {
-        Some(y) => y.min(init_h.saturating_sub(reserve_rows(init_w, init_h))),
+        Some(y) => y,
         None => {
             let (_, cur_y) = cursor_position().unwrap_or((0, 0));
             cur_y.saturating_sub(1)
         }
     };
-    let init_res = reserve_rows(init_w, init_h);
-    if fixed_origin_y.is_none() && origin_y + init_res > init_h {
-        let need = (origin_y + init_res).saturating_sub(init_h) as usize;
+    if origin_y.saturating_add(init_res) > init_h {
+        let need = origin_y.saturating_add(init_res).saturating_sub(init_h) as usize;
         let mut stdout = io::stdout();
+        // Move to the bottom row FIRST so every `\n` scrolls the terminal by exactly 1 line,
+        // preserving 100% of shell output above `origin_y`.
+        let _ = execute!(stdout, MoveTo(0, init_h.saturating_sub(1)));
         let _ = write!(stdout, "{}", "\n".repeat(need));
         let _ = stdout.flush();
         origin_y = init_h.saturating_sub(init_res);

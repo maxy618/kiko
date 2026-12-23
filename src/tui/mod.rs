@@ -742,11 +742,22 @@ impl KikoUi {
             Some(y) => y,
             None => crossterm::cursor::position().unwrap_or((0, 0)).1,
         };
-        if start_y.saturating_add(self.height) > rows {
-            let need = start_y.saturating_add(self.height).saturating_sub(rows) as usize;
+        let bottom_pad: u16 = if rows >= 20 && self.height + 1 < rows {
+            1
+        } else {
+            0
+        };
+        if start_y.saturating_add(self.height).saturating_add(bottom_pad) > rows {
+            let need = start_y
+                .saturating_add(self.height)
+                .saturating_add(bottom_pad)
+                .saturating_sub(rows) as usize;
+            // Move to the bottom row FIRST so every `\n` scrolls the terminal by exactly 1 line,
+            // preserving lines above `start_y` when expanding from prompt_bar to KikoUi.
+            let _ = execute!(stdout, MoveTo(0, rows.saturating_sub(1)));
             let _ = write!(stdout, "{}", "\n".repeat(need));
             let _ = stdout.flush();
-            self.anchor_y = rows.saturating_sub(self.height);
+            self.anchor_y = rows.saturating_sub(self.height + bottom_pad);
         } else {
             self.anchor_y = start_y;
         }
