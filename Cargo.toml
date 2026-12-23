@@ -1,6 +1,6 @@
 [package]
 name = "kiko"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "Small, distro-aware Linux terminal assistant"
 license = "CC-BY-NC-ND-4.0"
