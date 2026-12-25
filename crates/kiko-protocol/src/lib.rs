@@ -464,7 +464,9 @@ impl SessionStateSnapshot {
                 self.pipe_lines = *pipe_lines;
             }
             SessionEvent::SessionTitleUpdated { title, pending } => {
-                self.title = title.clone();
+                if title.is_some() {
+                    self.title = title.clone();
+                }
                 self.title_pending = *pending;
             }
             SessionEvent::MoodChanged { mood } => {
@@ -894,5 +896,39 @@ mod tests {
         assert_eq!(s["protocol_version"], PROTOCOL_VERSION);
         assert_eq!(s["transports"].as_array().unwrap().len(), 3);
         assert!(s["client_methods"].as_array().unwrap().len() >= 15);
+    }
+
+    #[test]
+    fn title_update_none_preserves_existing_title() {
+        let mut snap = SessionStateSnapshot {
+            session_id: "s1".into(),
+            profile: "assistant".into(),
+            sub_mode: "auto".into(),
+            model: "m".into(),
+            distro: "fedora".into(),
+            title: Some("keep me".into()),
+            title_pending: false,
+            pipe_lines: None,
+            mood: MoodDto::Idle,
+            steps: Vec::new(),
+            trace: Vec::new(),
+            todo_title: None,
+            todos: Vec::new(),
+            swarm_board: None,
+            turns: Vec::new(),
+            interrupted: false,
+            pending_interaction: None,
+            exit_log: None,
+            cancelled: false,
+            seq: 1,
+        };
+        snap.apply_event(
+            2,
+            &SessionEvent::SessionTitleUpdated {
+                title: None,
+                pending: false,
+            },
+        );
+        assert_eq!(snap.title.as_deref(), Some("keep me"));
     }
 }

@@ -339,6 +339,7 @@ pub async fn run_remote_session(
     distro: String,
     model: String,
     show_mascot: bool,
+    theme: UiTheme,
     voice_cfg: VoiceConfig,
     anchor_origin_y: Option<u16>,
     initial_snapshot: Option<SessionStateSnapshot>,
@@ -347,7 +348,7 @@ pub async fn run_remote_session(
         distro,
         model,
         show_mascot,
-        UiTheme::default(),
+        theme,
         anchor_origin_y,
         None,
     )
@@ -355,7 +356,9 @@ pub async fn run_remote_session(
     ui.set_voice_config(voice_cfg);
 
     let mut pending_ix: Option<(String, InteractionPrompt)> = None;
+    let mut last_seq: u64 = 0;
     if let Some(ref snap) = initial_snapshot {
+        last_seq = snap.seq;
         replay_snapshot(&mut ui, snap);
         if let Some(ref ix) = snap.pending_interaction {
             pending_ix = Some((ix.request_id.clone(), ix.prompt.clone()));
@@ -395,13 +398,17 @@ pub async fn run_remote_session(
         while let Ok(msg) = client.events_rx.try_recv() {
             if let ServerMessage::Event {
                 session_id: ev_sid,
+                seq,
                 event,
-                ..
             } = msg
             {
                 if ev_sid != session_id && !ev_sid.is_empty() {
                     continue;
                 }
+                if seq > 0 && seq <= last_seq {
+                    continue;
+                }
+                last_seq = last_seq.max(seq);
                 if let Some(cancelled) = handle_session_event(&mut ui, event, &mut pending_ix) {
                     return Ok(cancelled);
                 }
@@ -434,8 +441,9 @@ pub async fn run_remote_session(
         tokio::select! {
             maybe = client.events_rx.recv() => {
                 match maybe {
-                    Some(ServerMessage::Event { session_id: ev_sid, event, .. }) => {
-                        if ev_sid == session_id || ev_sid.is_empty() {
+                    Some(ServerMessage::Event { session_id: ev_sid, seq, event }) => {
+                        if (ev_sid == session_id || ev_sid.is_empty()) && (seq == 0 || seq > last_seq) {
+                            last_seq = last_seq.max(seq);
                             if let Some(cancelled) =
                                 handle_session_event(&mut ui, event, &mut pending_ix)
                             {

@@ -58,7 +58,90 @@ pub const MIN_MASCOT_TERMINAL_WIDTH: u16 = 62;
 pub const WIDE_MASCOT_TERMINAL_WIDTH: u16 = 92;
 const MODEL_PILL_INNER_W: usize = 16;
 const TICK_MS: u64 = 75;
-const DIVIDER_COLOR: Color = Color::Rgb(42, 46, 68);
+#[derive(Debug, Clone, Copy)]
+struct UiPalette {
+    bg: Color,
+    surface_card: Color,
+    surface_trace: Color,
+    surface_active: Color,
+    surface_keycap: Color,
+    border: Color,
+    divider: Color,
+    text_bright: Color,
+    text_main: Color,
+    text_muted: Color,
+    text_dim: Color,
+    ink_dark: Color,
+    accent: Color,
+    accent_soft: Color,
+    secondary: Color,
+    green: Color,
+    amber: Color,
+    red: Color,
+    star_hi: Color,
+    star_mid: Color,
+    star_lo: Color,
+    diff_add_bg: Color,
+    diff_del_bg: Color,
+}
+
+impl From<crate::config::ThemePalette> for UiPalette {
+    fn from(p: crate::config::ThemePalette) -> Self {
+        let c = |(r, g, b)| Color::Rgb(r, g, b);
+        Self {
+            bg: c(p.bg),
+            surface_card: c(p.surface_card),
+            surface_trace: c(p.surface_trace),
+            surface_active: c(p.surface_active),
+            surface_keycap: c(p.surface_keycap),
+            border: c(p.border),
+            divider: c(p.divider),
+            text_bright: c(p.text_bright),
+            text_main: c(p.text_main),
+            text_muted: c(p.text_muted),
+            text_dim: c(p.text_dim),
+            ink_dark: c(p.ink_dark),
+            accent: c(p.accent),
+            accent_soft: c(p.accent_soft),
+            secondary: c(p.secondary),
+            green: c(p.green),
+            amber: c(p.amber),
+            red: c(p.red),
+            star_hi: c(p.star_hi),
+            star_mid: c(p.star_mid),
+            star_lo: c(p.star_lo),
+            diff_add_bg: c(p.diff_add_bg),
+            diff_del_bg: c(p.diff_del_bg),
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_PALETTE: std::cell::Cell<UiPalette> =
+        std::cell::Cell::new(UiPalette::from(UiTheme::default().theme_palette()));
+}
+
+#[inline]
+fn set_active_theme(theme: UiTheme) {
+    ACTIVE_PALETTE.with(|cell| cell.set(UiPalette::from(theme.theme_palette())));
+}
+
+#[inline]
+fn pal() -> UiPalette {
+    ACTIVE_PALETTE.with(|cell| cell.get())
+}
+
+fn tint_bg(fg: Color) -> Color {
+    let bg = pal().bg;
+    match (bg, fg) {
+        (Color::Rgb(br, bgc, bb), Color::Rgb(fr, fg_, fb)) => Color::Rgb(
+            ((br as u16 * 82 + fr as u16 * 18) / 100) as u8,
+            ((bgc as u16 * 82 + fg_ as u16 * 18) / 100) as u8,
+            ((bb as u16 * 82 + fb as u16 * 18) / 100) as u8,
+        ),
+        _ => pal().surface_keycap,
+    }
+}
 
 pub(crate) static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) static ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -75,26 +158,7 @@ fn step_spinner_glyph(kind: StepKind, tick: usize) -> &'static str {
     }
 }
 
-// Signature pill-chip palette over calm rounded dark card
-const INK_DARK: Color = Color::Rgb(15, 23, 42);
-const DISTRO_BG: Color = Color::Rgb(56, 189, 248);
-const FRAME_BORDER: Color = Color::Rgb(58, 62, 86);
-
-const ACCENT: Color = Color::Rgb(192, 132, 252);
-const ACCENT_SOFT: Color = Color::Rgb(196, 181, 253);
-const GREEN: Color = Color::Rgb(74, 222, 128);
-const AMBER: Color = Color::Rgb(245, 158, 11);
-const RED: Color = Color::Rgb(248, 113, 113);
-
-const SURFACE_TRACE: Color = Color::Rgb(22, 24, 34);
-const SURFACE_CARD: Color = Color::Rgb(26, 28, 40);
-const SURFACE_ACTIVE: Color = Color::Rgb(45, 43, 72);
-const SURFACE_KEYCAP: Color = Color::Rgb(34, 37, 54);
-
-const TEXT_BRIGHT: Color = Color::Rgb(248, 250, 252);
-const TEXT_MAIN: Color = Color::Rgb(203, 213, 225);
-const TEXT_MUTED: Color = Color::Rgb(148, 163, 184);
-const TEXT_DIM: Color = Color::Rgb(100, 116, 139);
+// Theme colors are resolved dynamically from the active `UiTheme` via `pal()`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepStatus {
@@ -120,17 +184,18 @@ pub enum StepKind {
 
 impl StepKind {
     fn pill(self) -> (&'static str, Color, Color) {
+        let p = pal();
         match self {
-            StepKind::Think => ("think", Color::Rgb(196, 181, 253), Color::Rgb(42, 35, 64)),
-            StepKind::Check => ("check", Color::Rgb(56, 189, 248), Color::Rgb(30, 58, 76)),
-            StepKind::Search => ("web", Color::Rgb(125, 211, 252), Color::Rgb(30, 51, 70)),
-            StepKind::Fetch => ("read", Color::Rgb(103, 232, 249), Color::Rgb(24, 54, 66)),
-            StepKind::Ask => ("ask", Color::Rgb(192, 132, 252), Color::Rgb(42, 35, 64)),
-            StepKind::Run => ("run", Color::Rgb(74, 222, 128), Color::Rgb(24, 52, 42)),
-            StepKind::Edit => ("edit", Color::Rgb(251, 191, 36), Color::Rgb(58, 43, 22)),
-            StepKind::Memory => ("mem", Color::Rgb(196, 181, 253), Color::Rgb(42, 35, 64)),
-            StepKind::Todo => ("plan", Color::Rgb(196, 181, 253), Color::Rgb(42, 35, 64)),
-            StepKind::Guard => ("guard", Color::Rgb(245, 158, 11), Color::Rgb(58, 43, 22)),
+            StepKind::Think => ("think", p.accent_soft, tint_bg(p.accent_soft)),
+            StepKind::Check => ("check", p.secondary, tint_bg(p.secondary)),
+            StepKind::Search => ("web", p.secondary, tint_bg(p.secondary)),
+            StepKind::Fetch => ("read", p.secondary, tint_bg(p.secondary)),
+            StepKind::Ask => ("ask", p.accent, tint_bg(p.accent)),
+            StepKind::Run => ("run", p.green, tint_bg(p.green)),
+            StepKind::Edit => ("edit", p.amber, tint_bg(p.amber)),
+            StepKind::Memory => ("mem", p.accent_soft, tint_bg(p.accent_soft)),
+            StepKind::Todo => ("tasks", p.accent_soft, tint_bg(p.accent_soft)),
+            StepKind::Guard => ("guard", p.amber, tint_bg(p.amber)),
         }
     }
 
@@ -1624,7 +1689,7 @@ impl KikoUi {
                 let saved_picker = self.panel.clone();
                 let name = match self
                     .prompt_text_backable(
-                        "Add your model — display name".to_string(),
+                        "Add your model · display name".to_string(),
                         "name ›".to_string(),
                         String::new(),
                         false,
@@ -1642,7 +1707,7 @@ impl KikoUi {
                 };
                 let id = match self
                     .prompt_text_backable(
-                        "Add your model — API model ID".to_string(),
+                        "Add your model · API model ID".to_string(),
                         "id ›".to_string(),
                         prefill_id.clone(),
                         false,
@@ -2833,6 +2898,7 @@ struct DrawState {
 }
 
 fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMetrics {
+    set_active_theme(state.theme);
     let mut metrics = DrawMetrics::default();
     let distro = &state.distro;
     let model = &state.model;
@@ -2878,7 +2944,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
                         line1,
-                        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                        Style::default().fg(pal().amber).add_modifier(Modifier::BOLD),
                     )))
                     .alignment(ratatui::layout::Alignment::Center),
                     r1,
@@ -2886,7 +2952,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 if y2 != y1 {
                     let r2 = Rect::new(full.x, y2, full.width, 1);
                     frame.render_widget(
-                        Paragraph::new(Line::from(Span::styled(line2, Style::default().fg(TEXT_MUTED))))
+                        Paragraph::new(Line::from(Span::styled(line2, Style::default().fg(pal().text_muted))))
                             .alignment(ratatui::layout::Alignment::Center),
                         r2,
                     );
@@ -2901,7 +2967,8 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             let outer_block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(FRAME_BORDER));
+                .style(Style::default().bg(pal().bg))
+                .border_style(Style::default().fg(pal().border).bg(pal().bg));
             let inner_raw = outer_block.inner(card_rect);
             frame.render_widget(outer_block, card_rect);
 
@@ -2991,7 +3058,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 Span::styled(
                     " kiko ",
                     Style::default()
-                        .fg(INK_DARK)
+                        .fg(pal().ink_dark)
                         .bg(theme_body)
                         .add_modifier(Modifier::BOLD),
                 ),
@@ -2999,8 +3066,8 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 Span::styled(
                     format!(" {distro} "),
                     Style::default()
-                        .fg(INK_DARK)
-                        .bg(DISTRO_BG)
+                        .fg(pal().ink_dark)
+                        .bg(pal().secondary)
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
@@ -3023,9 +3090,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             if let Some(ref ptag) = state.profile_tag {
                 let p_txt = format!(" {ptag} ");
                 let (pfg, pbg) = if ptag == "coder" {
-                    (INK_DARK, theme_eye)
+                    (pal().ink_dark, theme_eye)
                 } else {
-                    (INK_DARK, theme_body)
+                    (pal().ink_dark, theme_body)
                 };
                 if header_w >= h_used + p_txt.width() + 12 {
                     h_spans.push(Span::raw(" "));
@@ -3042,8 +3109,8 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     "auto" | "build" => (theme_eye, Color::Rgb(34, 37, 54)),
                     "fast" => (Color::Rgb(103, 232, 249), Color::Rgb(24, 54, 66)),
                     "deep" | "architect" => (theme_feet, Color::Rgb(38, 42, 62)),
-                    "persist" => (AMBER, Color::Rgb(58, 43, 22)),
-                    _ => (TEXT_MUTED, SURFACE_KEYCAP),
+                    "persist" => (pal().amber, Color::Rgb(58, 43, 22)),
+                    _ => (pal().text_muted, pal().surface_keycap),
                 };
                 if header_w >= h_used + m_txt.width() + 10 {
                     h_spans.push(Span::raw(" "));
@@ -3090,15 +3157,15 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     if t_avail >= 4 {
                         let t_shown = render_scrolling_header_text(t, t_avail, tick);
                         let t_w = t_shown.width();
-                        h_spans.push(Span::styled(" › ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
-                        h_spans.push(Span::styled(t_shown, Style::default().fg(TEXT_MUTED)));
+                        h_spans.push(Span::styled(" › ", Style::default().fg(pal().accent).add_modifier(Modifier::BOLD)));
+                        h_spans.push(Span::styled(t_shown, Style::default().fg(pal().text_muted)));
                         h_used += 3 + t_w;
                     }
                 } else if scramble_title {
                     let t_avail = header_w.saturating_sub(h_used + right_reserve + 3);
                     if t_avail >= 6 {
                         let sw = t_avail.min(12);
-                        h_spans.push(Span::styled(" › ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
+                        h_spans.push(Span::styled(" › ", Style::default().fg(pal().accent).add_modifier(Modifier::BOLD)));
                         h_spans.extend(render_scramble_title(tick, seed, sw));
                         h_used += 3 + sw;
                     }
@@ -3297,15 +3364,15 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 Span::styled(
                                     q_pill,
                                     Style::default()
-                                        .fg(INK_DARK)
-                                        .bg(ACCENT)
+                                        .fg(pal().ink_dark)
+                                        .bg(pal().accent)
                                         .add_modifier(Modifier::BOLD),
                                 ),
                                 Span::raw(" "),
                                 Span::styled(
                                     first_line,
                                     Style::default()
-                                        .fg(TEXT_BRIGHT)
+                                        .fg(pal().text_bright)
                                         .add_modifier(Modifier::BOLD),
                                 ),
                             ];
@@ -3316,14 +3383,14 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                     q_spans.push(Span::raw(" ".repeat(gap)));
                                 }
                                 if let Some(d) = dots {
-                                    q_spans.push(Span::styled(d, Style::default().fg(ACCENT_SOFT)));
+                                    q_spans.push(Span::styled(d, Style::default().fg(pal().accent_soft)));
                                     q_spans.push(Span::raw(" "));
                                 }
                                 q_spans.push(Span::styled(
                                     cp,
                                     Style::default()
-                                        .fg(ACCENT_SOFT)
-                                        .bg(SURFACE_KEYCAP)
+                                        .fg(pal().accent_soft)
+                                        .bg(pal().surface_keycap)
                                         .add_modifier(Modifier::BOLD),
                                 ));
                             }
@@ -3340,7 +3407,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                     Span::styled(
                                         second,
                                         Style::default()
-                                            .fg(TEXT_BRIGHT)
+                                            .fg(pal().text_bright)
                                             .add_modifier(Modifier::BOLD),
                                     ),
                                 ]));
@@ -3351,7 +3418,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 lines.push(Line::from(Span::styled(
                                     first.clone(),
                                     Style::default()
-                                        .fg(TEXT_BRIGHT)
+                                        .fg(pal().text_bright)
                                         .add_modifier(Modifier::BOLD),
                                 )));
                             }
@@ -3364,7 +3431,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 lines.push(Line::from(Span::styled(
                                     second,
                                     Style::default()
-                                        .fg(TEXT_BRIGHT)
+                                        .fg(pal().text_bright)
                                         .add_modifier(Modifier::BOLD),
                                 )));
                             }
@@ -3414,11 +3481,11 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 lines.push(render_scrolling_input_row(
                                     custom_input,
                                     "» ",
-                                    ACCENT,
+                                    pal().accent,
                                     "type your answer...",
                                     item_w,
                                     tick,
-                                    SURFACE_ACTIVE,
+                                    pal().surface_active,
                                 ));
                             } else {
                                 lines.push(render_option_card("Other...", None, is_custom, item_w, sel_age));
@@ -3462,8 +3529,8 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         let pw = ph.width();
                         (
                             vec![
-                                Span::styled(cursor_glyph, Style::default().fg(ACCENT)),
-                                Span::styled(ph, Style::default().fg(TEXT_DIM)),
+                                Span::styled(cursor_glyph, Style::default().fg(pal().accent)),
+                                Span::styled(ph, Style::default().fg(pal().text_dim)),
                             ],
                             1 + pw,
                         )
@@ -3475,10 +3542,10 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 Span::styled(
                                     qf,
                                     Style::default()
-                                        .fg(TEXT_BRIGHT)
+                                        .fg(pal().text_bright)
                                         .add_modifier(Modifier::BOLD),
                                 ),
-                                Span::styled(cursor_glyph, Style::default().fg(ACCENT)),
+                                Span::styled(cursor_glyph, Style::default().fg(pal().accent)),
                             ],
                             qw + 1,
                         )
@@ -3488,8 +3555,8 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         Span::styled(
                             " / ",
                             Style::default()
-                                .fg(INK_DARK)
-                                .bg(DISTRO_BG)
+                                .fg(pal().ink_dark)
+                                .bg(pal().secondary)
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::raw(" "),
@@ -3501,7 +3568,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     }
                     s_spans.push(Span::styled(
                         count_pill,
-                        Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP),
+                        Style::default().fg(pal().text_muted).bg(pal().surface_keycap),
                     ));
                     lines.push(Line::from(s_spans));
 
@@ -3513,18 +3580,18 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     for row_idx in st.scroll..end {
                         let is_sel = row_idx == st.cursor;
                         if row_idx == 0 {
-                            let bg = if is_sel { SURFACE_ACTIVE } else { Color::Reset };
+                            let bg = if is_sel { pal().surface_active } else { Color::Reset };
                             let rail = if is_sel {
-                                Span::styled("▌ ", Style::default().fg(ACCENT).bg(bg))
+                                Span::styled("▌ ", Style::default().fg(pal().accent).bg(bg))
                             } else {
                                 Span::raw("  ")
                             };
                             let lbl_style = Style::default()
-                                .fg(if is_sel { ACCENT_SOFT } else { ACCENT })
+                                .fg(if is_sel { pal().accent_soft } else { pal().accent })
                                 .bg(bg)
                                 .add_modifier(Modifier::BOLD);
                             let hint_style = Style::default()
-                                .fg(if is_sel { TEXT_MUTED } else { TEXT_DIM })
+                                .fg(if is_sel { pal().text_muted } else { pal().text_dim })
                                 .bg(bg);
                             let avail = left_w.saturating_sub(2);
                             let mut spans = vec![rail];
@@ -3537,7 +3604,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                     avail,
                                     sel_age,
                                     bg,
-                                    TEXT_DIM,
+                                    pal().text_dim,
                                 ));
                                 lines.push(pad_card_line(spans, left_w, bg));
                             } else {
@@ -3587,12 +3654,12 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 } => {
                     // Confirm label mirrors the active button color (Run=green, Edit=yellow, Skip=red).
                     let action_col = if *editing {
-                        AMBER
+                        pal().amber
                     } else {
                         match *selected {
-                            0 => GREEN,
-                            1 => AMBER,
-                            _ => RED,
+                            0 => pal().green,
+                            1 => pal().amber,
+                            _ => pal().red,
                         }
                     };
                     if lines.len() < body_h {
@@ -3613,7 +3680,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 h_spans.push(Span::styled(
                                     " hw ",
                                     Style::default()
-                                        .fg(AMBER)
+                                        .fg(pal().amber)
                                         .bg(Color::Rgb(58, 43, 22))
                                         .add_modifier(Modifier::BOLD),
                                 ));
@@ -3624,7 +3691,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 h_spans.push(Span::styled(
                                     " danger ",
                                     Style::default()
-                                        .fg(RED)
+                                        .fg(pal().red)
                                         .bg(Color::Rgb(62, 26, 32))
                                         .add_modifier(Modifier::BOLD),
                                 ));
@@ -3639,13 +3706,13 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 &[(
                                     d,
                                     Style::default()
-                                        .fg(TEXT_BRIGHT)
+                                        .fg(pal().text_bright)
                                         .add_modifier(Modifier::BOLD),
                                 )],
                                 left_w.saturating_sub(used),
                                 sel_age,
                                 Color::Reset,
-                                TEXT_DIM,
+                                pal().text_dim,
                             ));
                         }
                         lines.push(Line::from(h_spans));
@@ -3653,19 +3720,19 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
 
                     // Calm gray command preview line
                     if lines.len() < body_h {
-                        let cmd_style = Style::default().fg(TEXT_MUTED).bg(SURFACE_CARD);
+                        let cmd_style = Style::default().fg(pal().text_muted).bg(pal().surface_card);
                         let mut c_spans = vec![
-                            Span::styled("▌ ", Style::default().fg(action_col).bg(SURFACE_CARD)),
-                            Span::styled("$ ", Style::default().fg(TEXT_DIM).bg(SURFACE_CARD)),
+                            Span::styled("▌ ", Style::default().fg(action_col).bg(pal().surface_card)),
+                            Span::styled("$ ", Style::default().fg(pal().text_dim).bg(pal().surface_card)),
                         ];
                         c_spans.extend(marquee_styled_spans(
                             &[(command.as_str(), cmd_style)],
                             left_w.saturating_sub(4),
                             sel_age,
-                            SURFACE_CARD,
-                            TEXT_DIM,
+                            pal().surface_card,
+                            pal().text_dim,
                         ));
-                        lines.push(pad_card_line(c_spans, left_w, SURFACE_CARD));
+                        lines.push(pad_card_line(c_spans, left_w, pal().surface_card));
                     }
 
                     // Clean breathing row between command preview and controls (no horizontal rule)
@@ -3678,11 +3745,11 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             lines.push(render_scrolling_input_row(
                                 edit_input,
                                 "» ",
-                                AMBER,
+                                pal().amber,
                                 "tell kiko what to change (tab: raw cmd)...",
                                 left_w,
                                 tick,
-                                SURFACE_ACTIVE,
+                                pal().surface_active,
                             ));
                         }
                         render_keycap_footer(
@@ -3697,16 +3764,16 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 let active = i == *selected;
                                 let style = if active {
                                     let bg = match i {
-                                        0 => GREEN,
-                                        1 => AMBER,
-                                        _ => RED,
+                                        0 => pal().green,
+                                        1 => pal().amber,
+                                        _ => pal().red,
                                     };
                                     Style::default()
-                                        .fg(INK_DARK)
+                                        .fg(pal().ink_dark)
                                         .bg(bg)
                                         .add_modifier(Modifier::BOLD)
                                 } else {
-                                    Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP)
+                                    Style::default().fg(pal().text_muted).bg(pal().surface_keycap)
                                 };
                                 spans.push(Span::styled(format!(" {label} "), style));
                                 if i < 2 {
@@ -3719,9 +3786,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         if let Some(w) = warning.as_deref().filter(|s| !s.trim().is_empty()) {
                             if lines.len() < body_h {
                                 let w_col = if *impact == ImpactLevel::Destructive {
-                                    RED
+                                    pal().red
                                 } else {
-                                    AMBER
+                                    pal().amber
                                 };
                                 lines.push(Line::from(Span::styled(
                                     fit_single_line(&format!("· {w}"), left_w),
@@ -3750,12 +3817,12 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     edit_input,
                 } => {
                     let action_col = if *editing {
-                        AMBER
+                        pal().amber
                     } else {
                         match *selected {
-                            0 => GREEN,
-                            1 => AMBER,
-                            _ => RED,
+                            0 => pal().green,
+                            1 => pal().amber,
+                            _ => pal().red,
                         }
                     };
                     if lines.len() < body_h {
@@ -3770,7 +3837,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 h_spans.push(Span::styled(
                                     " hw ",
                                     Style::default()
-                                        .fg(AMBER)
+                                        .fg(pal().amber)
                                         .bg(Color::Rgb(58, 43, 22))
                                         .add_modifier(Modifier::BOLD),
                                 ));
@@ -3781,7 +3848,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 h_spans.push(Span::styled(
                                     " danger ",
                                     Style::default()
-                                        .fg(RED)
+                                        .fg(pal().red)
                                         .bg(Color::Rgb(62, 26, 32))
                                         .add_modifier(Modifier::BOLD),
                                 ));
@@ -3797,7 +3864,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         let p_w = p_fit.width();
                         h_spans.push(Span::styled(
                             p_fit,
-                            Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
+                            Style::default().fg(pal().text_bright).add_modifier(Modifier::BOLD),
                         ));
                         let gap = left_w.saturating_sub(used + p_w + stat.width() + 1);
                         if gap >= 1 {
@@ -3805,14 +3872,14 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         }
                         h_spans.push(Span::styled(
                             stat,
-                            Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP),
+                            Style::default().fg(pal().text_muted).bg(pal().surface_keycap),
                         ));
                         lines.push(Line::from(h_spans));
                     }
                     if !description.is_empty() && lines.len() < body_h {
                         lines.push(Line::from(Span::styled(
                             fit_single_line(description, left_w),
-                            Style::default().fg(TEXT_MUTED),
+                            Style::default().fg(pal().text_muted),
                         )));
                     }
 
@@ -3839,11 +3906,11 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             lines.push(render_scrolling_input_row(
                                 edit_input,
                                 "» ",
-                                AMBER,
+                                pal().amber,
                                 "tell kiko how to adjust the edit...",
                                 left_w,
                                 tick,
-                                SURFACE_ACTIVE,
+                                pal().surface_active,
                             ));
                         }
                         render_keycap_footer(
@@ -3858,13 +3925,13 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 let active = i == *selected;
                                 let style = if active {
                                     let bg = match i {
-                                        0 => GREEN,
-                                        1 => AMBER,
-                                        _ => RED,
+                                        0 => pal().green,
+                                        1 => pal().amber,
+                                        _ => pal().red,
                                     };
-                                    Style::default().fg(INK_DARK).bg(bg).add_modifier(Modifier::BOLD)
+                                    Style::default().fg(pal().ink_dark).bg(bg).add_modifier(Modifier::BOLD)
                                 } else {
-                                    Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP)
+                                    Style::default().fg(pal().text_muted).bg(pal().surface_keycap)
                                 };
                                 spans.push(Span::styled(format!(" {label} "), style));
                                 if i < 2 {
@@ -3894,14 +3961,14 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         Span::styled(
                             " update ",
                             Style::default()
-                                .fg(INK_DARK)
-                                .bg(ACCENT)
+                                .fg(pal().ink_dark)
+                                .bg(pal().accent)
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::raw(" "),
                         Span::styled(
                             format!("v{from_version} → v{to_version}"),
-                            Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
+                            Style::default().fg(pal().text_bright).add_modifier(Modifier::BOLD),
                         ),
                     ]));
                     if lines.len() < body_h {
@@ -3912,7 +3979,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             if lines.len() < body_h {
                                 lines.push(Line::from(Span::styled(
                                     "A new kiko release is available on GitHub.",
-                                    Style::default().fg(TEXT_MAIN),
+                                    Style::default().fg(pal().text_main),
                                 )));
                             }
                             if lines.len() < body_h {
@@ -3924,10 +3991,10 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 for (i, lbl) in labels.iter().enumerate() {
                                     let active = i == *selected;
                                     let style = if active {
-                                        let bg = if i == 0 { GREEN } else { TEXT_MUTED };
-                                        Style::default().fg(INK_DARK).bg(bg).add_modifier(Modifier::BOLD)
+                                        let bg = if i == 0 { pal().green } else { pal().text_muted };
+                                        Style::default().fg(pal().ink_dark).bg(bg).add_modifier(Modifier::BOLD)
                                     } else {
-                                        Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP)
+                                        Style::default().fg(pal().text_muted).bg(pal().surface_keycap)
                                     };
                                     spans.push(Span::styled(format!(" {lbl} "), style));
                                     if i == 0 {
@@ -3942,7 +4009,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             if lines.len() < body_h {
                                 lines.push(Line::from(Span::styled(
                                     "Disable anytime in kiko settings → Auto-update",
-                                    Style::default().fg(TEXT_DIM),
+                                    Style::default().fg(pal().text_dim),
                                 )));
                             }
                             render_keycap_footer(&[("←→", "pick"), ("⏎", "ok"), ("esc", "skip")], footer_w)
@@ -3953,8 +4020,8 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             let bar = format!("{}{}", "█".repeat(filled), "░".repeat(18usize.saturating_sub(filled)));
                             if lines.len() < body_h {
                                 lines.push(Line::from(vec![
-                                    Span::styled(bar, Style::default().fg(ACCENT)),
-                                    Span::styled(format!("  {pct}%  {detail}"), Style::default().fg(TEXT_MUTED)),
+                                    Span::styled(bar, Style::default().fg(pal().accent)),
+                                    Span::styled(format!("  {pct}%  {detail}"), Style::default().fg(pal().text_muted)),
                                 ]));
                             }
                             render_keycap_footer(&[("esc", "skip")], footer_w)
@@ -3963,7 +4030,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             if lines.len() < body_h {
                                 lines.push(Line::from(Span::styled(
                                     fit_single_line(msg, left_w),
-                                    Style::default().fg(RED),
+                                    Style::default().fg(pal().red),
                                 )));
                             }
                             render_keycap_footer(&[("⏎", "continue")], footer_w)
@@ -3986,7 +4053,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         let badge_txt = format!(" {badge} ");
                         let head_wrap = wrap_words(&headline, left_w.saturating_sub(4).max(10));
                         let mut first_spans = vec![
-                            Span::styled("▌ ", Style::default().fg(RED).bg(err_bg)),
+                            Span::styled("▌ ", Style::default().fg(pal().red).bg(err_bg)),
                             Span::styled(
                                 badge_txt,
                                 Style::default()
@@ -4003,10 +4070,10 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             for hline in head_wrap.iter().take(head_cap) {
                                 lines.push(pad_card_line(
                                     vec![
-                                        Span::styled("▌ ", Style::default().fg(RED).bg(err_bg)),
+                                        Span::styled("▌ ", Style::default().fg(pal().red).bg(err_bg)),
                                         Span::styled(
                                             hline.clone(),
-                                            Style::default().fg(TEXT_BRIGHT).bg(err_bg),
+                                            Style::default().fg(pal().text_bright).bg(err_bg),
                                         ),
                                     ],
                                     left_w,
@@ -4018,7 +4085,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             first_spans.push(Span::styled(" ", Style::default().bg(err_bg)));
                             first_spans.push(Span::styled(
                                 fit_single_line(&h0, left_w.saturating_sub(16).max(6)),
-                                Style::default().fg(TEXT_BRIGHT).bg(err_bg),
+                                Style::default().fg(pal().text_bright).bg(err_bg),
                             ));
                             lines.push(pad_card_line(first_spans, left_w, err_bg));
                         }
@@ -4026,10 +4093,10 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             if lines.len() < max_summary_rows {
                                 lines.push(pad_card_line(
                                     vec![
-                                        Span::styled("▌ ", Style::default().fg(RED).bg(err_bg)),
+                                        Span::styled("▌ ", Style::default().fg(pal().red).bg(err_bg)),
                                         Span::styled(
                                             fit_single_line(&h, left_w.saturating_sub(2)),
-                                            Style::default().fg(TEXT_MUTED).bg(err_bg),
+                                            Style::default().fg(pal().text_muted).bg(err_bg),
                                         ),
                                     ],
                                     left_w,
@@ -4048,8 +4115,8 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             for (ui_idx, ul) in u_wrap.iter().take(3).enumerate() {
                                 let prefix = if ui_idx == 0 { "▌ you › " } else { "▌       " };
                                 all_lines.push(Line::from(vec![
-                                    Span::styled(prefix, Style::default().fg(ACCENT).bg(SURFACE_CARD)),
-                                    Span::styled(ul.clone(), Style::default().fg(TEXT_BRIGHT).bg(SURFACE_CARD)),
+                                    Span::styled(prefix, Style::default().fg(pal().accent).bg(pal().surface_card)),
+                                    Span::styled(ul.clone(), Style::default().fg(pal().text_bright).bg(pal().surface_card)),
                                 ]));
                             }
                             if let Some(ref ans) = turn.assistant_summary {
@@ -4058,18 +4125,18 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 } else {
                                     "✓ replied".to_string()
                                 };
-                                all_lines.push(Line::from(Span::styled(status_line, Style::default().fg(TEXT_DIM))));
+                                all_lines.push(Line::from(Span::styled(status_line, Style::default().fg(pal().text_dim))));
                                 let a_plain = strip_markdown_plain(ans);
                                 for al in wrap_words(&a_plain, wrap_w).into_iter().take(6) {
                                     all_lines.push(Line::from(vec![
                                         Span::raw("  "),
-                                        Span::styled(al, Style::default().fg(TEXT_MUTED)),
+                                        Span::styled(al, Style::default().fg(pal().text_muted)),
                                     ]));
                                 }
                             } else if turn.interrupted {
                                 all_lines.push(Line::from(Span::styled(
                                     format!("⏸ interrupted after {}s · {} steps", turn.worked_secs, turn.steps_count),
-                                    Style::default().fg(AMBER),
+                                    Style::default().fg(pal().amber),
                                 )));
                             }
                             all_lines.push(Line::default());
@@ -4082,8 +4149,8 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                     let uw = wrap_words(&last_t.user_text, wrap_w.saturating_sub(4).max(8));
                                     if let Some(first_u) = uw.first() {
                                         all_lines.push(Line::from(vec![
-                                            Span::styled("▌ you › ", Style::default().fg(ACCENT).bg(SURFACE_CARD)),
-                                            Span::styled(first_u.clone(), Style::default().fg(TEXT_BRIGHT).bg(SURFACE_CARD)),
+                                            Span::styled("▌ you › ", Style::default().fg(pal().accent).bg(pal().surface_card)),
+                                            Span::styled(first_u.clone(), Style::default().fg(pal().text_bright).bg(pal().surface_card)),
                                         ]));
                                     }
                                     if last_t.worked_secs > 0 || last_t.steps_count > 0 {
@@ -4094,7 +4161,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                         };
                                         all_lines.push(Line::from(Span::styled(
                                             st_lbl,
-                                            Style::default().fg(if last_t.interrupted { AMBER } else { TEXT_DIM }),
+                                            Style::default().fg(if last_t.interrupted { pal().amber } else { pal().text_dim }),
                                         )));
                                     }
                                 }
@@ -4102,13 +4169,13 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             for (offset, wline) in wrapped.iter().enumerate() {
                                 if offset == 0 {
                                     all_lines.push(Line::from(vec![
-                                        Span::styled("✓ ", Style::default().fg(GREEN)),
-                                        Span::styled(wline.clone(), Style::default().fg(TEXT_BRIGHT)),
+                                        Span::styled("✓ ", Style::default().fg(pal().green)),
+                                        Span::styled(wline.clone(), Style::default().fg(pal().text_bright)),
                                     ]));
                                 } else {
                                     all_lines.push(Line::from(vec![
                                         Span::raw("  "),
-                                        Span::styled(wline.clone(), Style::default().fg(TEXT_MAIN)),
+                                        Span::styled(wline.clone(), Style::default().fg(pal().text_main)),
                                     ]));
                                 }
                             }
@@ -4136,7 +4203,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             let clean_tip = tip.trim().replace('`', "");
                             lines.push(Line::from(Span::styled(
                                 fit_single_line(&format!("  › {clean_tip}"), left_w),
-                                Style::default().fg(DISTRO_BG),
+                                Style::default().fg(pal().secondary),
                             )));
                         }
                         if state.session_interrupted {
@@ -4144,13 +4211,13 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 Span::styled(
                                     " ▸ Continue ",
                                     Style::default()
-                                        .fg(INK_DARK)
-                                        .bg(AMBER)
+                                        .fg(pal().ink_dark)
+                                        .bg(pal().amber)
                                         .add_modifier(Modifier::BOLD),
                                 ),
                                 Span::styled(
                                     "  interrupted · press ctrl+r to resume",
-                                    Style::default().fg(AMBER),
+                                    Style::default().fg(pal().amber),
                                 ),
                             ]));
                         }
@@ -4168,11 +4235,11 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         lines.push(render_scrolling_input_row(
                             input,
                             "» ",
-                            if *is_error { RED } else { ACCENT },
+                            if *is_error { pal().red } else { pal().accent },
                             ph,
                             left_w,
                             tick,
-                            SURFACE_CARD,
+                            pal().surface_card,
                         ));
                     }
 
@@ -4203,7 +4270,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         lines.push(Line::from(Span::styled(
                             fit_single_line(title, left_w),
                             Style::default()
-                                .fg(TEXT_BRIGHT)
+                                .fg(pal().text_bright)
                                 .add_modifier(Modifier::BOLD),
                         )));
                     }
@@ -4225,17 +4292,17 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         lines.push(render_scrolling_input_row(
                             &shown_input,
                             &pref,
-                            ACCENT,
+                            pal().accent,
                             ph,
                             left_w,
                             tick,
-                            SURFACE_ACTIVE,
+                            pal().surface_active,
                         ));
                     }
                     if !hint.is_empty() && lines.len() < body_h {
                         lines.push(Line::from(Span::styled(
                             fit_single_line(hint, left_w),
-                            Style::default().fg(TEXT_DIM),
+                            Style::default().fg(pal().text_dim),
                         )));
                     }
                     render_keycap_footer(&[("⏎", "ok"), ("esc", "back"), ("ctrl+c", "exit")], footer_w)
@@ -4255,7 +4322,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                     Style::default().fg(Color::Rgb(255, 241, 242)).bg(rose_pill_bg).add_modifier(Modifier::BOLD),
                                 ),
                                 Span::raw(" "),
-                                Span::styled(format!("{pct}%"), Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD)),
+                                Span::styled(format!("{pct}%"), Style::default().fg(pal().text_bright).add_modifier(Modifier::BOLD)),
                             ]));
                             if lines.len() < body_h {
                                 lines.push(Line::default());
@@ -4263,7 +4330,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             if lines.len() < body_h {
                                 lines.push(Line::from(vec![
                                     Span::styled(bar, Style::default().fg(rose)),
-                                    Span::styled(format!("  {detail}"), Style::default().fg(TEXT_MUTED)),
+                                    Span::styled(format!("  {detail}"), Style::default().fg(pal().text_muted)),
                                 ]));
                             }
                             render_keycap_footer(&[("esc", "cancel"), ("ctrl+c", "exit")], footer_w)
@@ -4279,7 +4346,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                         format!(" {dot} rec {time_str} "),
                                         Style::default().fg(Color::Rgb(255, 241, 242)).bg(rose_pill_bg).add_modifier(Modifier::BOLD),
                                     ),
-                                    Span::styled(format!("  listening{dots:<3}"), Style::default().fg(TEXT_MUTED).bg(rose_bg)),
+                                    Span::styled(format!("  listening{dots:<3}"), Style::default().fg(pal().text_muted).bg(rose_bg)),
                                 ],
                                 left_w,
                                 rose_bg,
@@ -4290,14 +4357,14 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 lines.push(pad_card_line(wf_spans, left_w, rose_bg));
                             }
                             render_keycap_footer(
-                                &[("⏎", "transcribe"), ("esc", "cancel"), (voice_badge.as_str(), "cancel")],
+                                &[("⏎", "transcribe"), ("esc", "cancel")],
                                 footer_w,
                             )
                         }
                         VoiceUiStage::Transcribing => {
                             lines.push(Line::from(vec![
-                                Span::styled(format!("{spinner} "), Style::default().fg(ACCENT)),
-                                Span::styled("transcribing voice...", Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD)),
+                                Span::styled(format!("{spinner} "), Style::default().fg(pal().accent)),
+                                Span::styled("transcribing voice...", Style::default().fg(pal().text_bright).add_modifier(Modifier::BOLD)),
                             ]));
                             render_keycap_footer(&[("esc", "cancel"), ("ctrl+c", "exit")], footer_w)
                         }
@@ -4305,7 +4372,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             lines.push(Line::from(vec![
                                 Span::styled(" voice ", Style::default().fg(Color::Rgb(255, 241, 242)).bg(rose_pill_bg).add_modifier(Modifier::BOLD)),
                                 Span::raw(" "),
-                                Span::styled(fit_single_line(msg, left_w.saturating_sub(8)), Style::default().fg(TEXT_BRIGHT)),
+                                Span::styled(fit_single_line(msg, left_w.saturating_sub(8)), Style::default().fg(pal().text_bright)),
                             ]));
                             render_keycap_footer(&[("⏎", "ok")], footer_w)
                         }
@@ -4314,7 +4381,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 ActivePanel::KeyCapture { status } => {
                     lines.push(Line::from(Span::styled(
                         "Press new voice hotkey",
-                        Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
+                        Style::default().fg(pal().text_bright).add_modifier(Modifier::BOLD),
                     )));
                     if lines.len() < body_h {
                         lines.push(Line::default());
@@ -4325,7 +4392,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             .unwrap_or("Ctrl+<letter>, Alt+<letter>, or F1-F12");
                         lines.push(Line::from(Span::styled(
                             fit_single_line(msg, left_w),
-                            Style::default().fg(if status.is_some() { AMBER } else { TEXT_MUTED }),
+                            Style::default().fg(if status.is_some() { pal().amber } else { pal().text_muted }),
                         )));
                     }
                     render_keycap_footer(&[("esc", "back"), ("ctrl+c", "exit")], footer_w)
@@ -4482,7 +4549,7 @@ pub fn render_scrollbar_lines(
     let can_up = clamped > 0;
     let can_down = clamped < max_scroll;
 
-    let active_col = if err_mode { RED } else { ACCENT };
+    let active_col = if err_mode { pal().red } else { pal().accent };
     let idle_col = if err_mode {
         Color::Rgb(168, 72, 72)
     } else {
@@ -4493,14 +4560,14 @@ pub fn render_scrollbar_lines(
     } else {
         Style::default().fg(idle_col)
     };
-    let track_style = Style::default().fg(DIVIDER_COLOR);
+    let track_style = Style::default().fg(pal().divider);
     let arrow_style = |enabled: bool| {
         if !enabled {
-            Style::default().fg(DIVIDER_COLOR)
+            Style::default().fg(pal().divider)
         } else if glowing {
             Style::default().fg(active_col).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(TEXT_MUTED)
+            Style::default().fg(pal().text_muted)
         }
     };
 
@@ -4553,9 +4620,9 @@ fn render_scramble_title(tick: usize, seed: usize, width: usize) -> Vec<Span<'st
             let ch = GLYPHS[h % GLYPHS.len()];
             let dist = (i as isize - crest).abs();
             let col = match dist {
-                0 => ACCENT_SOFT,
-                1 => TEXT_MUTED,
-                _ => TEXT_DIM,
+                0 => pal().accent_soft,
+                1 => pal().text_muted,
+                _ => pal().text_dim,
             };
             Span::styled(ch.to_string(), Style::default().fg(col))
         })
@@ -4594,7 +4661,7 @@ fn render_scrolling_header_text(text: &str, max_w: usize, tick: usize) -> String
 
 /// Renders the model name inside a fixed-width pill box, continuously scrolling long names.
 fn render_scrolling_model_pill(short_model: &str, inner_w: usize, tick: usize) -> Vec<Span<'static>> {
-    let style = Style::default().fg(TEXT_MUTED).bg(SURFACE_KEYCAP);
+    let style = Style::default().fg(pal().text_muted).bg(pal().surface_keycap);
     let model_w = short_model.width();
     let content = if model_w <= inner_w {
         let pad = inner_w - model_w;
@@ -4649,11 +4716,11 @@ fn render_scrolling_input_row(
     if input.is_empty() {
         let ph = fit_single_line(placeholder, avail.saturating_sub(1));
         spans.push(Span::styled(cursor, Style::default().fg(accent).bg(bg)));
-        spans.push(Span::styled(ph, Style::default().fg(TEXT_DIM).bg(bg)));
+        spans.push(Span::styled(ph, Style::default().fg(pal().text_dim).bg(bg)));
     } else {
         let (before, after, scrolled_left) = input.visible_segments(avail);
         if scrolled_left {
-            spans.push(Span::styled("‹", Style::default().fg(TEXT_DIM).bg(bg)));
+            spans.push(Span::styled("‹", Style::default().fg(pal().text_dim).bg(bg)));
         }
         push_display_segments(&mut spans, &before, bg);
         spans.push(Span::styled(cursor, Style::default().fg(accent).bg(bg)));
@@ -4669,15 +4736,15 @@ fn push_display_segments(spans: &mut Vec<Span<'static>>, segs: &[DisplaySegment]
             DisplaySegment::Text(t) => spans.push(Span::styled(
                 t.clone(),
                 Style::default()
-                    .fg(TEXT_BRIGHT)
+                    .fg(pal().text_bright)
                     .bg(bg)
                     .add_modifier(Modifier::BOLD),
             )),
             DisplaySegment::PasteBadge(b) => spans.push(Span::styled(
                 b.clone(),
                 Style::default()
-                    .fg(ACCENT_SOFT)
-                    .bg(SURFACE_ACTIVE)
+                    .fg(pal().accent_soft)
+                    .bg(pal().surface_active)
                     .add_modifier(Modifier::BOLD),
             )),
         }
@@ -4754,14 +4821,14 @@ fn render_ambient_star_row(
         return Line::default();
     }
     let peak_color = match mood {
-        MascotMood::Working | MascotMood::Searching => Color::Rgb(110, 152, 196),
-        MascotMood::Confirm => Color::Rgb(176, 146, 98),
-        MascotMood::Success => Color::Rgb(104, 168, 132),
-        MascotMood::Error => Color::Rgb(176, 108, 118),
-        _ => Color::Rgb(138, 132, 198),
+        MascotMood::Working | MascotMood::Searching => pal().secondary,
+        MascotMood::Confirm => pal().amber,
+        MascotMood::Success => pal().green,
+        MascotMood::Error => pal().red,
+        _ => pal().star_hi,
     };
-    let rest_color = Color::Rgb(40, 44, 66);
-    let mid_color = Color::Rgb(74, 80, 114);
+    let rest_color = pal().star_lo;
+    let mid_color = pal().star_mid;
 
     // Organic SplitMix64 star scatter (never forms LCG diagonal lines), >= 10 cols apart.
     let target = (width / 13).clamp(2, 5);
@@ -4844,12 +4911,12 @@ fn render_option_card(
 ) -> Line<'static> {
     let avail = width.saturating_sub(2);
     if selected {
-        let bg = SURFACE_ACTIVE;
+        let bg = pal().surface_active;
         let label_style = Style::default()
-            .fg(TEXT_BRIGHT)
+            .fg(pal().text_bright)
             .bg(bg)
             .add_modifier(Modifier::BOLD);
-        let hint_style = Style::default().fg(ACCENT_SOFT).bg(bg);
+        let hint_style = Style::default().fg(pal().accent_soft).bg(bg);
 
         let hint_joined;
         let mut parts: Vec<(&str, Style)> = vec![(label, label_style)];
@@ -4860,12 +4927,12 @@ fn render_option_card(
             }
         }
 
-        let mut spans = vec![Span::styled("▌ ", Style::default().fg(ACCENT).bg(bg))];
-        spans.extend(marquee_styled_spans(&parts, avail, selection_age, bg, TEXT_DIM));
+        let mut spans = vec![Span::styled("▌ ", Style::default().fg(pal().accent).bg(bg))];
+        spans.extend(marquee_styled_spans(&parts, avail, selection_age, bg, pal().text_dim));
         pad_card_line(spans, width, bg)
     } else {
         // Calm gray inactive options so the bright selected row pops unmistakably
-        let label_style = Style::default().fg(TEXT_DIM);
+        let label_style = Style::default().fg(pal().text_dim);
         let hint_style = Style::default().fg(Color::Rgb(71, 85, 105));
 
         let label_fit = fit_single_line(label, avail);
@@ -4983,20 +5050,20 @@ fn render_compact_step_row(
     let bright = is_latest && !panel_is_interactive;
     let (glyph, g_col, l_col, pill_fg, pill_bg) = if bright {
         let (g, gc, lc) = match step.status {
-            StepStatus::Active => (spinner, ACCENT, TEXT_BRIGHT),
-            StepStatus::Done => ("✓", GREEN, TEXT_BRIGHT),
-            StepStatus::Warn => ("·", AMBER, TEXT_BRIGHT),
-            StepStatus::Error => ("×", RED, RED),
+            StepStatus::Active => (spinner, pal().accent, pal().text_bright),
+            StepStatus::Done => ("✓", pal().green, pal().text_bright),
+            StepStatus::Warn => ("·", pal().amber, pal().text_bright),
+            StepStatus::Error => ("×", pal().red, pal().red),
         };
-        (g, gc, lc, TEXT_MAIN, SURFACE_KEYCAP)
+        (g, gc, lc, pal().text_main, pal().surface_keycap)
     } else {
         let (g, gc) = match step.status {
-            StepStatus::Active => (spinner, TEXT_DIM),
-            StepStatus::Done => ("✓", TEXT_DIM),
-            StepStatus::Warn => ("·", TEXT_DIM),
-            StepStatus::Error => ("×", RED),
+            StepStatus::Active => (spinner, pal().text_dim),
+            StepStatus::Done => ("✓", pal().text_dim),
+            StepStatus::Warn => ("·", pal().text_dim),
+            StepStatus::Error => ("×", pal().red),
         };
-        (g, gc, TEXT_DIM, TEXT_DIM, SURFACE_TRACE)
+        (g, gc, pal().text_dim, pal().text_dim, pal().surface_trace)
     };
 
     let pill = step.detail.as_deref().filter(|d| !d.is_empty());
@@ -5014,7 +5081,7 @@ fn render_compact_step_row(
                     max_lbl,
                     tick,
                     Color::Reset,
-                    TEXT_DIM,
+                    pal().text_dim,
                 ));
             } else {
                 spans.push(Span::styled(
@@ -5039,7 +5106,7 @@ fn render_compact_step_row(
             avail,
             tick,
             Color::Reset,
-            TEXT_DIM,
+            pal().text_dim,
         ));
     } else {
         spans.push(Span::styled(
@@ -5052,11 +5119,12 @@ fn render_compact_step_row(
 }
 
 fn render_diff_line(dl: &DiffLine, width: usize) -> Line<'static> {
+    let p = pal();
     let (prefix, text, fg, bg) = match dl {
-        DiffLine::Hunk(s) => ("", s.as_str(), ACCENT_SOFT, SURFACE_TRACE),
-        DiffLine::Context(s) => ("  ", s.as_str(), TEXT_DIM, Color::Reset),
-        DiffLine::Removed(s) => ("- ", s.as_str(), Color::Rgb(254, 202, 202), Color::Rgb(56, 24, 30)),
-        DiffLine::Added(s) => ("+ ", s.as_str(), Color::Rgb(187, 247, 208), Color::Rgb(20, 48, 36)),
+        DiffLine::Hunk(s) => ("", s.as_str(), p.accent_soft, p.surface_trace),
+        DiffLine::Context(s) => ("  ", s.as_str(), p.text_dim, Color::Reset),
+        DiffLine::Removed(s) => ("- ", s.as_str(), p.red, p.diff_del_bg),
+        DiffLine::Added(s) => ("+ ", s.as_str(), p.green, p.diff_add_bg),
     };
     let body = fit_single_line(&format!("{prefix}{text}"), width);
     let spans = vec![Span::styled(body, Style::default().fg(fg).bg(bg))];
@@ -5071,10 +5139,10 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
     let mut out = Vec::new();
     let (tag, tag_fg, tag_bg) = step.kind.pill();
     let (status_txt, s_col) = match step.status {
-        StepStatus::Active => ("active", ACCENT),
-        StepStatus::Done => ("done", GREEN),
-        StepStatus::Warn => ("warn", AMBER),
-        StepStatus::Error => ("error", RED),
+        StepStatus::Active => ("active", pal().accent),
+        StepStatus::Done => ("done", pal().green),
+        StepStatus::Warn => ("warn", pal().amber),
+        StepStatus::Error => ("error", pal().red),
     };
     let mut header = vec![
         Span::styled(
@@ -5085,11 +5153,11 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
         Span::styled(status_txt, Style::default().fg(s_col).add_modifier(Modifier::BOLD)),
     ];
     if let Some(ms) = step.elapsed_ms {
-        header.push(Span::styled(format!(" · {ms}ms"), Style::default().fg(TEXT_DIM)));
+        header.push(Span::styled(format!(" · {ms}ms"), Style::default().fg(pal().text_dim)));
     }
     if let Some(ref det) = step.detail {
         if !det.trim().is_empty() {
-            header.push(Span::styled(format!(" · {det}"), Style::default().fg(TEXT_MUTED)));
+            header.push(Span::styled(format!(" · {det}"), Style::default().fg(pal().text_muted)));
         }
     }
     out.push(Line::from(header));
@@ -5099,7 +5167,7 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
     for lline in label_wrapped {
         out.push(Line::from(Span::styled(
             lline,
-            Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
+            Style::default().fg(pal().text_bright).add_modifier(Modifier::BOLD),
         )));
     }
     let has_inv = step.invocation.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -5108,8 +5176,8 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
             out.push(Line::default());
             for line in wrap_words(inv, safe_w.saturating_sub(2).max(10)) {
                 out.push(Line::from(vec![
-                    Span::styled("▌ ", Style::default().fg(ACCENT).bg(SURFACE_CARD)),
-                    Span::styled(line, Style::default().fg(TEXT_MAIN).bg(SURFACE_CARD)),
+                    Span::styled("▌ ", Style::default().fg(pal().accent).bg(pal().surface_card)),
+                    Span::styled(line, Style::default().fg(pal().text_main).bg(pal().surface_card)),
                 ]));
             }
         }
@@ -5130,9 +5198,9 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
                     } else if wl.starts_with("- ") {
                         Style::default().fg(Color::Rgb(254, 202, 202)).bg(Color::Rgb(56, 24, 30))
                     } else if wl.starts_with("@@") {
-                        Style::default().fg(ACCENT_SOFT)
+                        Style::default().fg(pal().accent_soft)
                     } else {
-                        Style::default().fg(TEXT_MAIN)
+                        Style::default().fg(pal().text_main)
                     };
                     out.push(Line::from(Span::styled(wl, style)));
                 }
@@ -5142,10 +5210,10 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
         out.push(Line::default());
         for (i, t) in todos.iter().enumerate() {
             let (g, col) = match t.status {
-                TodoStatus::Done => ("✓", GREEN),
-                TodoStatus::InProgress => ("●", ACCENT),
-                TodoStatus::Skipped => ("-", TEXT_DIM),
-                TodoStatus::Pending => ("○", TEXT_MUTED),
+                TodoStatus::Done => ("✓", pal().green),
+                TodoStatus::InProgress => ("●", pal().accent),
+                TodoStatus::Skipped => ("-", pal().text_dim),
+                TodoStatus::Pending => ("○", pal().text_muted),
             };
             for (li, wl) in wrap_words(&t.text, safe_w.saturating_sub(6).max(8)).into_iter().enumerate() {
                 let pfx = if li == 0 {
@@ -5158,9 +5226,9 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
                     Span::styled(
                         wl,
                         Style::default().fg(if t.status == TodoStatus::Done {
-                            TEXT_DIM
+                            pal().text_dim
                         } else {
-                            TEXT_BRIGHT
+                            pal().text_bright
                         }),
                     ),
                 ]));
@@ -5170,7 +5238,7 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
         out.push(Line::default());
         out.push(Line::from(Span::styled(
             "(no extra output captured)",
-            Style::default().fg(TEXT_DIM),
+            Style::default().fg(pal().text_dim),
         )));
     }
     out
@@ -5183,18 +5251,18 @@ fn render_expanded_trace_row(
     trace_age: usize,
     is_selected: bool,
 ) -> Line<'static> {
-    let row_bg = if is_selected { SURFACE_ACTIVE } else { SURFACE_TRACE };
+    let row_bg = if is_selected { pal().surface_active } else { pal().surface_trace };
     let rail = if is_selected {
-        Span::styled("▌ ", Style::default().fg(ACCENT).bg(row_bg))
+        Span::styled("▌ ", Style::default().fg(pal().accent).bg(row_bg))
     } else {
         Span::styled("  ", Style::default().bg(row_bg))
     };
     let (glyph, g_col) = if is_selected {
         match step.status {
-            StepStatus::Active => (spinner, ACCENT),
-            StepStatus::Done => ("✓", GREEN),
-            StepStatus::Warn => ("·", AMBER),
-            StepStatus::Error => ("×", RED),
+            StepStatus::Active => (spinner, pal().accent),
+            StepStatus::Done => ("✓", pal().green),
+            StepStatus::Warn => ("·", pal().amber),
+            StepStatus::Error => ("×", pal().red),
         }
     } else {
         let g = match step.status {
@@ -5204,9 +5272,9 @@ fn render_expanded_trace_row(
             StepStatus::Error => "×",
         };
         let gc = if step.status == StepStatus::Error {
-            RED
+            pal().red
         } else {
-            TEXT_DIM
+            pal().text_dim
         };
         (g, gc)
     };
@@ -5214,7 +5282,7 @@ fn render_expanded_trace_row(
         step.kind.pill()
     } else {
         let (t, _, _) = step.kind.pill();
-        (t, TEXT_DIM, SURFACE_KEYCAP)
+        (t, pal().text_dim, pal().surface_keycap)
     };
     let tag_chip = format!(" {tag} ");
     let prefix_w = 2 + 2 + tag_chip.width() + 1;
@@ -5231,10 +5299,10 @@ fn render_expanded_trace_row(
         .filter(|s| !s.trim().is_empty())
         .map(|s| format!("  {s}"));
 
-    let lbl_col = if is_selected { TEXT_BRIGHT } else { TEXT_DIM };
+    let lbl_col = if is_selected { pal().text_bright } else { pal().text_dim };
     let lbl_style = Style::default().fg(lbl_col).bg(row_bg);
     let extra_style = Style::default()
-        .fg(if is_selected { TEXT_MUTED } else { TEXT_DIM })
+        .fg(if is_selected { pal().text_muted } else { pal().text_dim })
         .bg(row_bg);
 
     let mut parts: Vec<(&str, Style)> = vec![(step.label.as_str(), lbl_style)];
@@ -5267,7 +5335,7 @@ fn render_expanded_trace_row(
         avail,
         scroll_age,
         row_bg,
-        TEXT_DIM,
+        pal().text_dim,
     ));
 
     pad_card_line(spans, width, row_bg)
@@ -5292,11 +5360,11 @@ fn render_keycap_footer(items: &[(&str, &str)], width: usize) -> Line<'static> {
         }
         spans.push(Span::styled(
             cap,
-            Style::default().fg(TEXT_MAIN).bg(SURFACE_KEYCAP),
+            Style::default().fg(pal().text_main).bg(pal().surface_keycap),
         ));
         used += cap_w;
         if with_labels {
-            spans.push(Span::styled(format!(" {desc}"), Style::default().fg(TEXT_DIM)));
+            spans.push(Span::styled(format!(" {desc}"), Style::default().fg(pal().text_dim)));
             used += desc_w;
         }
     }
@@ -5337,23 +5405,23 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
         .unwrap_or(total - 1);
     let active = &todos[active_idx];
 
-    let bar_bg = SURFACE_CARD;
-    let badge_txt = " plan ";
+    let bar_bg = pal().surface_card;
+    let badge_txt = " tasks ";
     let count_txt = format!(" {done_count}/{total} ");
 
     let mut spans: Vec<Span<'static>> = vec![
         Span::styled(
             badge_txt,
             Style::default()
-                .fg(INK_DARK)
-                .bg(ACCENT_SOFT)
+                .fg(pal().ink_dark)
+                .bg(pal().accent_soft)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             count_txt.clone(),
             Style::default()
-                .fg(TEXT_BRIGHT)
-                .bg(SURFACE_ACTIVE)
+                .fg(pal().text_bright)
+                .bg(pal().surface_active)
                 .add_modifier(Modifier::BOLD),
         ),
     ];
@@ -5363,9 +5431,9 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
     let dots_str = todos
         .iter()
         .map(|t| match t.status {
-            TodoStatus::Done => ("●", GREEN),
-            TodoStatus::InProgress => ("◉", ACCENT),
-            TodoStatus::Skipped => ("·", TEXT_DIM),
+            TodoStatus::Done => ("●", pal().green),
+            TodoStatus::InProgress => ("◉", pal().accent),
+            TodoStatus::Skipped => ("·", pal().text_dim),
             TodoStatus::Pending => ("○", Color::Rgb(78, 86, 118)),
         })
         .collect::<Vec<_>>();
@@ -5382,16 +5450,16 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
         used += dots_w.saturating_sub(1);
     }
 
-    let right_hint = " ctrl+o plan ";
+    let right_hint = " ctrl+o trace ";
     let show_hint = width >= used + right_hint.width() + 20;
     let right_w = if show_hint { right_hint.width() } else { 0 };
 
     let text_avail = width.saturating_sub(used + right_w + 4);
     if text_avail >= 4 {
         let arrow_col = match active.status {
-            TodoStatus::Done => GREEN,
-            TodoStatus::Skipped => TEXT_DIM,
-            _ => ACCENT,
+            TodoStatus::Done => pal().green,
+            TodoStatus::Skipped => pal().text_dim,
+            _ => pal().accent,
         };
         let arrow = match active.status {
             TodoStatus::Done => "✓",
@@ -5404,9 +5472,9 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
         ));
         let lbl_style = Style::default()
             .fg(if active.status == TodoStatus::Done {
-                TEXT_MUTED
+                pal().text_muted
             } else {
-                TEXT_BRIGHT
+                pal().text_bright
             })
             .bg(bar_bg)
             .add_modifier(Modifier::BOLD);
@@ -5415,7 +5483,7 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
             text_avail,
             tick,
             bar_bg,
-            TEXT_DIM,
+            pal().text_dim,
         ));
     }
 
@@ -5427,14 +5495,14 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
         }
         spans.push(Span::styled(
             right_hint,
-            Style::default().fg(TEXT_DIM).bg(bar_bg),
+            Style::default().fg(pal().text_dim).bg(bar_bg),
         ));
     }
 
     pad_card_line(spans, width, bar_bg)
 }
 
-/// Truncates any string cleanly to `max_cols` terminal display columns with `…` — never wraps.
+/// Truncates any string cleanly to `max_cols` terminal display columns with `…` (never wraps).
 pub fn fit_single_line(text: &str, max_cols: usize) -> String {
     let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if max_cols == 0 {
@@ -5483,7 +5551,7 @@ fn is_ctrl(key: &KeyEvent, ch: char) -> bool {
 }
 
 fn is_toggle_trace(key: &KeyEvent) -> bool {
-    is_ctrl(key, 'o') || is_ctrl(key, 'e')
+    is_ctrl(key, 'o')
 }
 
 /// Renders an Antigravity-inspired Swarm Board (roster + @mention public message feed).
@@ -5496,18 +5564,18 @@ fn render_swarm_board_into(
 ) {
     let title = if board.title.is_empty() { "swarm board" } else { &board.title };
     out.push(Line::from(vec![
-        Span::styled(" SWARM ", Style::default().fg(INK_DARK).bg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(" swarm ", Style::default().fg(pal().ink_dark).bg(pal().accent).add_modifier(Modifier::BOLD)),
         Span::raw(" "),
-        Span::styled(fit_single_line(title, w.saturating_sub(10)), Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD)),
+        Span::styled(fit_single_line(title, w.saturating_sub(10)), Style::default().fg(pal().text_bright).add_modifier(Modifier::BOLD)),
     ]));
     if !board.goal.is_empty() && out.len() < h {
         out.push(Line::from(Span::styled(
             fit_single_line(&format!("goal: {}", board.goal), w),
-            Style::default().fg(TEXT_MUTED),
+            Style::default().fg(pal().text_muted),
         )));
     }
     if out.len() < h {
-        out.push(Line::from(Span::styled("─".repeat(w.max(1)), Style::default().fg(DIVIDER_COLOR))));
+        out.push(Line::from(Span::styled("─".repeat(w.max(1)), Style::default().fg(pal().divider))));
     }
 
     // Roster strip (compact horizontal pills when narrow, multi-line table when spacious)
@@ -5516,31 +5584,31 @@ fn render_swarm_board_into(
         let (dot, col) = match m.state {
             WorkerState::Working => ("●", Color::Rgb(56, 189, 248)),
             WorkerState::Waiting => ("○", Color::Rgb(148, 163, 184)),
-            WorkerState::Killed => ("×", RED),
+            WorkerState::Killed => ("×", pal().red),
         };
-        roster_spans.push(Span::styled(format!(" {dot} {} ", m.name), Style::default().fg(col).bg(SURFACE_KEYCAP)));
+        roster_spans.push(Span::styled(format!(" {dot} {} ", m.name), Style::default().fg(col).bg(pal().surface_keycap)));
         roster_spans.push(Span::raw(" "));
     }
     if !roster_spans.is_empty() && out.len() < h {
         out.push(Line::from(roster_spans));
     }
     if out.len() < h {
-        out.push(Line::from(Span::styled("─".repeat(w.max(1)), Style::default().fg(DIVIDER_COLOR))));
+        out.push(Line::from(Span::styled("─".repeat(w.max(1)), Style::default().fg(pal().divider))));
     }
 
     let rem_h = h.saturating_sub(out.len());
     let mut post_lines: Vec<Line<'static>> = Vec::new();
     if board.posts.is_empty() {
-        post_lines.push(Line::from(Span::styled("no board messages yet", Style::default().fg(TEXT_DIM))));
+        post_lines.push(Line::from(Span::styled("no board messages yet", Style::default().fg(pal().text_dim))));
     } else {
         for p in &board.posts {
             post_lines.push(Line::from(vec![
-                Span::styled(format!("#{} ", p.id), Style::default().fg(TEXT_DIM)),
-                Span::styled(p.author.clone(), Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD)),
-                Span::styled(format!(" · {}", p.timestamp_hms), Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("#{} ", p.id), Style::default().fg(pal().text_dim)),
+                Span::styled(p.author.clone(), Style::default().fg(pal().accent_soft).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" · {}", p.timestamp_hms), Style::default().fg(pal().text_dim)),
             ]));
             for wl in wrap_words(&p.content, w.saturating_sub(2).max(16)) {
-                post_lines.push(Line::from(Span::styled(format!("  {wl}"), Style::default().fg(TEXT_MAIN))));
+                post_lines.push(Line::from(Span::styled(format!("  {wl}"), Style::default().fg(pal().text_main))));
             }
         }
     }
@@ -5594,9 +5662,9 @@ mod tests {
 
     #[test]
     fn marquee_pauses_then_loops_without_overflow() {
-        let st = Style::default().fg(TEXT_BRIGHT).bg(SURFACE_ACTIVE);
+        let st = Style::default().fg(pal().text_bright).bg(pal().surface_active);
         // Fits without marquee
-        let short = marquee_styled_spans(&[("Flatpak", st)], 16, 20, SURFACE_ACTIVE, TEXT_DIM);
+        let short = marquee_styled_spans(&[("Flatpak", st)], 16, 20, pal().surface_active, pal().text_dim);
         let short_txt: String = short.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(short_txt, "Flatpak");
 
@@ -5605,8 +5673,8 @@ mod tests {
             &[("Очень длинное название модели", st)],
             12,
             2,
-            SURFACE_ACTIVE,
-            TEXT_DIM,
+            pal().surface_active,
+            pal().text_dim,
         );
         let paused_txt: String = paused.iter().map(|s| s.content.as_ref()).collect();
         assert!(paused_txt.ends_with('…'));
@@ -5617,8 +5685,8 @@ mod tests {
             &[("Очень длинное название модели", st)],
             12,
             18,
-            SURFACE_ACTIVE,
-            TEXT_DIM,
+            pal().surface_active,
+            pal().text_dim,
         );
         let moved_txt: String = moved.iter().map(|s| s.content.as_ref()).collect();
         assert_ne!(moved_txt, paused_txt);
@@ -5655,11 +5723,11 @@ mod tests {
         let wide = render_bottom_todo_strip(&make_items(&labels3, 1), 82, 0);
         let tw = line_text(&wide);
         assert_eq!(line_width(&wide), 82);
-        assert!(tw.starts_with(" plan  1/3 "));
+        assert!(tw.starts_with(" tasks  1/3 "));
         assert!(tw.contains("● ◉ ○"));
         assert!(tw.contains("▸ install discord"));
         assert!(!tw.contains("uninstall discord"));
-        assert!(tw.ends_with(" ctrl+o plan "));
+        assert!(tw.ends_with(" ctrl+o trace "));
 
         let narrow = render_bottom_todo_strip(&make_items(&labels3, 1), 38, 0);
         let tn = line_text(&narrow);
@@ -5817,23 +5885,23 @@ mod tests {
         assert_eq!(top.len(), 10);
         assert_eq!(glyph(&top[0]), "▲");
         assert_eq!(glyph(&top[9]), "▼");
-        assert_eq!(fg(&top[0]), Some(DIVIDER_COLOR));
-        assert_eq!(fg(&top[9]), Some(TEXT_MUTED));
+        assert_eq!(fg(&top[0]), Some(pal().divider));
+        assert_eq!(fg(&top[9]), Some(pal().text_muted));
         assert!(top[1..9].iter().any(|l| glyph(l) == "┃"));
         assert!(top[1..9].iter().any(|l| glyph(l) == "│"));
 
         // Middle: both arrows enabled and thumb centered inside 8-row inner track
         let mid = render_scrollbar_lines(10, 30, 10, 10, false, true).unwrap();
-        assert_eq!(fg(&mid[0]), Some(ACCENT));
-        assert_eq!(fg(&mid[9]), Some(ACCENT));
+        assert_eq!(fg(&mid[0]), Some(pal().accent));
+        assert_eq!(fg(&mid[9]), Some(pal().accent));
         let thumbs: Vec<usize> = (1..9).filter(|&i| glyph(&mid[i]) == "┃").collect();
         assert!(!thumbs.is_empty());
         assert_eq!(thumbs[0], 4);
 
         // Bottom: ▲ enabled, ▼ dimmed
         let bot = render_scrollbar_lines(10, 30, 10, 20, false, false).unwrap();
-        assert_eq!(fg(&bot[0]), Some(TEXT_MUTED));
-        assert_eq!(fg(&bot[9]), Some(DIVIDER_COLOR));
+        assert_eq!(fg(&bot[0]), Some(pal().text_muted));
+        assert_eq!(fg(&bot[9]), Some(pal().divider));
     }
 
     // ------------------------------------------------------------------
@@ -5850,7 +5918,7 @@ mod tests {
             session_title: Some("system audit".to_string()),
             scramble_title: false,
             show_mascot: true,
-            theme: UiTheme::Violet,
+            theme: UiTheme::TokyoNight,
             mascot_profile: MascotProfile::Assistant,
             mood: MascotMood::Idle,
             swarm_snapshot: None,
@@ -6097,9 +6165,9 @@ mod tests {
     #[test]
     fn test_backend_confirm_label_mirrors_button_color() {
         for &(sel, expected_fg, impact) in &[
-            (0usize, GREEN, ImpactLevel::Normal),
-            (1usize, AMBER, ImpactLevel::Hardware),
-            (2usize, RED, ImpactLevel::Destructive),
+            (0usize, pal().green, ImpactLevel::Normal),
+            (1usize, pal().amber, ImpactLevel::Hardware),
+            (2usize, pal().red, ImpactLevel::Destructive),
         ] {
             let mut st = make_draw_state(ActivePanel::Confirm {
                 command: "sudo dnf install -y obsidian".into(),
@@ -6445,7 +6513,7 @@ mod tests {
             session_title: None,
             scramble_title: false,
             show_mascot: true,
-            theme: UiTheme::Violet,
+            theme: UiTheme::TokyoNight,
             mascot_profile: MascotProfile::Assistant,
             mood: MascotMood::Idle,
             swarm_board: None,
@@ -6663,7 +6731,7 @@ mod tests {
         for (w, h) in [(120, 35), (80, 24), (56, 18), (44, 14)] {
             let (sbuf, _) = render_buf(&mut st, w, h);
             let stxt = buf_text(&sbuf);
-            assert!(stxt.contains("SWARM"), "missing SWARM badge at {w}x{h}");
+            assert!(stxt.contains("swarm"), "missing swarm badge at {w}x{h}");
             assert!(stxt.contains("backend"), "missing worker name at {w}x{h}");
         }
 

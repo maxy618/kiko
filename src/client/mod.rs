@@ -76,6 +76,15 @@ pub struct KikoClient {
     pending: PendingMap,
     pub events_rx: mpsc::UnboundedReceiver<ServerMessage>,
     next_id: AtomicU64,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl Drop for KikoClient {
+    fn drop(&mut self) {
+        for h in self.tasks.drain(..) {
+            h.abort();
+        }
+    }
 }
 
 impl KikoClient {
@@ -99,7 +108,7 @@ impl KikoClient {
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Option<Value>>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        tokio::spawn(async move {
+        let w_task = tokio::spawn(async move {
             while let Some(req) = out_rx.recv().await {
                 if let Ok(mut line) = serde_json::to_string(&req) {
                     line.push('\n');
@@ -112,7 +121,7 @@ impl KikoClient {
         });
 
         let pending_bg = Arc::clone(&pending);
-        tokio::spawn(async move {
+        let r_task = tokio::spawn(async move {
             let mut line = String::new();
             loop {
                 line.clear();
@@ -134,6 +143,7 @@ impl KikoClient {
             pending,
             events_rx,
             next_id: AtomicU64::new(0),
+            tasks: vec![w_task.abort_handle(), r_task.abort_handle()],
         })
     }
 
@@ -196,7 +206,7 @@ impl KikoClient {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientRequest>();
         let (wire_tx, mut wire_rx) = mpsc::unbounded_channel::<WsClientOut>();
         let wire_tx_req = wire_tx.clone();
-        tokio::spawn(async move {
+        let b_task = tokio::spawn(async move {
             while let Some(req) = out_rx.recv().await {
                 if wire_tx_req.send(WsClientOut::Req(req)).is_err() {
                     break;
@@ -206,7 +216,7 @@ impl KikoClient {
         let (events_tx, events_rx) = mpsc::unbounded_channel::<ServerMessage>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
 
-        tokio::spawn(async move {
+        let w_task = tokio::spawn(async move {
             while let Some(frame) = wire_rx.recv().await {
                 let res = match frame {
                     WsClientOut::Req(req) => match serde_json::to_vec(&req) {
@@ -222,7 +232,7 @@ impl KikoClient {
         });
 
         let pending_bg = Arc::clone(&pending);
-        tokio::spawn(async move {
+        let r_task = tokio::spawn(async move {
             while let Ok(Some((opcode, payload))) = ws_read_frame(&mut reader).await {
                 if opcode == 0x09 {
                     let _ = wire_tx.send(WsClientOut::Pong(payload));
@@ -244,6 +254,7 @@ impl KikoClient {
             pending,
             events_rx,
             next_id: AtomicU64::new(0),
+            tasks: vec![b_task.abort_handle(), w_task.abort_handle(), r_task.abort_handle()],
         })
     }
 

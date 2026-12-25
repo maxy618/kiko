@@ -1,12 +1,12 @@
 <div align="center">
-  <img src="assets/kiko-hero.gif" alt="kiko v2.2.0" width="760" />
+  <img src="assets/kiko-hero.gif" alt="kiko v2.3.0" width="760" />
 
   <p>Linux terminal assistant, coding agent, and local client-server daemon in Rust.</p>
 
   <p>
-    <a href="https://github.com/maxy618/kiko/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/maxy618/kiko?style=flat-square&labelColor=1e2130&color=c084fc" /></a>
-    <img alt="platform" src="https://img.shields.io/badge/linux-x86__64_%C2%B7_aarch64-4ade80?style=flat-square&labelColor=1e2130" />
-    <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-CC--BY--NC--ND--4.0-94a3b8?style=flat-square&labelColor=1e2130" /></a>
+    <a href="https://github.com/maxy618/kiko/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/maxy618/kiko?style=flat-square&labelColor=1e2130&color=bb9af7" /></a>
+    <img alt="platform" src="https://img.shields.io/badge/linux-x86__64_%C2%B7_aarch64-9ece6a?style=flat-square&labelColor=1e2130" />
+    <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-CC--BY--NC--ND--4.0-787c99?style=flat-square&labelColor=1e2130" /></a>
   </p>
 
   <p>
@@ -14,24 +14,24 @@
     <a href="#install">Install</a> ·
     <a href="#profiles">Profiles</a> ·
     <a href="#commands-and-plugins">Commands &amp; Plugins</a> ·
+    <a href="#themes">Themes</a> ·
     <a href="#client-server">Client-Server</a> ·
     <a href="#cli">CLI</a> ·
-    <a href="#shortcuts">Shortcuts</a> ·
-    <a href="#architecture">Architecture</a>
+    <a href="#shortcuts">Shortcuts</a>
   </p>
 </div>
 
 ---
 
-`kiko` separates its terminal UI from a local background Rust server (`kiko-server`) over a versioned wire protocol (`kiko-protocol`). The TUI fills an alternate-screen terminal frame and restores your prior scrollback on exit with a summary and session ID. Pressing `Ctrl+C` stops the active server turn and kills child shell commands.
+`kiko` splits its terminal UI from a local background Rust daemon (`kiko-server`) over a versioned protocol (`kiko-protocol`). The TUI uses the alternate screen and restores your previous scrollback on exit, leaving a short summary and session ID behind. `Ctrl+C` stops the active server turn and terminates running child commands.
 
 | Metric | Value |
 | --- | --- |
-| Workspace crates | `kiko` (TUI + server) and `kiko-protocol` (`serde`-only DTOs) |
-| Headless build | `kiko-server` compiles with `--no-default-features` (zero `ratatui`/`crossterm`) |
-| Prompt budget | Lean base system prompt; lazy plugins load only when invoked |
+| Workspace crates | `kiko` (TUI + server) and `kiko-protocol` (`serde`-only protocol types) |
+| Headless build | `kiko-server` builds with `--no-default-features` (no `ratatui` or `crossterm`) |
+| Prompt budget | Short base system prompt; plugins load on demand when invoked |
 | Transports | Unix socket NDJSON, HTTP/1.1 REST, RFC 6455 WebSocket JSON |
-| Themes & silhouettes | 6 color themes decoupled from 5 role-specific mascot silhouettes |
+| Color schemes | 10 full editor palettes applied across the entire TUI |
 
 ## Showcase
 
@@ -40,12 +40,12 @@
     <td align="center" width="33%">
       <img src="assets/assistant-demo.gif" alt="assistant and research" width="100%" /><br />
       <b>Assistant + /research</b><br />
-      <sub>Recursive web/local research and scrollable <code>Ctrl+O</code> trace</sub>
+      <sub>Recursive web and local research with scrollable <code>Ctrl+O</code> trace</sub>
     </td>
     <td align="center" width="33%">
       <img src="assets/coder-demo.gif" alt="coder build, architect, and persist" width="100%" /><br />
       <b>Coder + persist</b><br />
-      <sub>Read-only <code>architect</code>, diff confirm, and 3-gate verification</sub>
+      <sub>Read-only <code>architect</code>, diff confirm, tests, and review check</sub>
     </td>
     <td align="center" width="33%">
       <img src="assets/swarm-demo.gif" alt="swarm multi-agent board" width="100%" /><br />
@@ -61,7 +61,7 @@
 curl -fsSL https://raw.githubusercontent.com/maxy618/kiko/main/install.sh | sh
 ```
 
-The installer copies `kiko` to `~/.local/bin`, updates your shell `PATH` (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, or `~/.profile`), and runs `kiko setup` on first install. Setup asks for your provider, API key, and model from a live searchable list, then writes `~/.config/kiko/config.toml` with mode `0600`.
+The installer places `kiko` in `~/.local/bin`, updates your shell `PATH` (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, or `~/.profile`), and runs `kiko setup` on first install. Setup asks for your provider, API key, and model from a searchable live list, then writes `~/.config/kiko/config.toml` with mode `0600`.
 
 <details>
 <summary><b>Build from source</b></summary>
@@ -70,7 +70,7 @@ The installer copies `kiko` to `~/.local/bin`, updates your shell `PATH` (`~/.ba
 cargo build --release --bin kiko
 install -m 0755 target/release/kiko ~/.local/bin/kiko
 
-# Standalone headless server (zero TUI dependencies)
+# Standalone headless server (no TUI dependencies)
 cargo build --release --no-default-features --bin kiko-server
 ```
 
@@ -93,38 +93,58 @@ Switch profiles with <kbd>Tab</kbd> and cycle modes with <kbd>Ctrl</kbd>+<kbd>G<
 | Profile | Modes | Purpose |
 | --- | --- | --- |
 | `assistant` | `auto` (default), `fast`, `deep` | Inspect Linux hosts, install packages, read logs, and run web research. In `auto`, the model picks depth on Turn 1. |
-| `coder` | `build`, `architect`, `persist` | `build` edits, builds, and tests code. `architect` is read-only for design plans and code audits. `persist` enforces a 3-gate loop (todos, build/test, diff audit) before finishing. |
+| `coder` | `build`, `architect`, `persist` | `build` edits, builds, and tests code. `architect` stays read-only for design plans and code audits. `persist` checks open tasks, runs builds and tests, and audits multi-file changes before finishing. |
 
 ## Commands and plugins
 
-Typing `/` or `@` inside the prompt bar opens an alphabetical autocomplete popup. Navigate with <kbd>↑</kbd>/<kbd>↓</kbd>, insert with <kbd>Enter</kbd> or <kbd>Tab</kbd>, and keep typing. You can combine slash commands and plugins in any order, such as `/swarm /research @pdf`.
+Type `/` or `@` inside the prompt bar to open a prefix-filtered autocomplete popup. Move with <kbd>↑</kbd>/<kbd>↓</kbd>, insert with <kbd>Enter</kbd> or <kbd>Tab</kbd>, and keep typing. You can combine slash commands and plugins in one prompt, such as `/swarm /research @pdf`.
 
-Manage installed plugins, MCP servers, UI themes, context pruning, and auto-update inside Settings (<kbd>Ctrl</kbd>+<kbd>P</kbd>).
+Manage plugins, MCP servers, color schemes, context pruning, and auto-update inside Settings (<kbd>Ctrl</kbd>+<kbd>P</kbd>).
 
 ### `/` commands
 
 | Command | Action |
 | --- | --- |
-| `/remember <text>` | Sends your note through the model so it distills a concrete rule into memory and confirms what it stored. |
-| `/research <topic>` | Runs multi-round recursive investigation across the web, Context7, GitHub, StackExchange, ArchWiki, and local files/logs. |
-| `/swarm <task>` | Spawns a coordinator and named parallel workers on a shared `@mention` board with git worktree isolation (`Ctrl+B` toggles the board). |
+| `/remember <text>` | Distills a rule from your note and the prior turn, saves it to memory, and prints what it stored. |
+| `/research <topic>` | Runs multi-round search across the web, Context7, GitHub, StackExchange, ArchWiki, and local files or logs. |
+| `/swarm <task>` | Spawns a coordinator and parallel workers on a shared `@mention` board with git worktree isolation (`Ctrl+B` opens the board). |
 
-### `@` lazy-loaded plugins
+### `@` plugins
 
 | Plugin | Scope | Action |
 | --- | --- | --- |
+| `@docs` | All | Transform CSV/JSON and generate SVG, HTML, Markdown, or matplotlib charts. |
 | `@docx` | All | Generate and edit formatted Word documents (`python-docx`). |
-| `@mcp` | All | Parse Claude/Cursor `mcpServers` JSON or TOML snippets, connect live stdio MCP servers after confirmation, and optionally save to `config.toml`. |
-| `@pdf` | All | Generate and inspect PDF files (`reportlab`, `pdftoppm`). |
+| `@mcp` | All | Parse Claude or Cursor `mcpServers` JSON or TOML, connect stdio MCP servers after confirmation, and save them to `config.toml`. |
+| `@pdf` | All | Generate and inspect PDF files (`reportlab`, `pdftoppm`, or headless Chrome). |
 | `@playtest` | Coder | Drive headless Chrome over CDP using text-only DOM refs (`[e1]`, `[e2]`), console logs, and network error capture. |
 | `@pptx` | All | Create PowerPoint slide decks (`python-pptx`). |
 | `@reviewer` | Coder | Spawn a separate read-only reviewer subagent to audit code, diffs, and runtime output. |
-| `@search` | All | Force aggressive recursive web and documentation search for the current turn. |
+| `@search` | All | Force recursive web and documentation search for the current turn. |
 | `@xlsx` | All | Build formula-backed Excel workbooks (`openpyxl`). |
+
+## Themes
+
+Pick a color scheme in Settings (<kbd>Ctrl</kbd>+<kbd>P</kbd> -> `Theme`). Each scheme sets backgrounds, borders, text, syntax accents, diff tints, starfield colors, and mascot visor colors across both the prompt bar and active session UI.
+
+| Scheme | Config value | Palette |
+| --- | --- | --- |
+| Tokyo Night (default) | `tokyo_night` | Deep indigo canvas, blue, and violet |
+| Catppuccin Mocha | `catppuccin` | Pastel mauve, lavender, and teal |
+| Dracula | `dracula` | Dark purple, pink, and cyan |
+| Monokai | `monokai` | Warm charcoal, magenta, lime, and gold |
+| Ayu Dark | `ayu_dark` | Obsidian, amber, and sky cyan |
+| Darcula | `darcula` | JetBrains charcoal, orange, and steel blue |
+| Gruvbox | `gruvbox` | Warm dark, orange, olive, and mustard |
+| Nord | `nord` | Frost slate, glacier cyan, and aurora |
+| Rosé Pine | `rose_pine` | Plum twilight, rose, gold, and foam |
+| One Dark | `one_dark` | Slate dark, blue, purple, and sage |
+
+Legacy theme names (`violet`, `cyan`, `emerald`, `amber`, `rose`, `mono`) map cleanly to the new schemes on load.
 
 ## Client-Server
 
-By default, `kiko` launches a local background daemon over `$XDG_RUNTIME_DIR/kiko/kiko.sock` (`0700` dir, `0600` socket) and speaks `kiko-protocol` NDJSON. Mobile or desktop clients connect to the same local server over loopback HTTP REST and WebSocket.
+By default, `kiko` launches a local daemon on `$XDG_RUNTIME_DIR/kiko/kiko.sock` (`0700` dir, `0600` socket) and speaks `kiko-protocol` NDJSON. Mobile or desktop clients connect to the same server over loopback HTTP REST and WebSocket.
 
 ```sh
 kiko daemon status                                # check local daemon
@@ -138,7 +158,7 @@ kiko protocol-schema                              # print versioned JSON schema
 kiko --local "explain this"                       # run in-process without daemon
 ```
 
-REST routes (`/v1/health`, `/v1/info`, `/v1/sessions`, `/v1/sessions/{id}`, `/v1/active`, `/v1/config`, `/v1/plugins`, `/v1/memory`, `/v1/protocol`) and WebSocket `/v1/ws` require a Bearer token (`Authorization: Bearer <token>` or `?token=<token>`). `--sandbox-root` enforces `workspace_jail` or `read_only` containment across file reads, writes, patches, subagents, and shell commands.
+REST routes (`/v1/health`, `/v1/info`, `/v1/sessions`, `/v1/sessions/{id}`, `/v1/active`, `/v1/config`, `/v1/plugins`, `/v1/memory`, `/v1/protocol`) and WebSocket `/v1/ws` require a Bearer token (`Authorization: Bearer <token>` or `?token=<token>`). `--sandbox-root` enforces `workspace_jail` or `read_only` containment across file reads, writes, patches, subagents, and shell commands, resolving dangling symlinks before checking containment.
 
 ## CLI
 
@@ -177,7 +197,8 @@ kiko demo                    # offline TUI preview
 | <kbd>Ctrl</kbd>+<kbd>K</kbd> | Open searchable model picker (EN and RU layouts). |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> | Cycle reasoning efforts supported by the active model. |
 | <kbd>Ctrl</kbd>+<kbd>U</kbd> | Start local voice dictation (`Enter` transcribes, `Esc` or `Ctrl+U` cancels). |
-| <kbd>Ctrl</kbd>+<kbd>P</kbd> | Open Settings (model, profile, theme, plugins & MCP, memory, DCP, auto-update). |
+| <kbd>Ctrl</kbd>+<kbd>P</kbd> | Open Settings (model, profile, theme, plugins & MCP, memory, context pruning, auto-update). |
+| <kbd>Ctrl</kbd>+<kbd>E</kbd> | Jump cursor to end of input line. |
 | <kbd>↑</kbd>/<kbd>↓</kbd>, <kbd>Enter</kbd> | Navigate and insert items in the `/` or `@` autocomplete popup. |
 
 ### Active session and resumed lobby
@@ -194,11 +215,10 @@ kiko demo                    # offline TUI preview
 
 | Component | Details |
 | --- | --- |
-| Protocol & daemon | `kiko-protocol` defines versioned requests, events, interactions, and sandbox policies with zero UI dependencies. `SessionManager` replays `SessionStateSnapshot` on attach and broadcasts live events to connected clients. |
-| Sandbox | `SandboxEnforcer` jails path reads, writes, `apply_patch` targets, subagents, and shell commands inside `--sandbox-root`, blocking `..` traversal, symlink escapes, and privileged commands. |
-| Compaction & DCP | Two-stage compaction runs automatically (>55% observation masking keeping `#N` handles, >72% structured `[Context Checkpoint]` pinning rules, todos, and modified files without splitting tool pairs). Optional Dynamic Context Pruning (`Settings -> Context pruning (DCP)`, off by default) dedupes repeated reads and purges stale errors per request while noting the KV-cache tradeoff. |
-| Distilled memory | Pure-Rust 128-dim vector index with BM25, recency decay, secret redaction, and cosine deduplication. Models store concise `RULE: <do> | AVOID: <don't>` entries in `core` (max 12 pinned) or `note`/`episodic` tiers instead of raw quotes. |
-| Themes & mascots | 6 palettes (`violet`, `cyan`, `emerald`, `amber`, `rose`, `mono`) decoupled from 5 silhouettes (`assistant`, `build`, `architect`, `research`, `swarm`). |
+| Protocol and daemon | `kiko-protocol` defines versioned requests, events, interactions, and sandbox policies without UI dependencies. `SessionManager` replays `SessionStateSnapshot` on attach and broadcasts live events with sequence deduplication. |
+| Sandbox | `SandboxEnforcer` jails path reads, writes, `apply_patch` targets, subagents, and shell commands inside `--sandbox-root`, blocking `..` traversal, symlink escapes (including dangling symlinks), and privileged commands. |
+| Compaction and pruning | Two-stage compaction runs on long sessions (>55% observation masking keeping `#N` handles, >72% structured `[Context Checkpoint]` pinning rules, todos, and modified files without splitting tool pairs). Optional context pruning (`Settings -> Context pruning`, off by default) trims duplicate reads and old errors per request. |
+| Memory | Pure-Rust 128-dim vector index with BM25, recency decay, secret redaction, and cosine deduplication. Stores concise `RULE: <do> | AVOID: <don't>` entries in `core` (max 12 pinned), `notes`, and `history` tiers. |
 | Local sessions | Saves structured turns, `interrupted` state, and full transcripts in `~/.local/state/kiko/sessions/<id>.json` (`0600`, pruned to 200). |
 | Local voice | Captures raw PipeWire PCM, applies high-pass filtering, VAD trimming, and AGC limiting, then decodes locally with `whisper-cli` and `ggml-small-q5_1.bin`. |
 
@@ -206,12 +226,12 @@ kiko demo                    # offline TUI preview
 
 | Path | Contents |
 | --- | --- |
-| `~/.config/kiko/config.toml` | Provider, model, profile, mode, effort, theme, DCP, search, voice, MCP, and update settings (`0600`). |
-| `~/.local/state/kiko/memory_v2.json` | Core rules, semantic notes, and episodic vector memory (`0600`). |
+| `~/.config/kiko/config.toml` | Provider, model, profile, mode, effort, theme, context pruning, search, voice, MCP, and update settings (`0600`). |
+| `~/.local/state/kiko/memory_v2.json` | Core rules, notes, and history vector memory (`0600`). |
 | `$XDG_RUNTIME_DIR/kiko/kiko.sock` | Local daemon Unix socket (`0600`). |
 | `~/.local/state/kiko/sessions/` | Saved local sessions (`0600`, pruned to 200). |
 | `~/.local/state/kiko/logs/` · `backups/` | Rotated session logs and atomic undo backups (`0600`). |
-| `~/.local/share/kiko/voice/` · `docvenv/` | Whisper binary/models and lazy document plugin venv. |
+| `~/.local/share/kiko/voice/` · `docvenv/` | Whisper binary/models and document plugin venv. |
 
 ## Providers
 

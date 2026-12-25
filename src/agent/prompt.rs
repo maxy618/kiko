@@ -69,8 +69,10 @@ pub fn build_system_prompt(
 
     let search_rule = if search_enabled {
         "- **Search on any uncertainty:** Whenever you are even slightly unsure about a package, API, flag, version, config, or current fact, call `web_search` immediately (web, Context7, GitHub, StackExchange, ArchWiki). For exhaustive multi-round web+local research, call `research(topic=..., questions=[...], depth=3, scope=\"both\", background=true)`."
-    } else {
+    } else if agent_profile == AgentProfile::Coder {
         "- **Web search disabled in Settings.** Use local inspection tools (`check_system`, `read_file`, `grep_search`) and tell the user if live web data is required."
+    } else {
+        "- **Web search disabled in Settings.** Use local inspection (`check_system`) and tell the user if live web data is required."
     };
 
     let memory_rule = "- **Autonomous distilled memory:** Whenever the user corrects a mistake or states a lasting preference, immediately distill a concrete rule (`RULE: <do> | AVOID: <don't>`) and call `memory_save` (`tier=\"core\"` for universal always-on rules, max 12; `tier=\"note\"` for topic/project facts in the vector vault). Never save raw vague quotes like \"don't do that\". Use `memory_forget` to remove stale facts.";
@@ -121,9 +123,14 @@ pub fn build_system_prompt(
                      Do NOT modify source files. Inspect the repository thoroughly (`list_dir`, `glob_files`, `grep_search`, `read_file`, `check_system`, `web_search`, `research`). Depending on the request, either deliver a concrete ordered file-and-line implementation plan (symbols, edge cases, verification commands) or a severity-ranked code audit (`critical` / `warning` / `nit`) citing exact `file:line`."
                 }
                 CoderSubMode::Persist => {
-                    "## Mode: CODER (persist, autonomous 3-gate loop)\n\
-                     Stay on task until every requirement is implemented, built, tested, and independently verified. Maintain `update_todo` checklist, verify after every edit batch, and run a focused diff/review audit on multi-file changes before calling `finish`."
+                    "## Mode: CODER (persist, autonomous loop)\n\
+                     Stay on task until every requirement is implemented, built, tested, and verified. Maintain `update_todo` checklist, run builds/tests after edits, and run a focused diff/review audit (or `review_work` directly) on multi-file changes before calling `finish`."
                 }
+            };
+            let tools_rule = if coder_mode == CoderSubMode::Architect {
+                "- **Read-only workspace tools:** Use `read_file`, `glob_files`, `grep_search`, `list_dir`, `check_system`, and `task_subagent`. Editing tools, mutating shell commands, and `swarm` are blocked in architect mode."
+            } else {
+                "- **Workspace tools:** Prefer `read_file`, `edit_file` (single or multi-edit `edits`), `write_file`, `apply_patch`, `glob_files`, `grep_search`, `list_dir`, and `code_exec` (python/bash/node one-turn execution)."
             };
             format!(
                 "You are kiko (coder mode), an autonomous software engineering terminal agent.\n\n\
@@ -134,7 +141,7 @@ pub fn build_system_prompt(
 - **Language:** Tool labels, `title`, todos, code, and commits in English. `finish.summary` in the user's language.\n\
 - **Title:** Set a 2-4 word English `title` on your first tool call.\n\
 {search_rule}\n\
-- **Workspace tools:** Prefer `read_file`, `edit_file` (single or multi-edit `edits`), `write_file`, `apply_patch`, `glob_files`, `grep_search`, `list_dir`, and `code_exec` (python/bash/node one-turn execution).\n\
+{tools_rule}\n\
 - **Subagents & Swarm:** Use `task_subagent` for scoped parallel investigations. When `/swarm` is active, coordinate workers on the shared board.\n\
 - **Large outputs:** Use `query_output` on `#N` (`stats`, `regex:<pat>`, `lines:A-B`, keywords).\n\
 {memory_rule}\n\
@@ -189,17 +196,32 @@ pub fn build_tools(
         },
         ToolDef {
             name: "research_batch".into(),
-            description: "Run multiple read-only checks, searches, and URL fetches in parallel.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "title": { "type": "string" },
-                    "checks": { "type": "array", "items": { "type": "object", "properties": { "command": { "type": "string" }, "label": { "type": "string" } }, "required": ["command", "label"], "additionalProperties": false } },
-                    "searches": { "type": "array", "items": { "type": "object", "properties": { "query": { "type": "string" }, "scope": { "type": "string", "enum": ["web", "context7", "packages", "flathub", "archwiki", "github", "qa", "news", "docs", "local_docs", "reddit"] }, "label": { "type": "string" } }, "required": ["query", "label"], "additionalProperties": false } },
-                    "fetches": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "label": { "type": "string" } }, "required": ["url", "label"], "additionalProperties": false } }
-                },
-                "additionalProperties": false
-            }),
+            description: if search_enabled {
+                "Run multiple read-only checks, searches, and URL fetches in parallel.".into()
+            } else {
+                "Run multiple read-only local checks in parallel.".into()
+            },
+            parameters: if search_enabled {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string" },
+                        "checks": { "type": "array", "items": { "type": "object", "properties": { "command": { "type": "string" }, "label": { "type": "string" } }, "required": ["command", "label"], "additionalProperties": false } },
+                        "searches": { "type": "array", "items": { "type": "object", "properties": { "query": { "type": "string" }, "scope": { "type": "string", "enum": ["web", "context7", "packages", "flathub", "archwiki", "github", "qa", "news", "docs", "local_docs", "reddit"] }, "label": { "type": "string" } }, "required": ["query", "label"], "additionalProperties": false } },
+                        "fetches": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "label": { "type": "string" } }, "required": ["url", "label"], "additionalProperties": false } }
+                    },
+                    "additionalProperties": false
+                })
+            } else {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string" },
+                        "checks": { "type": "array", "items": { "type": "object", "properties": { "command": { "type": "string" }, "label": { "type": "string" } }, "required": ["command", "label"], "additionalProperties": false } }
+                    },
+                    "additionalProperties": false
+                })
+            },
         },
         ToolDef {
             name: "check_system".into(),

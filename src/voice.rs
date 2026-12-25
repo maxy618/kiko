@@ -897,30 +897,38 @@ pub async fn transcribe_wav(
 }
 
 fn strip_delimited_spans(input: &str, open: char, close: char) -> String {
+    let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
-    let mut depth = 0usize;
-    for ch in input.chars() {
-        if open == close {
-            if ch == open {
-                depth = if depth == 0 { 1 } else { 0 };
-                if depth == 0 {
-                    out.push(' ');
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == open {
+            // Only strip if a matching closing delimiter exists ahead.
+            let mut j = i + 1;
+            let mut depth = 1usize;
+            while j < chars.len() {
+                if open == close {
+                    if chars[j] == close {
+                        depth = 0;
+                        break;
+                    }
+                } else if chars[j] == open {
+                    depth += 1;
+                } else if chars[j] == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
                 }
+                j += 1;
+            }
+            if depth == 0 && j < chars.len() {
+                out.push(' ');
+                i = j + 1;
                 continue;
             }
-        } else if ch == open {
-            depth += 1;
-            continue;
-        } else if ch == close && depth > 0 {
-            depth -= 1;
-            if depth == 0 {
-                out.push(' ');
-            }
-            continue;
         }
-        if depth == 0 {
-            out.push(ch);
-        }
+        out.push(chars[i]);
+        i += 1;
     }
     out
 }
@@ -1175,5 +1183,9 @@ mod tests {
         assert_eq!(empty_wav.len(), 44);
         assert_eq!(u32::from_le_bytes(empty_wav[40..44].try_into().unwrap()), 0);
         assert_eq!(clean_transcript("  [music] (applause) [BLANK_AUDIO] hello   world  "), "hello world");
+        // Unbalanced delimiters must not wipe the rest of the transcript.
+        assert_eq!(strip_delimited_spans("hello (world", '(', ')'), "hello (world");
+        assert_eq!(strip_delimited_spans("keep [this text", '[', ']'), "keep [this text");
+        assert_eq!(strip_delimited_spans("say ♪ hi", '♪', '♪'), "say ♪ hi");
     }
 }

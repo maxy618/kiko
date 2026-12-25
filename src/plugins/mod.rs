@@ -340,7 +340,7 @@ fn builtin_plugins() -> Vec<PluginDef> {
             aliases: vec!["browser".into(), "webtest".into()],
             description: "Headless Chrome CDP tester with numbered interactive DOM refs (works without vision).".into(),
             scope: PluginScope::Coder,
-            instructions: "## Skill: @playtest\nUse `browser_session(action=\"open\", url=\"...\")` to receive a structured text snapshot with console/network errors and numbered interactive refs (`[e1]`, `[e2]`). Execute batches via `act(actions=[...])` (`click_left`, `click_right`, `type`, `press_key`, `scroll`, `wait`, `eval_js`) and verify state deltas. Always `close` when done.".into(),
+            instructions: "## Skill: @playtest\nUse `browser_session(action=\"open\", url=\"...\")` to receive a structured text snapshot with console/network errors and numbered interactive refs (`[e1]`, `[e2]`). Execute batches via `browser_session(action=\"act\", actions=[...])` (`click_left`, `click_right`, `type`, `press_key`, `scroll`, `wait`, `eval_js`) and verify state deltas. Always `close` when done.".into(),
             tools: vec![playtest_tool_def()],
         },
         PluginDef {

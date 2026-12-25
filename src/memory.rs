@@ -539,13 +539,23 @@ impl MemoryStore {
         cwd: Option<&str>,
         max_results: usize,
     ) -> Vec<MemoryEntry> {
+        self.query_hybrid_tiers(query, cwd, max_results, true)
+    }
+
+    pub fn query_hybrid_tiers(
+        &mut self,
+        query: &str,
+        cwd: Option<&str>,
+        max_results: usize,
+        include_core: bool,
+    ) -> Vec<MemoryEntry> {
         let q_clean = query.trim();
         if q_clean.is_empty() || q_clean == "*" {
             let mut all: Vec<MemoryEntry> = self
-                .core
+                .notes
                 .iter()
-                .chain(self.notes.iter())
                 .chain(self.episodic.iter())
+                .chain(if include_core { self.core.iter() } else { [].iter() })
                 .cloned()
                 .collect();
             all.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at).then_with(|| b.id.cmp(&a.id)));
@@ -581,6 +591,9 @@ impl MemoryStore {
             (MemoryTier::Note, &self.notes),
             (MemoryTier::Episodic, &self.episodic),
         ] {
+            if !include_core && tier == MemoryTier::Core {
+                continue;
+            }
             for (idx, e) in list.iter().enumerate() {
                 let cos = cosine_sim(&q_vec, &e.vector).max(0.0);
                 let hay = format!("{} {}", e.topic, e.fact).to_lowercase();
@@ -707,7 +720,7 @@ impl MemoryStore {
         }
 
         let q_vec = embed_text(query, "");
-        let recalled = self.query_hybrid(query, cwd, 6);
+        let recalled = self.query_hybrid_tiers(query, cwd, 6, false);
         let mut rel_lines = Vec::new();
         for e in recalled {
             if seen_ids.contains(&e.id) || rel_lines.len() >= 3 {

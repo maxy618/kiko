@@ -3,7 +3,7 @@ members = [".", "crates/kiko-protocol"]
 
 [package]
 name = "kiko"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 description = "Small, distro-aware Linux terminal assistant with client-server architecture"
 license = "CC-BY-NC-ND-4.0"

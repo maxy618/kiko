@@ -28,5 +28,5 @@ pub const PDF_INSTRUCTIONS: &str = "\
 
 pub const DOCS_INSTRUCTIONS: &str = "\
 ## Skill: @docs (CSV, Charts, SVG, Markdown, HTML Reports)
-- Use `code_exec` (Python/Node) to transform CSV/JSON, generate SVG/HTML dashboards, or render matplotlib charts (bootstrap `matplotlib`/`pandas` in `~/.local/share/kiko/docvenv` only when needed).
+- Use `code_exec` in coder mode or `run_command` (python3) in assistant mode to transform CSV/JSON, generate SVG/HTML dashboards, or render matplotlib charts (bootstrap `matplotlib`/`pandas` in `~/.local/share/kiko/docvenv` only when needed).
 - Produce self-contained outputs and verify files exist with expected row/element counts.";

@@ -121,6 +121,13 @@ impl SwarmBoard {
                 m.workdir.display()
             ));
         }
+        let recent_start = self.posts.len().saturating_sub(8);
+        if recent_start < self.posts.len() {
+            lines.push("Recent posts:".to_string());
+            for p in &self.posts[recent_start..] {
+                lines.push(format!("#{} {}: {}", p.id, p.author, p.content));
+            }
+        }
         lines.join("\n")
     }
 
@@ -253,10 +260,17 @@ fn copy_dir_skip_heavy(src: &Path, dst: &Path, depth: usize) {
         }
         let sp = ent.path();
         let dp = dst.join(&name);
-        if sp.is_dir() {
+        let ft = match ent.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             let _ = std::fs::create_dir_all(&dp);
             copy_dir_skip_heavy(&sp, &dp, depth + 1);
-        } else if ent.metadata().map(|m| m.len() <= 2_000_000).unwrap_or(false) {
+        } else if ft.is_file() && ent.metadata().map(|m| m.len() <= 2_000_000).unwrap_or(false) {
             let _ = std::fs::copy(&sp, &dp);
         }
     }
@@ -293,6 +307,7 @@ pub struct SwarmRuntime {
     sandbox: SandboxEnforcer,
     workers: HashMap<String, JoinHandle<()>>,
     histories: Arc<Mutex<HashMap<String, Vec<Message>>>>,
+    coordinator_last_seen: usize,
 }
 
 impl Drop for SwarmRuntime {
@@ -307,7 +322,7 @@ impl Drop for SwarmRuntime {
             .unwrap_or_default();
         for m in members {
             if m.workspace != SwarmWorkspace::Inherit {
-                cleanup_workspace(&self.repo_root, &m.workdir, m.is_worktree, m.branch.as_deref(), false);
+                cleanup_workspace(&self.repo_root, &m.workdir, m.is_worktree, m.branch.as_deref(), !m.is_worktree);
             }
         }
     }
@@ -335,7 +350,37 @@ impl SwarmRuntime {
             sandbox,
             workers: HashMap::new(),
             histories: Arc::new(Mutex::new(HashMap::new())),
+            coordinator_last_seen: 0,
         }
+    }
+
+    fn status_with_unread(&mut self) -> String {
+        let mut out = self
+            .board
+            .lock()
+            .map(|b| b.format_status())
+            .unwrap_or_default();
+        let unread = self.drain_coordinator_unread();
+        if !unread.is_empty() {
+            out.push_str("\n\nUnread for coordinator:");
+            for p in unread {
+                out.push_str(&format!("\n- #{} {}: {}", p.id, p.author, p.content));
+            }
+        }
+        out
+    }
+
+    pub fn drain_coordinator_unread(&mut self) -> Vec<BoardPost> {
+        let last = self.coordinator_last_seen;
+        let posts = self
+            .board
+            .lock()
+            .map(|b| b.unread_for("coordinator", last))
+            .unwrap_or_default();
+        if let Some(max_id) = posts.iter().map(|p| p.id).max() {
+            self.coordinator_last_seen = max_id;
+        }
+        posts
     }
 
     pub fn post_board(&self, author: &str, message: &str) -> String {
@@ -356,11 +401,7 @@ impl SwarmRuntime {
     pub fn handle_tool(&mut self, args: &Value, parent_history: &[Message]) -> Result<String> {
         let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
         match action {
-            "status" => Ok(self
-                .board
-                .lock()
-                .map(|b| b.format_status())
-                .unwrap_or_default()),
+            "status" => Ok(self.status_with_unread()),
             "models" => Ok(format!(
                 "Default model: {} (provider: {}). Pass any provider model id in `model`.",
                 self.base_cfg.model,
@@ -484,7 +525,7 @@ impl SwarmRuntime {
             let (workdir, branch, is_wt) =
                 create_isolated_workspace(&self.session_id, &self.repo_root, &name, ws);
 
-            let initial_hist = if let Some(fk) = fork {
+            let mut initial_hist = if let Some(fk) = fork {
                 if fk == "coordinator" {
                     parent_history.to_vec()
                 } else {
@@ -497,6 +538,12 @@ impl SwarmRuntime {
             } else {
                 Vec::new()
             };
+            while initial_hist
+                .last()
+                .is_some_and(|m| m.role == crate::llm::Role::Assistant && !m.tool_calls.is_empty())
+            {
+                initial_hist.pop();
+            }
             if let Ok(mut hs) = self.histories.lock() {
                 hs.insert(name.clone(), initial_hist);
             }
@@ -504,6 +551,7 @@ impl SwarmRuntime {
             let start_post = {
                 let mut b = self.board.lock().map_err(|_| anyhow!("Board lock failed"))?;
                 let last_id = b.posts.len();
+                b.members.retain(|m| !(m.name == name && m.state == WorkerState::Killed));
                 b.members.push(SwarmMember {
                     name: name.clone(),
                     model: model.clone(),
@@ -707,18 +755,26 @@ async fn run_worker_loop(
                 let out = match tc.name.as_str() {
                     "read_file" => {
                         let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        let s = tc.arguments.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
-                        let e = tc.arguments.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
-                        coder_tools::read_file_lines(&cwd, p, s, e)
-                            .map(|(t, _)| t.chars().take(3500).collect())
-                            .unwrap_or_else(|err| format!("Error: {err}"))
+                        if let Err(err) = sandbox.resolve_path(Path::new(&cwd), p, false) {
+                            format!("Blocked: {err}")
+                        } else {
+                            let s = tc.arguments.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                            let e = tc.arguments.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                            coder_tools::read_file_lines(&cwd, p, s, e)
+                                .map(|(t, _)| t.chars().take(3500).collect())
+                                .unwrap_or_else(|err| format!("Error: {err}"))
+                        }
                     }
                     "write_file" => {
                         let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                        let c = tc.arguments.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                        coder_tools::write_file_atomic(&cwd, p, c, &format!("swarm:{name}"))
-                            .map(|(m, _, _)| m)
-                            .unwrap_or_else(|err| format!("Error: {err}"))
+                        if let Err(err) = sandbox.resolve_path(Path::new(&cwd), p, true) {
+                            format!("Blocked: {err}")
+                        } else {
+                            let c = tc.arguments.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                            coder_tools::write_file_atomic(&cwd, p, c, &format!("swarm:{name}"))
+                                .map(|(m, _, _)| m)
+                                .unwrap_or_else(|err| format!("Error: {err}"))
+                        }
                     }
                     "grep_search" => {
                         let pat = tc.arguments.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
@@ -814,5 +870,16 @@ mod tests {
         cleanup_workspace(&dir, &wt_dir, is_wt, br.as_deref(), true);
         assert!(!wt_dir.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_drains_unread_and_status_includes_recent_posts() {
+        let mut board = SwarmBoard::default();
+        board.post("worker1", "@coordinator finished auth split");
+        let status = board.format_status();
+        assert!(status.contains("finished auth split"));
+        let unread = board.unread_for("coordinator", 0);
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].author, "worker1");
     }
 }

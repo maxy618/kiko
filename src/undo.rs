@@ -367,8 +367,15 @@ pub fn write_file_with_backup(
         std::process::id(),
         ID_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
     fs::write(&tmp, content).with_context(|| format!("Failed writing `{}`", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("Failed moving temp file to `{}`", path.display()))?;
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&tmp, perms);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("Failed moving temp file to `{}`", path.display()));
+    }
 
     let entry = UndoEntry {
         id,
@@ -389,6 +396,44 @@ pub fn write_file_with_backup(
 
     let changed = old_bytes != content.as_bytes();
     Ok((entry, added.max(usize::from(changed)), removed))
+}
+
+/// Removes a file after saving a raw-byte undo backup so `kiko undo` can restore it.
+pub fn remove_file_with_backup(path: &Path, description: &str) -> Result<UndoEntry> {
+    let store_dir = backups_dir();
+    fs::create_dir_all(&store_dir)?;
+    let old_bytes = fs::read(path).with_context(|| format!("Failed reading `{}`", path.display()))?;
+    let removed = String::from_utf8_lossy(&old_bytes).lines().count();
+    let ts = now_unix();
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = format!("{ts}_{}_{seq}", std::process::id());
+    let fname = format!("{id}.bak");
+    let bak_path = store_dir.join(&fname);
+    fs::write(&bak_path, &old_bytes)
+        .with_context(|| format!("Failed writing backup for `{}`", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&bak_path, fs::Permissions::from_mode(0o600));
+    }
+    fs::remove_file(path).with_context(|| format!("Failed removing `{}`", path.display()))?;
+    let entry = UndoEntry {
+        id,
+        timestamp_unix: ts,
+        timestamp_local: format_timestamp_local(ts),
+        path: path.to_string_lossy().to_string(),
+        description: description.trim().to_string(),
+        backup_file: Some(fname),
+        existed_before: true,
+        needs_sudo: false,
+        added: 0,
+        removed,
+        restored: false,
+    };
+    let mut journal = load_journal_from(&store_dir);
+    journal.push(entry.clone());
+    save_journal_to(&store_dir, &mut journal)?;
+    Ok(entry)
 }
 
 pub fn apply_file_edit(
@@ -495,13 +540,13 @@ pub fn restore_entry_from(store_dir: &Path, id: &str) -> Result<String> {
             return Err(anyhow!("Backup snapshot missing for `{}`.", entry.path));
         };
         let bak_path = store_dir.join(fname);
-        let orig = fs::read_to_string(&bak_path)
+        let orig_bytes = fs::read(&bak_path)
             .with_context(|| format!("Failed reading backup `{}`", bak_path.display()))?;
-        write_file_maybe_sudo(target, &orig, entry.needs_sudo)?;
+        write_file_maybe_sudo_bytes(target, &orig_bytes, entry.needs_sudo)?;
     } else if target.exists() {
         if entry.needs_sudo {
             let status = Command::new("sudo")
-                .args(["rm", "-f", &entry.path])
+                .args(["rm", "-f", "--", &entry.path])
                 .status()
                 .context("Failed executing sudo rm")?;
             if !status.success() {
@@ -519,33 +564,53 @@ pub fn restore_entry_from(store_dir: &Path, id: &str) -> Result<String> {
 }
 
 fn write_file_maybe_sudo(path: &Path, content: &str, needs_sudo: bool) -> Result<()> {
+    write_file_maybe_sudo_bytes(path, content.as_bytes(), needs_sudo)
+}
+
+fn write_file_maybe_sudo_bytes(path: &Path, content: &[u8], needs_sudo: bool) -> Result<()> {
     if !needs_sudo {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
         }
-        let tmp = path.with_extension(format!(
-            "{}.kiko_tmp_{}",
-            path.extension().and_then(|e| e.to_str()).unwrap_or("tmp"),
-            std::process::id()
+        let tmp = path.with_file_name(format!(
+            ".kiko_tmp_{}_{}",
+            std::process::id(),
+            ID_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        // Preserve existing permissions if file already exists
         let perms = fs::metadata(path).ok().map(|m| m.permissions());
-        if fs::write(&tmp, content).is_ok() {
-            if let Some(p) = perms {
-                let _ = fs::set_permissions(&tmp, p);
-            }
-            fs::rename(&tmp, path)
-                .with_context(|| format!("Failed replacing `{}`", path.display()))?;
-            return Ok(());
+        fs::write(&tmp, content)
+            .with_context(|| format!("Failed writing temp file `{}`", tmp.display()))?;
+        if let Some(p) = perms {
+            let _ = fs::set_permissions(&tmp, p);
         }
-        let _ = fs::remove_file(&tmp);
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("Failed replacing `{}`", path.display()));
+        }
+        return Ok(());
     }
 
-    // Write to user temp file and install with sudo without clobbering existing owner/mode.
-    let stage = std::env::temp_dir().join(format!("kiko_edit_{}.tmp", std::process::id()));
+    // Stage in a private 0o700 dir with a 0o600 temp file before installing with sudo.
+    let stage_dir = backups_dir().join("stage");
+    fs::create_dir_all(&stage_dir).context("Failed creating private staging dir")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700));
+    }
+    let stage = stage_dir.join(format!(
+        "edit_{}_{}.tmp",
+        std::process::id(),
+        ID_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::write(&stage, content).context("Failed writing staging temp file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o600));
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             let _ = Command::new("sudo")
@@ -699,6 +764,29 @@ mod tests {
 
         // Restore nonexistent id errors cleanly
         assert!(restore_entry_from(&store, "nonexistent_id").is_err());
+        // Raw non-UTF-8 bytes round-trip through restore_entry_from without crashing.
+        let bin_path = dir.join("blob.bin");
+        let bak_name = "bin_test.bak".to_string();
+        let raw_bytes: Vec<u8> = vec![0xff, 0xfe, 0x00, 0x80, 0x42];
+        fs::write(store.join(&bak_name), &raw_bytes).unwrap();
+        fs::write(&bin_path, b"corrupted").unwrap();
+        let mut journal = load_journal_from(&store);
+        journal.push(UndoEntry {
+            id: "bin_test".into(),
+            timestamp_unix: 1,
+            timestamp_local: "1970-01-01 00:00".into(),
+            path: bin_path.to_string_lossy().to_string(),
+            description: "bin test".into(),
+            backup_file: Some(bak_name),
+            existed_before: true,
+            needs_sudo: false,
+            added: 1,
+            removed: 1,
+            restored: false,
+        });
+        save_journal_to(&store, &mut journal).unwrap();
+        restore_entry_from(&store, "bin_test").unwrap();
+        assert_eq!(fs::read(&bin_path).unwrap(), raw_bytes);
         let _ = fs::remove_dir_all(&dir);
     }
 }

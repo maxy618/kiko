@@ -20,7 +20,7 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
-    /// One-shot query (skips the interactive in-place prompt bar)
+    /// One-shot query (skips the interactive prompt bar)
     #[arg(short, long, hide = true)]
     query: Option<String>,
 
@@ -151,15 +151,15 @@ enum Commands {
     Sessions,
     /// Check GitHub releases and update kiko to the latest version
     Update,
-    /// Run offline interactive demo showcasing the TUI, animated mascot, and shimmering verbs
+    /// Run offline interactive demo showcasing the TUI and animated mascot
     Demo {
-        /// Also demonstrate the in-place same-line query prompt bar
+        /// Also demonstrate the interactive query prompt bar
         #[arg(long)]
         prompt: bool,
-        /// Include an extra thinking animation pause to showcase shimmering verbs
+        /// Include an extra thinking animation pause
         #[arg(long)]
         showcase: bool,
-        /// Demonstrate complex planning mode with a 5-step Todo focus bar
+        /// Demonstrate task mode with a 5-step progress bar
         #[arg(long)]
         complex: bool,
     },
@@ -265,6 +265,7 @@ async fn main() -> Result<()> {
                 profile.short_distro(),
                 cfg.model.clone(),
                 cfg.ui.show_mascot && !cli.no_mascot,
+                cfg.ui.theme,
                 cfg.voice.clone(),
                 None,
                 Some(snap),
@@ -345,7 +346,7 @@ async fn main() -> Result<()> {
             );
             let mem = memory::MemoryStore::load();
             println!(
-                "Memory     : {} core, {} semantic, {} episodic",
+                "Memory     : {} core, {} notes, {} history",
                 mem.core.len(),
                 mem.notes.len(),
                 mem.episodic.len()
@@ -371,7 +372,7 @@ async fn main() -> Result<()> {
                     println!("Effort   : {}", cfg.reasoning_effort.display_name());
                     println!("Search   : {} ({})", cfg.search.provider.display_name(), if cfg.search.enabled { "auto on" } else { "off" });
                     println!("Updates  : {}", if cfg.auto_check_updates { "auto-check on" } else { "off" });
-                    println!("Memory   : {} core, {} semantic, {} episodic", mem.core.len(), mem.notes.len(), mem.episodic.len());
+                    println!("Memory   : {} core, {} notes, {} history", mem.core.len(), mem.notes.len(), mem.episodic.len());
                     println!("MCP      : {} server(s)", cfg.mcp_servers.len());
                     println!("Base URL : {}", cfg.effective_base_url());
                     println!("API Key  : {}", cfg.masked_key());
@@ -382,6 +383,7 @@ async fn main() -> Result<()> {
                         cfg.voice.language,
                         config::hotkey_display(&cfg.voice.hotkey)
                     );
+                    println!("Theme    : {}", cfg.ui.theme.display_name());
                     println!("Mascot   : {}", if cfg.ui.show_mascot { "on" } else { "off" });
                 }
                 None => {
@@ -594,6 +596,7 @@ async fn main() -> Result<()> {
                     profile.short_distro(),
                     cfg.model.clone(),
                     cfg.ui.show_mascot,
+                    cfg.ui.theme,
                     cfg.voice.clone(),
                     anchor_origin_y,
                     None,
@@ -650,7 +653,7 @@ fn apply_cli_overrides(
             cfg.assistant_depth = parsed;
         } else {
             return Err(anyhow::anyhow!(
-                "Invalid --mode value `{md}`. Use: auto, fast, deep, build, architect."
+                "Invalid --mode value `{md}`. Use: auto, fast, deep, build, architect, persist."
             ));
         }
     }

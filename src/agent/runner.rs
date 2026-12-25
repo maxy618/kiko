@@ -665,6 +665,7 @@ pub async fn run_agent_on_sink<S: SessionSink>(
     apply_directive_notes(&directives, &mut initial_user_msg);
 
     let mut messages = saved_session.messages.clone();
+    repair_orphan_tool_calls(&mut messages);
     // Avoid stacking consecutive user messages when resuming an interrupted session.
     if messages.last().is_some_and(|m| m.role == crate::llm::Role::User) {
         messages.push(Message::assistant("[previous turn interrupted by user]".to_string(), Vec::new()));
@@ -815,6 +816,11 @@ pub async fn run_agent_on_sink<S: SessionSink>(
                         saved_session.turns = chat_turns.clone();
                         saved_session.interrupted = false;
                         ui.set_chat_history(chat_turns.clone(), false);
+                        rt.verify_nudged = false;
+                        rt.persist_reviewed = false;
+                        rt.persist_todo_nudged = false;
+                        rt.edits_since_verify = false;
+                        rt.last_todos.clear();
                         guard.begin_followup(clean_f);
                     }
                     Ok(None) | Err(UiError::Cancelled) => {
@@ -964,6 +970,8 @@ async fn execute_parallel_readonly_batch<S: SessionSink>(
     tasks: Vec<ReadonlyTask>,
     user_prompt: &str,
     session_log: &mut SessionLog,
+    sandbox: &crate::sandbox::SandboxEnforcer,
+    cwd: &str,
 ) -> std::result::Result<Vec<String>, UiError> {
     if tasks.is_empty() {
         return Ok(Vec::new());
@@ -989,6 +997,11 @@ async fn execute_parallel_readonly_batch<S: SessionSink>(
     for (i, task) in tasks.into_iter().enumerate() {
         match task {
             ReadonlyTask::Check { command, label } => {
+                if let Err(sb_err) = sandbox.check_shell(&command) {
+                    results[i] = format!("Error: {sb_err}");
+                    task_meta.push((label, String::new()));
+                    continue;
+                }
                 if let Err(reject_msg) = guard.validate_readonly(&command) {
                     session_log.log_event("guard", &format!("blocked readonly check: {command}"));
                     ui.push_trace(
@@ -1008,8 +1021,9 @@ async fn execute_parallel_readonly_batch<S: SessionSink>(
                 active_kinds[i] = Some(StepKind::Check);
                 task_meta.push((label.clone(), command.clone()));
                 let ctx = format!("{user_prompt} {label} {command}");
+                let cwd_owned = cwd.to_string();
                 set.spawn(async move {
-                    let out = run_readonly_shell(&command).await;
+                    let out = run_readonly_shell_in(&command, &cwd_owned).await;
                     let pill = summarize_check_pill(&out);
                     (i, StepStatus::Done, label, pill, BatchOutcome::Shell { ctx, out })
                 });
@@ -1337,7 +1351,39 @@ async fn run_loop<S: SessionSink>(
                 let fb = compact_fallback_title(user_prompt, 28);
                 apply_llm_title(&fb, ui, session_log, session_title, title_set_by_llm);
             }
-            let text = if clean_text.trim().is_empty() {
+            if rt.persist_active {
+                let unfinished: Vec<&String> = rt
+                    .last_todos
+                    .iter()
+                    .filter(|l| l.starts_with('○') || l.starts_with('●'))
+                    .collect();
+                if !unfinished.is_empty() && !rt.persist_todo_nudged {
+                    rt.persist_todo_nudged = true;
+                    messages.push(Message::assistant(clean_text, Vec::new()));
+                    messages.push(Message::user(format!(
+                        "PERSIST_GATE (unfinished todos): {} item(s) remain open. Complete or mark them skipped before finishing.",
+                        unfinished.len()
+                    )));
+                    continue 'step;
+                }
+                if rt.edits_since_verify && !rt.verify_nudged {
+                    rt.verify_nudged = true;
+                    messages.push(Message::assistant(clean_text, Vec::new()));
+                    messages.push(Message::user(
+                        "PERSIST_GATE (verification): Run a real build, test, or check after your edits before finishing.".to_string(),
+                    ));
+                    continue 'step;
+                }
+                if all_changes.len() >= 2 && !rt.persist_reviewed {
+                    rt.persist_reviewed = true;
+                    messages.push(Message::assistant(clean_text, Vec::new()));
+                    messages.push(Message::user(
+                        "PERSIST_GATE (audit): Multiple files changed. Run a focused diff/review check (or `review_work`) before finishing.".to_string(),
+                    ));
+                    continue 'step;
+                }
+            }
+            let (text, is_err) = if clean_text.trim().is_empty() {
                 if !empty_reply_retried {
                     empty_reply_retried = true;
                     messages.push(Message::user(
@@ -1346,15 +1392,15 @@ async fn run_loop<S: SessionSink>(
                     ));
                     continue 'step;
                 }
-                "No response returned by the model. Press Ctrl+R to retry.".to_string()
+                ("No response returned by the model. Please try sending your message again.".to_string(), true)
             } else {
-                clean_text.trim().to_string()
+                (clean_text.trim().to_string(), false)
             };
             return Ok(FinalSummary {
                 summary: text,
                 changes: Vec::new(),
                 next_tip: None,
-                is_error: false,
+                is_error: is_err,
             });
         }
 
@@ -1473,6 +1519,8 @@ async fn run_loop<S: SessionSink>(
                 tasks,
                 user_prompt,
                 session_log,
+                &rt.sandbox,
+                &rt.cwd,
             )
             .await?;
             let mut ro_iter = ro_calls.into_iter().zip(batch_out.into_iter());
@@ -1508,6 +1556,20 @@ async fn run_loop<S: SessionSink>(
                 {
                     apply_llm_title(t, ui, session_log, session_title, title_set_by_llm);
                 }
+            }
+            if rt.agent_profile == AgentProfile::Coder
+                && rt.coder_mode == CoderSubMode::Architect
+                && matches!(
+                    call.name.as_str(),
+                    "write_file" | "edit_file" | "apply_patch" | "run_command" | "swarm" | "code_exec"
+                )
+            {
+                messages.push(Message::tool_result(
+                    call.id,
+                    call.name,
+                    "Error: architect mode is strictly read-only. Switch to build or persist mode to edit files, run mutating commands, or spawn swarm workers.".to_string(),
+                ));
+                continue;
             }
             match call.name.as_str() {
                 "update_todo" => {
@@ -1604,31 +1666,39 @@ async fn run_loop<S: SessionSink>(
                         }
                     }
                     if let Some(arr) = args.get("searches").and_then(|v| v.as_array()) {
-                        for item in arr {
-                            let q = str_arg(item, "query");
-                            if !q.is_empty() {
-                                let scope = item.get("scope").and_then(|v| v.as_str()).map(String::from);
-                                let lbl = str_arg_or(item, "label", "searching web");
-                                headers.push(format!("search[{}]: {q}", scope.as_deref().unwrap_or("web")));
-                                tasks.push(ReadonlyTask::Search { query: q, scope, label: lbl });
+                        if rt.search_enabled && rt.sandbox.allow_network() {
+                            for item in arr {
+                                let q = str_arg(item, "query");
+                                if !q.is_empty() {
+                                    let scope = item.get("scope").and_then(|v| v.as_str()).map(String::from);
+                                    let lbl = str_arg_or(item, "label", "searching web");
+                                    headers.push(format!("search[{}]: {q}", scope.as_deref().unwrap_or("web")));
+                                    tasks.push(ReadonlyTask::Search { query: q, scope, label: lbl });
+                                }
                             }
+                        } else {
+                            headers.push("search: disabled".to_string());
                         }
                     }
                     if let Some(arr) = args.get("fetches").and_then(|v| v.as_array()) {
-                        for item in arr {
-                            let url = str_arg(item, "url");
-                            if !url.is_empty() {
-                                let lbl = str_arg_or(item, "label", "reading docs");
-                                headers.push(format!("fetch: {url}"));
-                                tasks.push(ReadonlyTask::Fetch { url, label: lbl });
+                        if rt.search_enabled && rt.sandbox.allow_network() {
+                            for item in arr {
+                                let url = str_arg(item, "url");
+                                if !url.is_empty() {
+                                    let lbl = str_arg_or(item, "label", "reading docs");
+                                    headers.push(format!("fetch: {url}"));
+                                    tasks.push(ReadonlyTask::Fetch { url, label: lbl });
+                                }
                             }
+                        } else {
+                            headers.push("fetch: disabled".to_string());
                         }
                     }
                     if tasks.is_empty() {
                         messages.push(Message::tool_result(
                             call.id,
                             call.name,
-                            "research_batch had no valid checks, searches, or fetches.",
+                            "research_batch had no valid checks, searches, or fetches (web search/fetch may be disabled).".to_string(),
                         ));
                     } else {
                         let out_vec = execute_parallel_readonly_batch(
@@ -1640,6 +1710,8 @@ async fn run_loop<S: SessionSink>(
                             tasks,
                             user_prompt,
                             session_log,
+                            &rt.sandbox,
+                            &rt.cwd,
                         )
                         .await?;
                         let combined = headers
@@ -1680,7 +1752,7 @@ async fn run_loop<S: SessionSink>(
                             StepKind::Check,
                             label.clone(),
                             Some(cmd.clone()),
-                            run_readonly_shell(&cmd),
+                            run_readonly_shell_in(&cmd, &rt.cwd),
                         )
                         .await?;
                     let idx = ui.step_count().saturating_sub(1);
@@ -1703,6 +1775,14 @@ async fn run_loop<S: SessionSink>(
                 }
 
                 "web_search" => {
+                    if !rt.search_enabled || !rt.sandbox.allow_network() {
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            "Error: web search is disabled by settings or sandbox policy.".to_string(),
+                        ));
+                        continue;
+                    }
                     let query = str_arg(args, "query");
                     let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("web");
                     let label = str_arg_or(args, "label", &format!("searching {query}"));
@@ -1758,19 +1838,19 @@ async fn run_loop<S: SessionSink>(
                 }
 
                 "research" => {
-                    if !rt.sandbox.allow_network() {
-                        messages.push(Message::tool_result(
-                            call.id,
-                            call.name,
-                            "Error: network access is disabled by sandbox policy.",
-                        ));
-                        continue;
-                    }
                     let topic = str_arg(args, "topic");
                     let label = str_arg_or(args, "label", &format!("researching {topic}"));
                     let scope = ResearchScope::from_str_lossy(
                         args.get("scope").and_then(|v| v.as_str()).unwrap_or("auto"),
                     );
+                    if scope != ResearchScope::Local && (!rt.search_enabled || !rt.sandbox.allow_network()) {
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            "Error: web research is disabled by settings or sandbox policy. Pass scope=\"local\" to search local files only.".to_string(),
+                        ));
+                        continue;
+                    }
                     let mut sub_queries: Vec<String> = Vec::new();
                     for key in ["questions", "sub_queries"] {
                         if let Some(arr) = args.get(key).and_then(|v| v.as_array()) {
@@ -1838,6 +1918,14 @@ async fn run_loop<S: SessionSink>(
                 }
 
                 "fetch_url" => {
+                    if !rt.search_enabled || !rt.sandbox.allow_network() {
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            "Error: URL fetching is disabled by settings or sandbox policy.".to_string(),
+                        ));
+                        continue;
+                    }
                     let url = str_arg(args, "url");
                     let label = str_arg_or(args, "label", "reading docs");
                     session_log.log_event("fetch", &format!("{label} :: {url}"));
@@ -1991,6 +2079,14 @@ async fn run_loop<S: SessionSink>(
                         vec![(old_text.clone(), new_text.clone())]
                     };
 
+                    if let Err(sb_err) = rt.sandbox.resolve_path(Path::new(&rt.cwd), &path_str, true) {
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            format!("edit_file sandbox error: {sb_err}"),
+                        ));
+                        continue;
+                    }
                     match guard.validate_file_edit(&path_str, &impact) {
                         GuardDecision::AllowAuto => {
                             match coder_tools::edit_file_multi(&rt.cwd, &path_str, &pair, &label) {
@@ -2032,7 +2128,12 @@ async fn run_loop<S: SessionSink>(
                                 continue;
                             }
                             let (eff_old, eff_new) = &pair[0];
-                            let target = Path::new(&path_str);
+                            let resolved_target = if Path::new(&path_str).is_absolute() {
+                                std::path::PathBuf::from(&path_str)
+                            } else {
+                                Path::new(&rt.cwd).join(&path_str)
+                            };
+                            let target = resolved_target.as_path();
                             let (_old, _new, diff_lines, added, removed, _) =
                                 match undo::preview_file_edit(target, eff_old, eff_new) {
                                     Ok(p) => p,
@@ -2191,6 +2292,15 @@ async fn run_loop<S: SessionSink>(
                     let impact = str_arg_or(args, "impact", "normal");
                     let requires_sudo = bool_arg_or(args, "requires_sudo", false);
 
+                    if let Err(sb_err) = rt.sandbox.check_shell(&cmd) {
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            format!("Error: {sb_err}"),
+                        ));
+                        continue;
+                    }
+
                     match guard.validate_mutation(&cmd, &impact) {
                         GuardDecision::AllowAuto => {
                             let res = ui
@@ -2248,6 +2358,11 @@ async fn run_loop<S: SessionSink>(
                             );
                             messages.push(Message::tool_result(call.id, call.name, reject_msg));
                             if consecutive_same_fail >= LOOP_GUARD_IDENTICAL_FAILS {
+                                fill_remaining_tool_results(
+                                    messages,
+                                    &sibling_calls,
+                                    "skipped: stopped repeating blocked command",
+                                );
                                 return Ok(FinalSummary {
                                     summary: "Stopped repeating the same blocked command.".to_string(),
                                     changes: Vec::new(),
@@ -2306,7 +2421,7 @@ async fn run_loop<S: SessionSink>(
                                             ),
                                         ));
                                     } else {
-                                        if requires_sudo || command_uses_sudo(&approved_cmd)
+                                        if (requires_sudo || command_uses_sudo(&approved_cmd))
                                             && !sudo_session.ensure_authenticated(ui).await?
                                         {
                                             session_log.log_event(
@@ -2333,7 +2448,7 @@ async fn run_loop<S: SessionSink>(
                                                 StepKind::Run,
                                                 label.clone(),
                                                 Some(approved_cmd.clone()),
-                                                run_captured_command(&approved_cmd),
+                                                run_captured_command_in(&approved_cmd, &rt.cwd),
                                             )
                                             .await?;
                                         session_log.record_command(&approved_cmd, code);
@@ -2379,6 +2494,11 @@ async fn run_loop<S: SessionSink>(
                                         ));
                                     }
                                     if consecutive_same_fail >= LOOP_GUARD_IDENTICAL_FAILS {
+                                        fill_remaining_tool_results(
+                                            messages,
+                                            &sibling_calls,
+                                            "skipped: stopped after repeated command failures",
+                                        );
                                         return Ok(FinalSummary {
                                             summary: "Stopped after the same command failed repeatedly.".to_string(),
                                             changes: Vec::new(),
@@ -2463,6 +2583,11 @@ async fn run_loop<S: SessionSink>(
                                     unfinished.len()
                                 ),
                             ));
+                            fill_remaining_tool_results(
+                                messages,
+                                &sibling_calls,
+                                "deferred: finish persist gate triggered",
+                            );
                             continue 'step;
                         }
                         if rt.edits_since_verify && !rt.verify_nudged {
@@ -2472,6 +2597,11 @@ async fn run_loop<S: SessionSink>(
                                 call.name,
                                 "PERSIST_GATE (verification): Run a real build, test, or check after your edits before calling `finish`.",
                             ));
+                            fill_remaining_tool_results(
+                                messages,
+                                &sibling_calls,
+                                "deferred: finish persist gate triggered",
+                            );
                             continue 'step;
                         }
                         if all_changes.len() >= 2 && !rt.persist_reviewed {
@@ -2479,8 +2609,13 @@ async fn run_loop<S: SessionSink>(
                             messages.push(Message::tool_result(
                                 call.id,
                                 call.name,
-                                "PERSIST_GATE (audit): Multiple files changed. Run a focused diff/review check (or `review_work` if loaded) to catch edge cases before calling `finish`.",
+                                "PERSIST_GATE (audit): Multiple files changed. Run a focused diff/review check (or `review_work`) to catch edge cases before calling `finish`.",
                             ));
+                            fill_remaining_tool_results(
+                                messages,
+                                &sibling_calls,
+                                "deferred: finish persist gate triggered",
+                            );
                             continue 'step;
                         }
                     }
@@ -2501,6 +2636,16 @@ async fn run_loop<S: SessionSink>(
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.trim().is_empty())
                         .map(String::from);
+                    messages.push(Message::tool_result(
+                        call.id,
+                        call.name,
+                        "ok".to_string(),
+                    ));
+                    fill_remaining_tool_results(
+                        messages,
+                        &sibling_calls,
+                        "skipped: session finished",
+                    );
                     return Ok(FinalSummary {
                         summary,
                         changes,
@@ -2878,7 +3023,7 @@ async fn run_loop<S: SessionSink>(
                         .await?;
                     let idx = ui.step_count().saturating_sub(1);
                     if is_review {
-                        rt.edits_since_verify = false;
+                        rt.persist_reviewed = true;
                     }
                     ui.update_step_with_output(idx, StepStatus::Done, Some(lbl), Some("done".into()), Some(res.clone()));
                     messages.push(Message::tool_result(call.id, call.name, res));
@@ -3098,16 +3243,71 @@ pub fn needs_interactive_tty(cmd: &str, _requires_sudo: bool) -> bool {
     false
 }
 
-async fn run_captured_command(cmd: &str) -> (i32, String) {
-    let fut = Command::new("sh")
-        .arg("-c")
+fn fill_remaining_tool_results(
+    messages: &mut Vec<Message>,
+    sibling_calls: &[crate::llm::ToolCall],
+    reason: &str,
+) {
+    for rem in sibling_calls {
+        if !messages
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some(rem.id.as_str()))
+        {
+            messages.push(Message::tool_result(
+                rem.id.clone(),
+                rem.name.clone(),
+                reason.to_string(),
+            ));
+        }
+    }
+}
+
+pub(crate) fn repair_orphan_tool_calls(messages: &mut Vec<Message>) {
+    let mut i = 0usize;
+    while i < messages.len() {
+        if messages[i].role == crate::llm::Role::Assistant && !messages[i].tool_calls.is_empty() {
+            let calls = messages[i].tool_calls.clone();
+            let mut j = i + 1;
+            let mut seen = std::collections::HashSet::new();
+            while j < messages.len() && messages[j].role == crate::llm::Role::Tool {
+                if let Some(ref tid) = messages[j].tool_call_id {
+                    seen.insert(tid.clone());
+                }
+                j += 1;
+            }
+            for tc in calls {
+                if !seen.contains(&tc.id) {
+                    messages.insert(
+                        j,
+                        Message::tool_result(
+                            tc.id,
+                            tc.name,
+                            "interrupted before tool completed".to_string(),
+                        ),
+                    );
+                    j += 1;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+async fn run_captured_command_in(cmd: &str, cwd: &str) -> (i32, String) {
+    let mut c = Command::new("sh");
+    c.arg("-c")
         .arg(cmd)
         .env("DEBIAN_FRONTEND", "noninteractive")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
+        .kill_on_drop(true);
+    if !cwd.is_empty() && Path::new(cwd).is_dir() {
+        c.current_dir(cwd);
+    }
+    let fut = c.output();
 
     match tokio::time::timeout(Duration::from_secs(300), fut).await {
         Ok(Ok(out)) => {
@@ -3126,14 +3326,17 @@ async fn run_captured_command(cmd: &str) -> (i32, String) {
     }
 }
 
-pub(crate) async fn run_readonly_shell(cmd: &str) -> String {
-    let fut = Command::new("sh")
-        .arg("-c")
+pub(crate) async fn run_readonly_shell_in(cmd: &str, cwd: &str) -> String {
+    let mut c = Command::new("sh");
+    c.arg("-c")
         .arg(cmd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
+        .kill_on_drop(true);
+    if !cwd.is_empty() && Path::new(cwd).is_dir() {
+        c.current_dir(cwd);
+    }
+    let fut = c.output();
 
     match tokio::time::timeout(Duration::from_secs(15), fut).await {
         Ok(Ok(out)) => {
@@ -3149,6 +3352,11 @@ pub(crate) async fn run_readonly_shell(cmd: &str) -> String {
         Ok(Err(e)) => format!("error spawning command: {e}"),
         Err(_) => "error: read-only command timed out after 15s".to_string(),
     }
+}
+
+#[allow(dead_code)]
+pub(crate) async fn run_readonly_shell(cmd: &str) -> String {
+    run_readonly_shell_in(cmd, "").await
 }
 
 /// Produces a crisp, tiny pill label instead of ugly truncated filesystem paths.

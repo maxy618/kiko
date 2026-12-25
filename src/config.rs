@@ -56,7 +56,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::OpenRouter,
         display_name: "OpenRouter",
-        short_desc: "one key for all models · optional :online search",
+        short_desc: "one key for many models · built-in or native search",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://openrouter.ai/api/v1",
         env_var: "OPENROUTER_API_KEY",
@@ -76,7 +76,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::OpenAi,
         display_name: "OpenAI",
-        short_desc: "GPT-4.1 / o4-mini standard API",
+        short_desc: "GPT and o-series standard API",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.openai.com/v1",
         env_var: "OPENAI_API_KEY",
@@ -86,7 +86,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::Anthropic,
         display_name: "Anthropic",
-        short_desc: "Claude · best-in-class Linux & tool reasoning",
+        short_desc: "Claude · strong coding & tool use",
         api_style: ApiStyle::AnthropicNative,
         default_base_url: "https://api.anthropic.com/v1",
         env_var: "ANTHROPIC_API_KEY",
@@ -217,7 +217,7 @@ pub enum SearchProviderKind {
 impl SearchProviderKind {
     pub fn display_name(self) -> &'static str {
         match self {
-            SearchProviderKind::Builtin => "Built-in (DDG + Context7 + StackExchange + ArchWiki + GH)",
+            SearchProviderKind::Builtin => "Built-in (DuckDuckGo, Context7, GitHub, ArchWiki)",
             SearchProviderKind::Tavily => "Tavily Search API",
             SearchProviderKind::Brave => "Brave Search API",
             SearchProviderKind::Searxng => "Self-hosted SearXNG",
@@ -264,83 +264,411 @@ pub struct McpServerConfig {
     pub env: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub bg: (u8, u8, u8),
+    pub surface_card: (u8, u8, u8),
+    pub surface_trace: (u8, u8, u8),
+    pub surface_active: (u8, u8, u8),
+    pub surface_keycap: (u8, u8, u8),
+    pub face_bg: (u8, u8, u8),
+    pub border: (u8, u8, u8),
+    pub divider: (u8, u8, u8),
+    pub text_bright: (u8, u8, u8),
+    pub text_main: (u8, u8, u8),
+    pub text_muted: (u8, u8, u8),
+    pub text_dim: (u8, u8, u8),
+    pub ink_dark: (u8, u8, u8),
+    pub accent: (u8, u8, u8),
+    pub accent_soft: (u8, u8, u8),
+    pub secondary: (u8, u8, u8),
+    pub green: (u8, u8, u8),
+    pub amber: (u8, u8, u8),
+    pub red: (u8, u8, u8),
+    pub star_hi: (u8, u8, u8),
+    pub star_mid: (u8, u8, u8),
+    pub star_lo: (u8, u8, u8),
+    pub diff_add_bg: (u8, u8, u8),
+    pub diff_del_bg: (u8, u8, u8),
+}
+
+const fn mix_rgb(base: (u8, u8, u8), tint: (u8, u8, u8), tint_pct: u16) -> (u8, u8, u8) {
+    let inv = 100 - tint_pct;
+    (
+        ((base.0 as u16 * inv + tint.0 as u16 * tint_pct) / 100) as u8,
+        ((base.1 as u16 * inv + tint.1 as u16 * tint_pct) / 100) as u8,
+        ((base.2 as u16 * inv + tint.2 as u16 * tint_pct) / 100) as u8,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum UiTheme {
     #[default]
-    Violet,
-    Cyan,
-    Emerald,
-    Amber,
-    Rose,
-    Mono,
+    #[serde(alias = "violet")]
+    TokyoNight,
+    #[serde(alias = "catppuccin_mocha")]
+    Catppuccin,
+    Dracula,
+    #[serde(alias = "amber")]
+    Monokai,
+    AyuDark,
+    #[serde(alias = "mono")]
+    Darcula,
+    Gruvbox,
+    #[serde(alias = "cyan")]
+    Nord,
+    #[serde(alias = "rose")]
+    RosePine,
+    #[serde(alias = "emerald")]
+    OneDark,
 }
 
 impl UiTheme {
     pub const ALL: &'static [UiTheme] = &[
-        UiTheme::Violet,
-        UiTheme::Cyan,
-        UiTheme::Emerald,
-        UiTheme::Amber,
-        UiTheme::Rose,
-        UiTheme::Mono,
+        UiTheme::TokyoNight,
+        UiTheme::Catppuccin,
+        UiTheme::Dracula,
+        UiTheme::Monokai,
+        UiTheme::AyuDark,
+        UiTheme::Darcula,
+        UiTheme::Gruvbox,
+        UiTheme::Nord,
+        UiTheme::RosePine,
+        UiTheme::OneDark,
     ];
 
     pub fn display_name(self) -> &'static str {
         match self {
-            UiTheme::Violet => "violet",
-            UiTheme::Cyan => "cyan",
-            UiTheme::Emerald => "emerald",
-            UiTheme::Amber => "amber",
-            UiTheme::Rose => "rose",
-            UiTheme::Mono => "mono",
+            UiTheme::TokyoNight => "tokyo-night",
+            UiTheme::Catppuccin => "catppuccin",
+            UiTheme::Dracula => "dracula",
+            UiTheme::Monokai => "monokai",
+            UiTheme::AyuDark => "ayu-dark",
+            UiTheme::Darcula => "darcula",
+            UiTheme::Gruvbox => "gruvbox",
+            UiTheme::Nord => "nord",
+            UiTheme::RosePine => "rose-pine",
+            UiTheme::OneDark => "one-dark",
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            UiTheme::Violet => "soft lavender & indigo",
-            UiTheme::Cyan => "crisp sky cyan",
-            UiTheme::Emerald => "fresh mint teal",
-            UiTheme::Amber => "warm amber gold",
-            UiTheme::Rose => "soft coral rose",
-            UiTheme::Mono => "clean slate silver",
+            UiTheme::TokyoNight => "deep indigo canvas, electric blue & violet",
+            UiTheme::Catppuccin => "mocha pastel mauve, lavender & teal",
+            UiTheme::Dracula => "classic dark purple, pink & cyan",
+            UiTheme::Monokai => "warm charcoal, vibrant magenta, lime & gold",
+            UiTheme::AyuDark => "deep obsidian, warm amber & sky cyan",
+            UiTheme::Darcula => "JetBrains charcoal, burnt orange & steel blue",
+            UiTheme::Gruvbox => "retro warm dark, orange, olive & mustard",
+            UiTheme::Nord => "arctic frost slate, glacier cyan & aurora",
+            UiTheme::RosePine => "muted plum twilight, rose, gold & foam",
+            UiTheme::OneDark => "Atom slate dark, crisp blue, purple & sage",
         }
     }
 
     pub fn next(self) -> Self {
-        match self {
-            UiTheme::Violet => UiTheme::Cyan,
-            UiTheme::Cyan => UiTheme::Emerald,
-            UiTheme::Emerald => UiTheme::Amber,
-            UiTheme::Amber => UiTheme::Rose,
-            UiTheme::Rose => UiTheme::Mono,
-            UiTheme::Mono => UiTheme::Violet,
-        }
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
     pub fn from_cli_str(s: &str) -> Option<Self> {
-        match s.trim().to_lowercase().as_str() {
-            "violet" | "purple" | "lavender" => Some(UiTheme::Violet),
-            "cyan" | "blue" | "sky" => Some(UiTheme::Cyan),
-            "emerald" | "green" | "teal" | "mint" => Some(UiTheme::Emerald),
-            "amber" | "gold" | "orange" | "yellow" => Some(UiTheme::Amber),
-            "rose" | "pink" | "coral" => Some(UiTheme::Rose),
-            "mono" | "slate" | "gray" | "grey" | "silver" => Some(UiTheme::Mono),
+        match s.trim().to_lowercase().replace('_', "-").as_str() {
+            "tokyo-night" | "tokyonight" | "tokyo" | "violet" | "purple" | "lavender" => {
+                Some(UiTheme::TokyoNight)
+            }
+            "catppuccin" | "catppuccin-mocha" | "mocha" => Some(UiTheme::Catppuccin),
+            "dracula" => Some(UiTheme::Dracula),
+            "monokai" | "amber" | "gold" | "orange" | "yellow" => Some(UiTheme::Monokai),
+            "ayu-dark" | "ayudark" | "ayu" => Some(UiTheme::AyuDark),
+            "darcula" | "jetbrains" | "mono" | "slate" | "gray" | "grey" | "silver" => {
+                Some(UiTheme::Darcula)
+            }
+            "gruvbox" | "gruvbox-dark" => Some(UiTheme::Gruvbox),
+            "nord" | "cyan" | "blue" | "sky" => Some(UiTheme::Nord),
+            "rose-pine" | "rosepine" | "rose" | "pink" | "coral" => Some(UiTheme::RosePine),
+            "one-dark" | "onedark" | "atom" | "emerald" | "green" | "teal" | "mint" => {
+                Some(UiTheme::OneDark)
+            }
             _ => None,
         }
     }
 
+    /// Complete authentic developer color scheme palette.
+    pub fn theme_palette(self) -> ThemePalette {
+        let (
+            bg,
+            surface_card,
+            surface_trace,
+            surface_active,
+            surface_keycap,
+            face_bg,
+            border,
+            divider,
+            text_bright,
+            text_main,
+            text_muted,
+            text_dim,
+            ink_dark,
+            accent,
+            accent_soft,
+            secondary,
+            green,
+            amber,
+            red,
+        ) = match self {
+            UiTheme::TokyoNight => (
+                (0x1a, 0x1b, 0x26),
+                (0x24, 0x28, 0x3b),
+                (0x16, 0x16, 0x1e),
+                (0x2f, 0x35, 0x49),
+                (0x29, 0x2e, 0x42),
+                (0x15, 0x16, 0x1e),
+                (0x3b, 0x42, 0x61),
+                (0x29, 0x2e, 0x42),
+                (0xc0, 0xca, 0xf5),
+                (0xa9, 0xb1, 0xd6),
+                (0x78, 0x7c, 0x99),
+                (0x56, 0x5f, 0x89),
+                (0x15, 0x16, 0x1e),
+                (0xbb, 0x9a, 0xf7),
+                (0x7a, 0xa2, 0xf7),
+                (0x7d, 0xcf, 0xff),
+                (0x9e, 0xce, 0x6a),
+                (0xe0, 0xaf, 0x68),
+                (0xf7, 0x76, 0x8e),
+            ),
+            UiTheme::Catppuccin => (
+                (0x1e, 0x1e, 0x2e),
+                (0x31, 0x32, 0x44),
+                (0x18, 0x18, 0x25),
+                (0x45, 0x47, 0x5a),
+                (0x31, 0x32, 0x44),
+                (0x11, 0x11, 0x1b),
+                (0x45, 0x47, 0x5a),
+                (0x31, 0x32, 0x44),
+                (0xcd, 0xd6, 0xf4),
+                (0xba, 0xc2, 0xde),
+                (0x93, 0x99, 0xb2),
+                (0x6c, 0x70, 0x86),
+                (0x11, 0x11, 0x1b),
+                (0xcb, 0xa6, 0xf7),
+                (0xb4, 0xbe, 0xfe),
+                (0x89, 0xb4, 0xfa),
+                (0xa6, 0xe3, 0xa1),
+                (0xf9, 0xe2, 0xaf),
+                (0xf3, 0x8b, 0xa8),
+            ),
+            UiTheme::Dracula => (
+                (0x28, 0x2a, 0x36),
+                (0x34, 0x37, 0x46),
+                (0x21, 0x22, 0x2c),
+                (0x44, 0x47, 0x5a),
+                (0x38, 0x3a, 0x59),
+                (0x19, 0x1a, 0x21),
+                (0x44, 0x47, 0x5a),
+                (0x38, 0x3a, 0x59),
+                (0xf8, 0xf8, 0xf2),
+                (0xe2, 0xe2, 0xdc),
+                (0x9f, 0xa4, 0xc4),
+                (0x62, 0x72, 0xa4),
+                (0x19, 0x1a, 0x21),
+                (0xbd, 0x93, 0xf9),
+                (0xff, 0x79, 0xc6),
+                (0x8b, 0xe9, 0xfd),
+                (0x50, 0xfa, 0x7b),
+                (0xff, 0xb8, 0x6c),
+                (0xff, 0x55, 0x55),
+            ),
+            UiTheme::Monokai => (
+                (0x27, 0x28, 0x22),
+                (0x34, 0x35, 0x2d),
+                (0x1e, 0x1f, 0x1c),
+                (0x49, 0x48, 0x3e),
+                (0x3b, 0x3c, 0x32),
+                (0x1b, 0x1c, 0x17),
+                (0x49, 0x48, 0x3e),
+                (0x3e, 0x3d, 0x32),
+                (0xf8, 0xf8, 0xf2),
+                (0xe6, 0xe6, 0xde),
+                (0xa5, 0x9f, 0x85),
+                (0x75, 0x71, 0x5e),
+                (0x1b, 0x1c, 0x17),
+                (0xf9, 0x26, 0x72),
+                (0xae, 0x81, 0xff),
+                (0x66, 0xd9, 0xef),
+                (0xa6, 0xe2, 0x2e),
+                (0xfd, 0x97, 0x1f),
+                (0xf9, 0x26, 0x72),
+            ),
+            UiTheme::AyuDark => (
+                (0x0f, 0x14, 0x19),
+                (0x15, 0x1a, 0x21),
+                (0x0b, 0x0e, 0x14),
+                (0x1f, 0x24, 0x30),
+                (0x19, 0x1e, 0x26),
+                (0x0a, 0x0d, 0x12),
+                (0x25, 0x33, 0x40),
+                (0x1b, 0x22, 0x2c),
+                (0xe6, 0xe1, 0xcf),
+                (0xbf, 0xcc, 0xdc),
+                (0x73, 0x86, 0x99),
+                (0x4d, 0x5a, 0x68),
+                (0x0b, 0x0e, 0x14),
+                (0xff, 0xcc, 0x66),
+                (0xdf, 0xbf, 0xff),
+                (0x73, 0xd0, 0xff),
+                (0xba, 0xe6, 0x7e),
+                (0xff, 0x8f, 0x40),
+                (0xf0, 0x71, 0x78),
+            ),
+            UiTheme::Darcula => (
+                (0x2b, 0x2b, 0x2b),
+                (0x31, 0x33, 0x35),
+                (0x23, 0x25, 0x25),
+                (0x3c, 0x3f, 0x41),
+                (0x39, 0x3c, 0x3e),
+                (0x1e, 0x1f, 0x1f),
+                (0x4e, 0x52, 0x54),
+                (0x3c, 0x3f, 0x41),
+                (0xdc, 0xe3, 0xeb),
+                (0xa9, 0xb7, 0xc6),
+                (0x88, 0x93, 0x9e),
+                (0x6a, 0x73, 0x7d),
+                (0x1e, 0x1f, 0x1f),
+                (0xcc, 0x78, 0x32),
+                (0x98, 0x76, 0xaa),
+                (0x68, 0x97, 0xbb),
+                (0x6a, 0x87, 0x59),
+                (0xff, 0xc6, 0x6d),
+                (0xff, 0x6b, 0x68),
+            ),
+            UiTheme::Gruvbox => (
+                (0x28, 0x28, 0x28),
+                (0x32, 0x30, 0x2f),
+                (0x1d, 0x20, 0x21),
+                (0x3c, 0x38, 0x36),
+                (0x3c, 0x38, 0x36),
+                (0x1d, 0x20, 0x21),
+                (0x50, 0x49, 0x45),
+                (0x3c, 0x38, 0x36),
+                (0xfb, 0xf1, 0xc7),
+                (0xeb, 0xdb, 0xb2),
+                (0xbd, 0xae, 0x93),
+                (0x92, 0x83, 0x74),
+                (0x1d, 0x20, 0x21),
+                (0xfe, 0x80, 0x19),
+                (0xd3, 0x86, 0x9b),
+                (0x83, 0xa5, 0x98),
+                (0xb8, 0xbb, 0x26),
+                (0xfa, 0xbd, 0x2f),
+                (0xfb, 0x49, 0x34),
+            ),
+            UiTheme::Nord => (
+                (0x2e, 0x34, 0x40),
+                (0x3b, 0x42, 0x52),
+                (0x27, 0x2c, 0x36),
+                (0x43, 0x4c, 0x5e),
+                (0x3b, 0x42, 0x52),
+                (0x24, 0x29, 0x33),
+                (0x4c, 0x56, 0x6a),
+                (0x3b, 0x42, 0x52),
+                (0xec, 0xef, 0xf4),
+                (0xd8, 0xde, 0xe9),
+                (0x9a, 0xa5, 0xb8),
+                (0x6b, 0x77, 0x8d),
+                (0x24, 0x29, 0x33),
+                (0x88, 0xc0, 0xd0),
+                (0xb4, 0x8e, 0xad),
+                (0x81, 0xa1, 0xc1),
+                (0xa3, 0xbe, 0x8c),
+                (0xeb, 0xcb, 0x8b),
+                (0xbf, 0x61, 0x6a),
+            ),
+            UiTheme::RosePine => (
+                (0x19, 0x17, 0x24),
+                (0x1f, 0x1d, 0x2e),
+                (0x14, 0x12, 0x1d),
+                (0x26, 0x23, 0x3a),
+                (0x26, 0x23, 0x3a),
+                (0x11, 0x0f, 0x1a),
+                (0x40, 0x3d, 0x52),
+                (0x26, 0x23, 0x3a),
+                (0xe0, 0xde, 0xf4),
+                (0xcd, 0xc8, 0xe8),
+                (0x90, 0x8c, 0xaa),
+                (0x6e, 0x6a, 0x86),
+                (0x11, 0x0f, 0x1a),
+                (0xc4, 0xa7, 0xe7),
+                (0xeb, 0xbc, 0xba),
+                (0x9c, 0xcf, 0xd8),
+                (0x9c, 0xcf, 0xd8),
+                (0xf6, 0xc1, 0x77),
+                (0xeb, 0x6f, 0x92),
+            ),
+            UiTheme::OneDark => (
+                (0x28, 0x2c, 0x34),
+                (0x2f, 0x34, 0x3f),
+                (0x21, 0x25, 0x2b),
+                (0x3e, 0x44, 0x51),
+                (0x33, 0x38, 0x42),
+                (0x1d, 0x20, 0x26),
+                (0x4b, 0x52, 0x63),
+                (0x3b, 0x40, 0x48),
+                (0xe6, 0xed, 0xf3),
+                (0xab, 0xb2, 0xbf),
+                (0x82, 0x89, 0x97),
+                (0x5c, 0x63, 0x70),
+                (0x1d, 0x20, 0x26),
+                (0x61, 0xaf, 0xef),
+                (0xc6, 0x78, 0xdd),
+                (0x56, 0xb6, 0xc2),
+                (0x98, 0xc3, 0x79),
+                (0xe5, 0xc0, 0x7b),
+                (0xe0, 0x6c, 0x75),
+            ),
+        };
+        ThemePalette {
+            bg,
+            surface_card,
+            surface_trace,
+            surface_active,
+            surface_keycap,
+            face_bg,
+            border,
+            divider,
+            text_bright,
+            text_main,
+            text_muted,
+            text_dim,
+            ink_dark,
+            accent,
+            accent_soft,
+            secondary,
+            green,
+            amber,
+            red,
+            star_hi: mix_rgb(bg, accent, 72),
+            star_mid: mix_rgb(bg, accent_soft, 48),
+            star_lo: mix_rgb(bg, text_dim, 58),
+            diff_add_bg: mix_rgb(bg, green, 18),
+            diff_del_bg: mix_rgb(bg, red, 18),
+        }
+    }
+
+    pub fn accent_rgb(self) -> (u8, u8, u8) {
+        self.theme_palette().accent
+    }
+
+    pub fn accent_soft_rgb(self) -> (u8, u8, u8) {
+        self.theme_palette().accent_soft
+    }
+
     /// Harmonized `(body, eyes, feet)` RGB palette decoupled from agent profile/mode.
     pub fn palette(self) -> ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8)) {
-        match self {
-            UiTheme::Violet => ((167, 139, 250), (216, 180, 254), (129, 140, 248)),
-            UiTheme::Cyan => ((56, 189, 248), (125, 211, 252), (14, 165, 233)),
-            UiTheme::Emerald => ((52, 211, 153), (110, 231, 183), (16, 185, 129)),
-            UiTheme::Amber => ((251, 191, 36), (253, 224, 71), (245, 158, 11)),
-            UiTheme::Rose => ((244, 114, 182), (251, 182, 206), (236, 72, 153)),
-            UiTheme::Mono => ((203, 213, 225), (241, 245, 249), (148, 163, 184)),
-        }
+        let p = self.theme_palette();
+        (p.accent, p.secondary, p.accent_soft)
     }
 }
 
@@ -504,7 +832,7 @@ impl CoderSubMode {
         match self {
             CoderSubMode::Build => "edit code, run builds, tests & verify",
             CoderSubMode::Architect => "read-only design, planning & code audit",
-            CoderSubMode::Persist => "autonomous coding with 3-gate verification",
+            CoderSubMode::Persist => "autonomous coding until tasks, tests, and checks pass",
         }
     }
 
@@ -664,7 +992,6 @@ impl Default for VoiceConfig {
 
 pub const PRESET_VOICE_HOTKEYS: &[(&str, &str)] = &[
     ("ctrl+u", "Ctrl+U (default)"),
-    ("ctrl+r", "Ctrl+R"),
     ("ctrl+y", "Ctrl+Y"),
     ("alt+v", "Alt+V"),
     ("f2", "F2"),
@@ -683,7 +1010,7 @@ pub fn hotkey_display(spec: &str) -> String {
     if let Some(ch) = s.strip_prefix("alt+") {
         return format!("Alt+{}", ch.to_uppercase());
     }
-    if s.starts_with('f') && s[1..].chars().all(|c| c.is_ascii_digit()) {
+    if s.starts_with('f') && s.len() >= 2 && s[1..].chars().all(|c| c.is_ascii_digit()) {
         return s.to_uppercase();
     }
     spec.trim().to_string()
@@ -804,6 +1131,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_efforts: Vec<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_cache: Option<usize>,
 }
 
@@ -843,6 +1172,7 @@ impl Config {
             ui: UiConfig::default(),
             effort_cache_model: None,
             supported_efforts: Vec::new(),
+            context_window_model: None,
             context_window_cache: None,
         }
     }
@@ -888,23 +1218,34 @@ impl Config {
     }
 
     pub fn effective_api_key(&self) -> Option<String> {
+        let clean = |s: &str| -> Option<String> {
+            let trimmed = s
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        };
         if let Ok(global_key) = env::var("KIKO_API_KEY") {
-            let trimmed = global_key.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+            if let Some(k) = clean(&global_key) {
+                return Some(k);
             }
         }
         if let Some(key) = &self.api_key {
-            let trimmed = key.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+            if let Some(k) = clean(key) {
+                return Some(k);
             }
         }
         let env_name = self.provider.preset().env_var;
         if let Ok(val) = env::var(env_name) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+            if let Some(k) = clean(&val) {
+                return Some(k);
             }
         }
         None
@@ -977,8 +1318,26 @@ impl Config {
         }
     }
 
+    pub fn set_context_window(&mut self, model: &str, window: usize) {
+        self.context_window_model = Some(model.to_string());
+        self.context_window_cache = Some(window);
+    }
+
+    pub fn clear_context_window_cache(&mut self) {
+        self.context_window_model = None;
+        self.context_window_cache = None;
+    }
+
     pub fn effective_context_window(&self) -> usize {
-        self.context_window_cache.unwrap_or(128_000).clamp(8_000, 1_000_000)
+        let matches_model = match self.context_window_model.as_deref() {
+            Some(m) => m == self.model.as_str(),
+            None => true,
+        };
+        if matches_model {
+            self.context_window_cache.unwrap_or(128_000).clamp(8_000, 1_000_000)
+        } else {
+            128_000
+        }
     }
 }
 
@@ -997,13 +1356,13 @@ mod tests {
         cfg.assistant_depth = AssistantDepth::Deep;
         cfg.coder_mode = CoderSubMode::Architect;
         cfg.dynamic_context_pruning = true;
-        cfg.ui.theme = UiTheme::Emerald;
+        cfg.ui.theme = UiTheme::OneDark;
         cfg.reasoning_effort = ReasoningEffort::Medium;
         cfg.api_key = Some("gsk_test1234567890".into());
         cfg.search.use_provider_native_search = true;
         cfg.search.enabled = false;
         cfg.search.context7_api_key = Some("c7_key".into());
-        cfg.context_window_cache = Some(200_000);
+        cfg.set_context_window("llama-3.3-70b-versatile", 200_000);
         let encoded = toml::to_string_pretty(&cfg).unwrap();
         let decoded: Config = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.provider, ProviderKind::Groq);
@@ -1011,7 +1370,7 @@ mod tests {
         assert_eq!(decoded.assistant_depth, AssistantDepth::Deep);
         assert_eq!(decoded.coder_mode, CoderSubMode::Architect);
         assert!(decoded.dynamic_context_pruning);
-        assert_eq!(decoded.ui.theme, UiTheme::Emerald);
+        assert_eq!(decoded.ui.theme, UiTheme::OneDark);
         assert!(!decoded.search.enabled);
         assert_eq!(decoded.search.context7_api_key.as_deref(), Some("c7_key"));
         assert_eq!(decoded.effective_context_window(), 200_000);
@@ -1141,8 +1500,35 @@ mod tests {
         assert_eq!(CoderSubMode::from_cli_str("architect"), Some(CoderSubMode::Architect));
         assert_eq!(CoderSubMode::from_cli_str("persist"), Some(CoderSubMode::Persist));
         assert_eq!(CoderSubMode::from_cli_str("persistent"), Some(CoderSubMode::Persist));
-        assert_eq!(UiTheme::Violet.next(), UiTheme::Cyan);
-        assert_eq!(UiTheme::from_cli_str("emerald"), Some(UiTheme::Emerald));
+        assert_eq!(UiTheme::TokyoNight.next(), UiTheme::Catppuccin);
+        assert_eq!(UiTheme::from_cli_str("violet"), Some(UiTheme::TokyoNight));
+        assert_eq!(UiTheme::from_cli_str("cyan"), Some(UiTheme::Nord));
+        assert_eq!(UiTheme::from_cli_str("emerald"), Some(UiTheme::OneDark));
+        assert_eq!(UiTheme::from_cli_str("amber"), Some(UiTheme::Monokai));
+        assert_eq!(UiTheme::from_cli_str("rose"), Some(UiTheme::RosePine));
+        assert_eq!(UiTheme::from_cli_str("mono"), Some(UiTheme::Darcula));
+        assert_eq!(UiTheme::from_cli_str("dracula"), Some(UiTheme::Dracula));
+        assert_eq!(UiTheme::from_cli_str("gruvbox"), Some(UiTheme::Gruvbox));
+        assert_eq!(UiTheme::from_cli_str("ayu-dark"), Some(UiTheme::AyuDark));
+        assert_eq!(UiTheme::from_cli_str("catppuccin"), Some(UiTheme::Catppuccin));
+        assert_eq!(UiTheme::ALL.len(), 10);
+        for old_toml in [
+            ("violet", UiTheme::TokyoNight),
+            ("cyan", UiTheme::Nord),
+            ("emerald", UiTheme::OneDark),
+            ("amber", UiTheme::Monokai),
+            ("rose", UiTheme::RosePine),
+            ("mono", UiTheme::Darcula),
+        ] {
+            let parsed: Config = toml::from_str(&format!(
+                "provider = \"open_router\"\nmodel = \"test/model\"\n\n[ui]\ntheme = \"{}\"\n",
+                old_toml.0
+            ))
+            .unwrap();
+            assert_eq!(parsed.ui.theme, old_toml.1);
+        }
+        assert_eq!(hotkey_display("f"), "f");
+        assert_eq!(hotkey_display("f2"), "F2");
         for raw in ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"] {
             assert!(ReasoningEffort::from_cli_str(raw).is_some(), "failed for {raw}");
         }

@@ -90,7 +90,10 @@ impl MascotProfile {
     }
 }
 
-const FACE_BG: Color = Color::Rgb(26, 29, 44);
+fn theme_face_bg(theme: UiTheme) -> Color {
+    let (r, g, b) = theme.theme_palette().face_bg;
+    Color::Rgb(r, g, b)
+}
 
 pub const THINKING_VERBS: &[&str] = &[
     "thinking",
@@ -246,7 +249,7 @@ pub const SWARM_VERBS: &[&str] = &[
     "delegating",
 ];
 
-pub const SUCCESS_QUIPS: &[&str] = &["done!", "all set!!", "ready!!", "finished!", "sorted!", "complete!"];
+pub const SUCCESS_QUIPS: &[&str] = &["done!", "all set", "ready", "finished!", "sorted!", "complete!"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MascotMood {
@@ -669,7 +672,7 @@ pub fn render_mascot_lines_for_profile(
     };
     let face = Style::default()
         .fg(face_fg)
-        .bg(FACE_BG)
+        .bg(theme_face_bg(theme))
         .add_modifier(Modifier::BOLD);
     let feet = Style::default().fg(feet_c);
     let glint = Style::default().fg(eye_c);
@@ -799,7 +802,7 @@ pub fn render_inline_face_for_profile(
         format!("▐{expr}▌"),
         Style::default()
             .fg(fg)
-            .bg(FACE_BG)
+            .bg(theme_face_bg(theme))
             .add_modifier(Modifier::BOLD),
     )
 }
@@ -850,7 +853,7 @@ mod tests {
         let lines = render_mascot_lines_for_profile(
             MascotMood::Success,
             MascotProfile::Assistant,
-            UiTheme::Violet,
+            UiTheme::TokyoNight,
             0,
             0,
             false,
@@ -863,7 +866,7 @@ mod tests {
         let t0_lines = render_mascot_lines_for_profile(
             MascotMood::Thinking,
             MascotProfile::Assistant,
-            UiTheme::Violet,
+            UiTheme::TokyoNight,
             0,
             0,
             false,
@@ -872,7 +875,7 @@ mod tests {
         let t27_lines = render_mascot_lines_for_profile(
             MascotMood::Thinking,
             MascotProfile::Assistant,
-            UiTheme::Violet,
+            UiTheme::TokyoNight,
             27,
             0,
             false,
@@ -918,7 +921,7 @@ mod tests {
         }
         for mood in moods {
             for tick in 0..48 {
-                let lines = render_mascot_lines_for_profile(mood, MascotProfile::Assistant, UiTheme::Violet, tick, 7, false);
+                let lines = render_mascot_lines_for_profile(mood, MascotProfile::Assistant, UiTheme::TokyoNight, tick, 7, false);
                 assert_eq!(lines.len(), MASCOT_HEIGHT as usize);
                 for line in lines {
                     let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
@@ -927,7 +930,7 @@ mod tests {
                         "mood {mood:?} tick {tick} overflowed width: {w}"
                     );
                 }
-                let inline = render_inline_face_for_profile(mood, MascotProfile::Assistant, UiTheme::Violet, tick);
+                let inline = render_inline_face_for_profile(mood, MascotProfile::Assistant, UiTheme::TokyoNight, tick);
                 assert!(inline.content.width() <= 7);
                 let shimmer = render_shimmer_spans(mood, tick, 3, 12);
                 let sw: usize = shimmer.iter().map(|s| s.content.width()).sum();

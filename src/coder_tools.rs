@@ -15,19 +15,30 @@ pub fn walk_workspace_files<F>(root: &Path, mut visit: F)
 where
     F: FnMut(&Path, &str) -> bool,
 {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    const MAX_DEPTH: usize = 24;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            continue;
+        }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for ent in rd.flatten() {
+            let ft = match ent.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = ent.path();
             let name = ent.file_name().to_string_lossy().to_string();
-            if p.is_dir() {
+            if ft.is_dir() {
                 if !SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push(p);
+                    stack.push((p, depth + 1));
                 }
                 continue;
             }
-            if !visit(&p, &name) {
+            if ft.is_file() && !visit(&p, &name) {
                 return;
             }
         }
@@ -136,11 +147,15 @@ pub fn edit_file_multi(
 pub fn apply_unified_patch(cwd: &str, patch: &str, desc: &str) -> Result<Vec<String>> {
     struct FilePatch {
         path: String,
+        is_new: bool,
+        is_delete: bool,
         hunks: Vec<(Vec<String>, Vec<String>)>,
     }
 
     let mut file_patches: Vec<FilePatch> = Vec::new();
     let mut cur_path: Option<String> = None;
+    let mut cur_old_path: Option<String> = None;
+    let mut cur_new_devnull = false;
     let mut cur_hunks: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     let mut old_lines: Vec<String> = Vec::new();
     let mut new_lines: Vec<String> = Vec::new();
@@ -154,26 +169,37 @@ pub fn apply_unified_patch(cwd: &str, patch: &str, desc: &str) -> Result<Vec<Str
     };
 
     for raw in patch.lines() {
+        if let Some(rest) = raw.strip_prefix("--- ") {
+            let cleaned = rest.split('\t').next().unwrap_or(rest).trim();
+            let stripped = cleaned.strip_prefix("a/").unwrap_or(cleaned);
+            cur_old_path = Some(stripped.to_string());
+            continue;
+        }
         if let Some(rest) = raw.strip_prefix("+++ ") {
             flush_hunk(&mut in_hunk, &mut old_lines, &mut new_lines, &mut cur_hunks);
             if let Some(prev) = cur_path.take() {
                 if !cur_hunks.is_empty() {
+                    let is_new = cur_old_path.as_deref() == Some("/dev/null");
                     file_patches.push(FilePatch {
                         path: prev,
+                        is_new,
+                        is_delete: cur_new_devnull,
                         hunks: std::mem::take(&mut cur_hunks),
                     });
                 }
             }
-            let cleaned = rest
-                .split('\t')
-                .next()
-                .unwrap_or(rest)
-                .trim()
-                .trim_start_matches("b/");
-            cur_path = Some(cleaned.to_string());
+            let cleaned = rest.split('\t').next().unwrap_or(rest).trim();
+            if cleaned == "/dev/null" {
+                cur_new_devnull = true;
+                cur_path = cur_old_path.clone().filter(|p| p != "/dev/null");
+            } else {
+                cur_new_devnull = false;
+                let stripped = cleaned.strip_prefix("b/").unwrap_or(cleaned);
+                cur_path = Some(stripped.to_string());
+            }
             continue;
         }
-        if raw.starts_with("--- ") || raw.starts_with("diff ") || raw.starts_with("index ") {
+        if raw.starts_with("diff ") || raw.starts_with("index ") {
             continue;
         }
         if raw.starts_with("@@") {
@@ -185,6 +211,9 @@ pub fn apply_unified_patch(cwd: &str, patch: &str, desc: &str) -> Result<Vec<Str
             if let Some(line) = raw.strip_prefix(' ') {
                 old_lines.push(line.to_string());
                 new_lines.push(line.to_string());
+            } else if raw.is_empty() {
+                old_lines.push(String::new());
+                new_lines.push(String::new());
             } else if let Some(line) = raw.strip_prefix('-') {
                 old_lines.push(line.to_string());
             } else if let Some(line) = raw.strip_prefix('+') {
@@ -195,8 +224,11 @@ pub fn apply_unified_patch(cwd: &str, patch: &str, desc: &str) -> Result<Vec<Str
     flush_hunk(&mut in_hunk, &mut old_lines, &mut new_lines, &mut cur_hunks);
     if let Some(prev) = cur_path.take() {
         if !cur_hunks.is_empty() {
+            let is_new = cur_old_path.as_deref() == Some("/dev/null");
             file_patches.push(FilePatch {
                 path: prev,
+                is_new,
+                is_delete: cur_new_devnull,
                 hunks: cur_hunks,
             });
         }
@@ -206,11 +238,28 @@ pub fn apply_unified_patch(cwd: &str, patch: &str, desc: &str) -> Result<Vec<Str
     }
 
     // Phase 1: validate all hunks in memory before mutating disk.
-    let mut staged: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut staged: Vec<(PathBuf, String, String, bool)> = Vec::new();
     for fp in file_patches {
         let full = resolve_path(cwd, &fp.path);
+        if fp.is_new {
+            let mut content = Vec::new();
+            for (_, new_h) in &fp.hunks {
+                content.extend(new_h.iter().cloned());
+            }
+            let upd = if content.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", content.join("\n"))
+            };
+            staged.push((full, String::new(), upd, false));
+            continue;
+        }
         let original = fs::read_to_string(&full)
             .with_context(|| format!("Patch target missing: {}", full.display()))?;
+        if fp.is_delete {
+            staged.push((full, original, String::new(), true));
+            continue;
+        }
         let mut updated = original.clone();
         for (hi, (old_h, new_h)) in fp.hunks.iter().enumerate() {
             let needle = old_h.join("\n");
@@ -222,19 +271,36 @@ pub fn apply_unified_patch(cwd: &str, patch: &str, desc: &str) -> Result<Vec<Str
                     fp.path
                 ));
             }
-            if !updated.contains(&needle) {
+            let match_count = if needle.is_empty() {
+                1
+            } else {
+                updated.matches(&needle).count()
+            };
+            if match_count == 0 {
                 return Err(anyhow!("Patch hunk {} failed to match in {}", hi + 1, fp.path));
+            }
+            if match_count > 1 {
+                return Err(anyhow!(
+                    "Patch hunk {} is ambiguous ({match_count} matches) in {}; include more context lines",
+                    hi + 1,
+                    fp.path
+                ));
             }
             updated = updated.replacen(&needle, &repl, 1);
         }
-        staged.push((full, original, updated));
+        staged.push((full, original, updated, false));
     }
 
     // Phase 2: write all validated files with undo backups.
     let mut summary = Vec::new();
-    for (full, orig, upd) in staged {
-        let (entry, _) = undo::apply_file_edit(&full, &orig, &upd, desc, false)?;
-        summary.push(format!("patched {} (+{} -{})", full.display(), entry.added, entry.removed));
+    for (full, orig, upd, is_delete) in staged {
+        if is_delete {
+            undo::remove_file_with_backup(&full, desc)?;
+            summary.push(format!("deleted {}", full.display()));
+        } else {
+            let (entry, _) = undo::apply_file_edit(&full, &orig, &upd, desc, false)?;
+            summary.push(format!("patched {} (+{} -{})", full.display(), entry.added, entry.removed));
+        }
     }
     Ok(summary)
 }
@@ -486,5 +552,17 @@ mod tests {
         let (out, code) = run_code_exec("python", "print(sum([1, 2, 3, 4]))", ".", 10).await.unwrap();
         assert_eq!(code, 0);
         assert_eq!(out.trim(), "10");
+    }
+
+    #[test]
+    fn apply_unified_patch_creates_file_from_dev_null() {
+        let dir = std::env::temp_dir().join(format!("kiko_patch_new_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let patch = "--- /dev/null\n+++ b/hello.txt\n@@ -0,0 +1,2 @@\n+line one\n+line two\n";
+        let res = apply_unified_patch(dir.to_str().unwrap(), patch, "test new").unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(fs::read_to_string(dir.join("hello.txt")).unwrap(), "line one\nline two\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

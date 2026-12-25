@@ -138,10 +138,20 @@ pub fn build_payload_cached(
                     }));
                     i += 1;
                 }
-                api_messages.push(json!({
-                    "role": "user",
-                    "content": blocks,
-                }));
+                if !blocks.is_empty() {
+                    if let Some(last) = api_messages.last_mut() {
+                        if last.get("role").and_then(|r| r.as_str()) == Some("user") {
+                            if let Some(Value::Array(arr)) = last.get_mut("content") {
+                                arr.extend(blocks);
+                                continue;
+                            }
+                        }
+                    }
+                    api_messages.push(json!({
+                        "role": "user",
+                        "content": blocks,
+                    }));
+                }
             }
         }
     }
@@ -224,13 +234,12 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
         for block in content {
             match block.get("type").and_then(|t| t.as_str()) {
                 Some("thinking") => {
-                    if let Some(t) = block.get("thinking").and_then(|v| v.as_str()) {
-                        if !t.trim().is_empty() {
-                            reasoning_parts.push(t.trim());
-                        }
+                    let raw = block.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
+                    if !raw.is_empty() {
+                        reasoning_parts.push(raw);
                     }
                     if let Some(sig) = block.get("signature").and_then(|v| v.as_str()) {
-                        if !sig.is_empty() {
+                        if !sig.is_empty() && thinking_signature.is_none() {
                             thinking_signature = Some(sig.to_string());
                         }
                     }

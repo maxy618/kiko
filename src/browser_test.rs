@@ -202,6 +202,7 @@ impl BrowserSession {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("Failed launching {bin}"))?;
 
@@ -331,10 +332,11 @@ impl BrowserSession {
         let js = r#"(() => {
             document.querySelectorAll('[data-kiko-ref]').forEach(el => el.removeAttribute('data-kiko-ref'));
             const sel = 'a,button,input,textarea,select,[role=button],[role=link],[role=checkbox],[role=tab],[contenteditable=true]';
-            const els = Array.from(document.querySelectorAll(sel)).slice(0, 80);
+            const els = Array.from(document.querySelectorAll(sel));
             const items = [];
             let i = 1;
             for (const el of els) {
+                if (items.length >= 80) break;
                 const r = el.getBoundingClientRect();
                 const st = window.getComputedStyle(el);
                 if (r.width === 0 || r.height === 0 || st.visibility === 'hidden' || st.display === 'none') continue;
@@ -515,7 +517,8 @@ impl BrowserSession {
     }
 
     async fn resolve_xy(&mut self, ref_id: Option<&str>, a: &Value) -> Result<(f64, f64)> {
-        if let Some(r) = ref_id {
+        if let Some(raw_r) = ref_id {
+            let r = raw_r.trim().trim_start_matches('[').trim_end_matches(']');
             let ref_lit = serde_json::to_string(r).unwrap_or_else(|_| "\"\"".into());
             let js = format!(
                 "(() => {{ const el = document.querySelector(`[data-kiko-ref=${{{ref_lit}}}]`); if (!el) return null; const rc = el.getBoundingClientRect(); return JSON.stringify([rc.left+rc.width/2, rc.top+rc.height/2]); }})()"

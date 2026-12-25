@@ -102,6 +102,7 @@ impl PolicyGuard {
             .replace("2>/dev/null", "")
             .replace(">/dev/null", "")
             .replace("2>&1", "");
+        let subst_scan = strip_single_quoted_segments(trimmed);
         let lower = trimmed.to_lowercase();
         if unquoted.contains('>') {
             return Err(
@@ -111,7 +112,7 @@ impl PolicyGuard {
             );
         }
 
-        if unquoted.contains("$(") || unquoted.contains('`') {
+        if subst_scan.contains("$(") || subst_scan.contains('`') {
             return Err(
                 "POLICY_REJECT: command substitution (`$(...)` / backticks) is forbidden in check_system. \
                  Run direct inspection commands or use `run_command`."
@@ -162,11 +163,23 @@ impl PolicyGuard {
         let Some(ref root) = self.workspace_root else {
             return false;
         };
-        let p = Path::new(path);
-        let candidate = if p.is_absolute() {
-            p.to_path_buf()
+        let expanded = if let Some(rest) = path.strip_prefix("~/") {
+            match dirs::home_dir() {
+                Some(h) => h.join(rest),
+                None => return false,
+            }
+        } else if path == "~" {
+            match dirs::home_dir() {
+                Some(h) => h,
+                None => return false,
+            }
         } else {
-            root.join(p)
+            Path::new(path).to_path_buf()
+        };
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            root.join(expanded)
         };
         let norm_root = crate::sandbox::canonicalize_preserving_missing(root).unwrap_or_else(|_| root.to_path_buf());
         let norm_cand = crate::sandbox::canonicalize_preserving_missing(&candidate).unwrap_or(candidate);
@@ -303,17 +316,67 @@ fn strip_quoted_segments(s: &str) -> String {
     out
 }
 
+fn strip_single_quoted_segments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            out.push(ch);
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            out.push(ch);
+            continue;
+        }
+        if ch == '\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn has_standalone_ampersand(unquoted: &str) -> bool {
+    let bytes = unquoted.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let prev = if i > 0 { bytes[i - 1] } else { 0 };
+            let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+            if next == b'&' {
+                i += 2;
+                continue;
+            }
+            if prev == b'>' || next == b'>' {
+                i += 1;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_safe_dev_command(lower_cmd: &str) -> bool {
     let trimmed = lower_cmd.trim();
     let unquoted = strip_quoted_segments(trimmed);
-    // Reject shell chaining, redirection, command substitution, or newlines outside quotes.
+    let subst_scan = strip_single_quoted_segments(trimmed);
+    // Reject shell chaining, backgrounding, redirection, command substitution, or newlines.
     if unquoted.contains(';')
         || unquoted.contains("||")
         || unquoted.contains('|')
         || unquoted.contains('>')
         || unquoted.contains('<')
-        || unquoted.contains("$(")
-        || unquoted.contains('`')
+        || has_standalone_ampersand(&unquoted)
+        || subst_scan.contains("$(")
+        || subst_scan.contains('`')
         || unquoted.contains('\n')
     {
         return false;
@@ -600,5 +663,15 @@ mod tests {
         assert!(!is_safe_dev_command("cat a.txt > /etc/passwd"));
         assert!(!is_safe_dev_command("export x=$(id)"));
         assert!(!is_safe_dev_command("python3 -c 'print(1)'\nwhoami"));
+        assert!(!is_safe_dev_command("ls & shutdown -h now"));
+        assert!(!is_safe_dev_command("echo \"$(rm -rf /)\""));
+        let guard = PolicyGuard::new_with_profile(
+            "test".into(),
+            vec!["dnf".into()],
+            true,
+            Some(PathBuf::from("/tmp/some_ws")),
+        );
+        assert!(guard.validate_readonly("echo \"$(rm -rf /)\"").is_err());
+        assert!(!guard.is_inside_workspace("~/.bashrc"));
     }
 }

@@ -1471,6 +1471,28 @@ fn draw_fullscreen_prompt(
     let mut buf = String::with_capacity((w as usize) * (h as usize) + 2048);
     let _ = write!(buf, "\x1b[?2026h\x1b[0m");
 
+    let pal = theme.theme_palette();
+    let rgb_str = |(r, g, b): (u8, u8, u8)| format!("{r};{g};{b}");
+    let bg_rgb = rgb_str(pal.bg);
+    let card_rgb = rgb_str(pal.surface_card);
+    let active_rgb = rgb_str(pal.surface_active);
+    let keycap_rgb = rgb_str(pal.surface_keycap);
+    let face_rgb = rgb_str(pal.face_bg);
+    let border_rgb = rgb_str(pal.border);
+    let divider_rgb = rgb_str(pal.divider);
+    let bright_rgb = rgb_str(pal.text_bright);
+    let main_rgb = rgb_str(pal.text_main);
+    let muted_rgb = rgb_str(pal.text_muted);
+    let dim_rgb = rgb_str(pal.text_dim);
+    let ink_rgb = rgb_str(pal.ink_dark);
+    let secondary_rgb = rgb_str(pal.secondary);
+    let amber_rgb = rgb_str(pal.amber);
+    let red_rgb = rgb_str(pal.red);
+    let body_rgb = rgb_str(pal.accent);
+    let eye_rgb = rgb_str(pal.secondary);
+    let feet_rgb = rgb_str(pal.accent_soft);
+    let soft_rgb = rgb_str(pal.accent_soft);
+
     if w < 34 || h < 9 {
         let l1: String = "terminal too small".chars().take(w as usize).collect();
         let l2_raw = format!("{w}x{h} · min 34x9");
@@ -1480,14 +1502,14 @@ fn draw_fullscreen_prompt(
         let x1 = (w as usize).saturating_sub(l1.width()) / 2;
         let x2 = (w as usize).saturating_sub(l2.width()) / 2;
         for row in 0..h {
-            let _ = write!(buf, "\x1b[{};1H\x1b[2K", row + 1);
+            let _ = write!(buf, "\x1b[{};1H\x1b[48;2;{bg_rgb}m\x1b[2K", row + 1);
             if row == y1 {
-                let _ = write!(buf, "\x1b[{};{}H\x1b[1;38;2;245;158;11m{l1}\x1b[0m", row + 1, x1 + 1);
+                let _ = write!(buf, "\x1b[{};{}H\x1b[1;38;2;{amber_rgb};48;2;{bg_rgb}m{l1}\x1b[0m", row + 1, x1 + 1);
             } else if row == y2 && y2 != y1 {
-                let _ = write!(buf, "\x1b[{};{}H\x1b[38;2;148;163;184m{l2}\x1b[0m", row + 1, x2 + 1);
+                let _ = write!(buf, "\x1b[{};{}H\x1b[38;2;{muted_rgb};48;2;{bg_rgb}m{l2}\x1b[0m", row + 1, x2 + 1);
             }
         }
-        let _ = write!(buf, "\x1b[?2026l");
+        let _ = write!(buf, "\x1b[0m\x1b[?2026l");
         let mut stdout = io::stdout();
         let _ = stdout.write_all(buf.as_bytes());
         let _ = stdout.flush();
@@ -1496,18 +1518,14 @@ fn draw_fullscreen_prompt(
 
     let w_us = w as usize;
     let inner_w = w_us.saturating_sub(4);
-    let border_col = "\x1b[38;2;58;62;86m";
-    let reset = "\x1b[0m";
+    let border_col = format!("\x1b[38;2;{border_rgb};48;2;{bg_rgb}m");
+    let reset = format!("\x1b[0;48;2;{bg_rgb}m");
 
     let mascot_prof = match (profile, coder_mode) {
         (AgentProfile::Assistant, _) => crate::tui::mascot::MascotProfile::Assistant,
         (AgentProfile::Coder, CoderSubMode::Build | CoderSubMode::Persist) => crate::tui::mascot::MascotProfile::CoderBuild,
         (AgentProfile::Coder, CoderSubMode::Architect) => crate::tui::mascot::MascotProfile::CoderArchitect,
     };
-    let ((br, bg, bb), (er, eg, eb), (fr, fg, fb)) = theme.palette();
-    let body_rgb = format!("{br};{bg};{bb}");
-    let eye_rgb = format!("{er};{eg};{eb}");
-    let feet_rgb = format!("{fr};{fg};{fb}");
     let cap_glyph = mascot_prof.walker_top_glyph();
     let antenna_glyph = mascot_prof.walker_antenna(tick);
 
@@ -1521,7 +1539,7 @@ fn draw_fullscreen_prompt(
         let pad_r = inner_w.saturating_sub(content_cols);
         let _ = write!(
             buf,
-            "\x1b[{};1H{border_col}│{reset} {content}{} {border_col}│{reset}",
+            "\x1b[{};1H{border_col}│{reset} {content}{} {border_col}│\x1b[0m",
             y + 1,
             " ".repeat(pad_r)
         );
@@ -1530,7 +1548,7 @@ fn draw_fullscreen_prompt(
     // Row 0: top rounded border
     let _ = write!(
         buf,
-        "\x1b[1;1H{border_col}╭{}╮{reset}",
+        "\x1b[1;1H{border_col}╭{}╮\x1b[0m",
         "─".repeat(w_us.saturating_sub(2))
     );
 
@@ -1542,19 +1560,19 @@ fn draw_fullscreen_prompt(
     let sub_fg = match (profile, coder_mode, depth) {
         (AgentProfile::Coder, CoderSubMode::Build, _) => eye_rgb.as_str(),
         (AgentProfile::Coder, CoderSubMode::Architect, _) => body_rgb.as_str(),
-        (AgentProfile::Coder, CoderSubMode::Persist, _) => "245;158;11",
-        (AgentProfile::Assistant, _, AssistantDepth::Fast) => "103;232;249",
+        (AgentProfile::Coder, CoderSubMode::Persist, _) => amber_rgb.as_str(),
+        (AgentProfile::Assistant, _, AssistantDepth::Fast) => secondary_rgb.as_str(),
         (AgentProfile::Assistant, _, AssistantDepth::Deep | AssistantDepth::Auto) => eye_rgb.as_str(),
     };
     let mut header = format!(
-        "\x1b[1;38;2;15;23;42;48;2;{body_rgb}m kiko {reset} \x1b[1;38;2;15;23;42;48;2;56;189;248m {distro_tag} {reset} \x1b[1;38;2;15;23;42;48;2;{body_rgb}m {} {reset} \x1b[1;38;2;{sub_fg};48;2;34;37;54m {sub_lbl} {reset}",
+        "\x1b[1;38;2;{ink_rgb};48;2;{body_rgb}m kiko {reset} \x1b[1;38;2;{ink_rgb};48;2;{secondary_rgb}m {distro_tag} {reset} \x1b[1;38;2;{ink_rgb};48;2;{body_rgb}m {} {reset} \x1b[1;38;2;{sub_fg};48;2;{keycap_rgb}m {sub_lbl} {reset}",
         profile.display_name()
     );
     let mut used_h = 6 + 1 + distro_tag.width() + 2 + 1 + profile.display_name().len() + 2 + 1 + sub_lbl.len() + 2;
     if let Some(pl) = pipe_lines {
         let p_chip = format!(" pipe:{pl}L ");
         if used_h + p_chip.len() + 2 <= inner_w {
-            header.push_str(&format!(" \x1b[1;38;2;103;232;249;48;2;24;54;66m{p_chip}{reset}"));
+            header.push_str(&format!(" \x1b[1;38;2;{secondary_rgb};48;2;{card_rgb}m{p_chip}{reset}"));
             used_h += 1 + p_chip.len();
         }
     }
@@ -1569,7 +1587,7 @@ fn draw_fullscreen_prompt(
     let m_pill_w = m_short.width() + 2;
     if inner_w > used_h + m_pill_w + 2 {
         let gap = inner_w - used_h - m_pill_w;
-        header.push_str(&format!("{}\x1b[38;2;148;163;184;48;2;34;37;54m {m_short} {reset}", " ".repeat(gap)));
+        header.push_str(&format!("{}\x1b[38;2;{muted_rgb};48;2;{keycap_rgb}m {m_short} {reset}", " ".repeat(gap)));
         used_h = inner_w;
     }
     push_framed_row(&mut buf, 1, &header, used_h);
@@ -1625,7 +1643,7 @@ fn draw_fullscreen_prompt(
         let popup_w = inner_w.clamp(24, 58).min(inner_w);
         let inner_pw = popup_w.saturating_sub(2);
         let is_cmd = ac_items[0].is_command;
-        let ac_rgb = if is_cmd { eye_rgb.as_str() } else { "103;232;249" };
+        let ac_rgb = if is_cmd { eye_rgb.as_str() } else { secondary_rgb.as_str() };
         let px = cursor_col.saturating_sub(4).min(inner_w.saturating_sub(popup_w));
         let total_h = vis.len() + 2;
         let top_y = ground_y.saturating_sub(total_h as u16);
@@ -1665,11 +1683,11 @@ fn draw_fullscreen_prompt(
             };
             let body_ansi = if active {
                 format!(
-                    "\x1b[38;2;{ac_rgb}m│{reset}\x1b[48;2;36;40;60;1;38;2;{ac_rgb}m▸ {name_pad}\x1b[0;48;2;36;40;60;38;2;203;213;225m {desc_fit} {reset}\x1b[38;2;{ac_rgb}m│{reset}"
+                    "\x1b[38;2;{ac_rgb}m│{reset}\x1b[48;2;{active_rgb};1;38;2;{ac_rgb}m▸ {name_pad}\x1b[0;48;2;{active_rgb};38;2;{main_rgb}m {desc_fit} {reset}\x1b[38;2;{ac_rgb}m│{reset}"
                 )
             } else {
                 format!(
-                    "\x1b[38;2;{ac_rgb}m│{reset}  \x1b[38;2;226;232;240m{name_pad}\x1b[38;2;100;116;139m {desc_fit} {reset}\x1b[38;2;{ac_rgb}m│{reset}"
+                    "\x1b[38;2;{ac_rgb}m│{reset}  \x1b[38;2;{bright_rgb}m{name_pad}\x1b[38;2;{dim_rgb}m {desc_fit} {reset}\x1b[38;2;{ac_rgb}m│{reset}"
                 )
             };
             let _ = body_ansi.len();
@@ -1681,7 +1699,7 @@ fn draw_fullscreen_prompt(
             top_y + 1 + vis.len() as u16,
             px,
             popup_w,
-            format!("\x1b[38;2;{ac_rgb}m╰─\x1b[38;2;100;116;139m{footer}\x1b[38;2;{ac_rgb}m{}{dn_ind}╯{reset}", "─".repeat(f_rem.saturating_sub(1))),
+            format!("\x1b[38;2;{ac_rgb}m╰─\x1b[38;2;{dim_rgb}m{footer}\x1b[38;2;{ac_rgb}m{}{dn_ind}╯{reset}", "─".repeat(f_rem.saturating_sub(1))),
         ));
         rows
     } else {
@@ -1705,11 +1723,11 @@ fn draw_fullscreen_prompt(
                 } else if sy == base_y {
                     Some((pad, 8, format!(" \x1b[38;2;{body_rgb}m{cap_glyph}{reset}")))
                 } else if sy == base_y + 1 {
-                    Some((pad, 8, format!(" \x1b[38;2;{body_rgb}m▐\x1b[1;38;2;{eye_rgb};48;2;26;29;44m {eyes} {reset}\x1b[38;2;{body_rgb}m▌{reset}")))
+                    Some((pad, 8, format!(" \x1b[38;2;{body_rgb}m▐\x1b[1;38;2;{eye_rgb};48;2;{face_rgb}m {eyes} {reset}\x1b[38;2;{body_rgb}m▌{reset}")))
                 } else if sy == base_y + 2 {
                     Some((pad, 7, format!("  \x1b[38;2;{feet_rgb}m{feet}{reset}")))
                 } else if hop_off == 1 && sy == ground_y.saturating_sub(1) {
-                    Some((pad, 7, format!("  \x1b[38;2;58;64;92m·····{reset}")))
+                    Some((pad, 7, format!("  \x1b[38;2;{dim_rgb}m·····{reset}")))
                 } else {
                     None
                 }
@@ -1718,12 +1736,12 @@ fn draw_fullscreen_prompt(
             });
 
         if let Some((ox, ow, sprite)) = overlay {
-            let left = format_sky_row(sy as usize, ox, tick, seed, None);
+            let left = format_sky_row(sy as usize, ox, tick, seed, None, pal);
             let left_pad = ox.saturating_sub(strip_ansi_width(&left));
             let right_start = (ox + ow).min(inner_w);
             let right_w = inner_w.saturating_sub(right_start);
             let right = if right_w > 0 {
-                format_sky_row(sy as usize, right_w, tick, seed.wrapping_add(57), None)
+                format_sky_row(sy as usize, right_w, tick, seed.wrapping_add(57), None, pal)
             } else {
                 String::new()
             };
@@ -1739,7 +1757,7 @@ fn draw_fullscreen_prompt(
             }
             push_framed_row(&mut buf, sy, &row_s, ox + ow + right_w);
         } else {
-            let sky = format_sky_row(sy as usize, inner_w, tick, seed, None);
+            let sky = format_sky_row(sy as usize, inner_w, tick, seed, None, pal);
             let sw = strip_ansi_width(&sky);
             push_framed_row(&mut buf, sy, &sky, sw);
         }
@@ -1749,11 +1767,11 @@ fn draw_fullscreen_prompt(
         let mut g = String::with_capacity(inner_w * 2);
         for col in 0..inner_w {
             if (col + seed) % 19 == 0 {
-                g.push_str("\x1b[38;2;76;84;122m╵\x1b[0m");
+                g.push_str(&format!("\x1b[38;2;{dim_rgb}m╵{reset}"));
             } else if (col + seed) % 13 == 0 {
-                g.push_str("\x1b[38;2;64;72;104m·\x1b[0m");
+                g.push_str(&format!("\x1b[38;2;{border_rgb}m·{reset}"));
             } else {
-                g.push_str("\x1b[38;2;46;50;74m─\x1b[0m");
+                g.push_str(&format!("\x1b[38;2;{divider_rgb}m─{reset}"));
             }
         }
         push_framed_row(&mut buf, ground_y, &g, inner_w);
@@ -1765,7 +1783,7 @@ fn draw_fullscreen_prompt(
             let (stage, dl, tot, pct) = progress.snapshot();
             let filled = (pct.min(100) as usize * 10) / 100;
             let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
-            let s = format!("\x1b[1;38;2;244;114;182m↓ {stage}{reset} \x1b[38;2;{eye_rgb}m{bar}{reset} {pct}% ({:.1}/{:.1} MiB)", dl as f64 / (1024.0 * 1024.0), tot as f64 / (1024.0 * 1024.0));
+            let s = format!("\x1b[1;38;2;{red_rgb}m↓ {stage}{reset} \x1b[38;2;{eye_rgb}m{bar}{reset} {pct}% ({:.1}/{:.1} MiB)", dl as f64 / (1024.0 * 1024.0), tot as f64 / (1024.0 * 1024.0));
             let w_est = strip_ansi_width(&s);
             (s, w_est)
         }
@@ -1773,16 +1791,16 @@ fn draw_fullscreen_prompt(
             let bars = recorder.equalizer_bars();
             let eq = render_waveform_ansi(&bars, tick);
             let secs = started_at.elapsed().as_secs();
-            let s = format!("\x1b[1;38;2;244;114;182m● {}:{:02}{reset} {eq} \x1b[38;2;148;163;184mlistening...{reset}", secs / 60, secs % 60);
+            let s = format!("\x1b[1;38;2;{red_rgb}m● {}:{:02}{reset} {eq} \x1b[38;2;{muted_rgb}mlistening...{reset}", secs / 60, secs % 60);
             let w_est = strip_ansi_width(&s);
             (s, w_est)
         }
         BarVoiceState::Transcribing { .. } => {
-            (format!("\x1b[38;2;192;132;252mtranscribing...{reset}"), 15)
+            (format!("\x1b[38;2;{body_rgb}mtranscribing...{reset}"), 15)
         }
         BarVoiceState::Idle => {
             let placeholder = if profile == AgentProfile::Coder {
-                "ask anything, /swarm, /research, or @pdf..."
+                "ask anything, /swarm, @reviewer, or @playtest..."
             } else {
                 "ask anything, /research, /remember, or @mcp..."
             };
@@ -1790,33 +1808,33 @@ fn draw_fullscreen_prompt(
             if let Some(n) = notice {
                 let ns: String = n.chars().take(p_avail).collect();
                 let nw = 2 + ns.width();
-                (format!("\x1b[1;38;2;{body_rgb}m»{reset} \x1b[38;2;245;158;11m{ns}{reset}"), nw)
+                (format!("\x1b[1;38;2;{body_rgb}m»{reset} \x1b[38;2;{amber_rgb}m{ns}{reset}"), nw)
             } else if state.is_empty() {
                 let cur = if (tick / 7) % 2 == 0 {
-                    format!("\x1b[38;2;{eye_rgb}m▏\x1b[0m")
+                    format!("\x1b[38;2;{eye_rgb}m▏{reset}")
                 } else {
                     " ".to_string()
                 };
                 let ph: String = placeholder.chars().take(p_avail.saturating_sub(1)).collect();
                 let pw = 3 + ph.width();
-                (format!("\x1b[1;38;2;{body_rgb}m»{reset} {cur}\x1b[38;2;100;116;139m{ph}{reset}"), pw)
+                (format!("\x1b[1;38;2;{body_rgb}m»{reset} {cur}\x1b[38;2;{dim_rgb}m{ph}{reset}"), pw)
             } else {
                 let segs = state.visible_segments(p_avail.max(4));
                 let mut s = format!("\x1b[1;38;2;{body_rgb}m»{reset} ");
                 let mut uw = 2usize;
                 if segs.2 {
-                    s.push_str("\x1b[38;2;100;116;139m‹\x1b[0m");
+                    s.push_str(&format!("\x1b[38;2;{dim_rgb}m‹{reset}"));
                     uw += 1;
                 }
                 for seg in &segs.0 {
                     match seg {
                         DisplaySegment::Text(t) => {
                             uw += t.width();
-                            s.push_str(&format!("\x1b[38;2;248;250;252m{t}{reset}"));
+                            s.push_str(&format!("\x1b[38;2;{bright_rgb}m{t}{reset}"));
                         }
                         DisplaySegment::PasteBadge(b) => {
                             uw += b.width();
-                            s.push_str(&format!("\x1b[38;2;103;232;249;48;2;24;54;66m{b}{reset}"));
+                            s.push_str(&format!("\x1b[38;2;{secondary_rgb};48;2;{card_rgb}m{b}{reset}"));
                         }
                     }
                 }
@@ -1826,11 +1844,11 @@ fn draw_fullscreen_prompt(
                     match seg {
                         DisplaySegment::Text(t) => {
                             uw += t.width();
-                            s.push_str(&format!("\x1b[38;2;248;250;252m{t}{reset}"));
+                            s.push_str(&format!("\x1b[38;2;{bright_rgb}m{t}{reset}"));
                         }
                         DisplaySegment::PasteBadge(b) => {
                             uw += b.width();
-                            s.push_str(&format!("\x1b[38;2;103;232;249;48;2;24;54;66m{b}{reset}"));
+                            s.push_str(&format!("\x1b[38;2;{secondary_rgb};48;2;{card_rgb}m{b}{reset}"));
                         }
                     }
                 }
@@ -1868,7 +1886,7 @@ fn draw_fullscreen_prompt(
         };
         let gap1_r = right1_target.saturating_sub(left1_plain).max(2);
         let r1 = format!(
-            "\x1b[38;2;148;163;184mtab{reset}    \x1b[1;38;2;{body_rgb}m{p_lbl}{reset}{}\x1b[38;2;148;163;184mctrl+k{reset}  \x1b[38;2;226;232;240m{m_shown}{reset}{}\x1b[38;2;244;114;182m{voice_key_pad}{reset} \x1b[38;2;100;116;139mvoice{reset}",
+            "\x1b[38;2;{muted_rgb}mtab{reset}    \x1b[1;38;2;{body_rgb}m{p_lbl}{reset}{}\x1b[38;2;{muted_rgb}mctrl+k{reset}  \x1b[38;2;{main_rgb}m{m_shown}{reset}{}\x1b[38;2;{red_rgb}m{voice_key_pad}{reset} \x1b[38;2;{dim_rgb}mvoice{reset}",
             " ".repeat(gap1_c1),
             " ".repeat(gap1_r),
         );
@@ -1880,27 +1898,27 @@ fn draw_fullscreen_prompt(
         let left2_plain = used2_c1 + gap2_c1 + used2_c2;
         let gap2_r = right1_target.saturating_sub(left2_plain).max(2);
         let mut r2 = format!(
-            "\x1b[38;2;148;163;184mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}{}\x1b[38;2;148;163;184mctrl+t{reset}  \x1b[38;2;196;181;253m{eff_lbl}{reset}{}\x1b[38;2;148;163;184mctrl+p{reset} \x1b[38;2;100;116;139msettings{reset}",
+            "\x1b[38;2;{muted_rgb}mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}{}\x1b[38;2;{muted_rgb}mctrl+t{reset}  \x1b[38;2;{soft_rgb}m{eff_lbl}{reset}{}\x1b[38;2;{muted_rgb}mctrl+p{reset} \x1b[38;2;{dim_rgb}msettings{reset}",
             " ".repeat(gap2_c1),
             " ".repeat(gap2_r),
         );
         let mut r2_w = left2_plain + gap2_r + right2_w;
         if show_ver {
             let vgap = inner_w.saturating_sub(r2_w + ver.len());
-            r2.push_str(&format!("{}\x1b[38;2;71;85;105m{ver}{reset}", " ".repeat(vgap)));
+            r2.push_str(&format!("{}\x1b[38;2;{dim_rgb}m{ver}{reset}", " ".repeat(vgap)));
             r2_w = inner_w;
         }
         push_framed_row(&mut buf, y1 + 1, &r2, r2_w);
     } else if inner_w >= 44 {
-        let r1 = format!("\x1b[38;2;148;163;184mtab{reset} \x1b[1;38;2;{body_rgb}m{}{reset}  \x1b[38;2;148;163;184mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}", profile.display_name());
-        let r2 = format!("\x1b[38;2;148;163;184mctrl+k{reset} model  \x1b[38;2;148;163;184mctrl+t{reset} {eff_lbl}");
-        let r3 = format!("\x1b[38;2;244;114;182m{voice_badge}{reset} voice  \x1b[38;2;148;163;184mctrl+p{reset} settings  \x1b[38;2;71;85;105m{ver}{reset}");
+        let r1 = format!("\x1b[38;2;{muted_rgb}mtab{reset} \x1b[1;38;2;{body_rgb}m{}{reset}  \x1b[38;2;{muted_rgb}mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}", profile.display_name());
+        let r2 = format!("\x1b[38;2;{muted_rgb}mctrl+k{reset} model  \x1b[38;2;{muted_rgb}mctrl+t{reset} {eff_lbl}");
+        let r3 = format!("\x1b[38;2;{red_rgb}m{voice_badge}{reset} voice  \x1b[38;2;{muted_rgb}mctrl+p{reset} settings  \x1b[38;2;{dim_rgb}m{ver}{reset}");
         push_framed_row(&mut buf, y1, &r1, strip_ansi_width(&r1));
         push_framed_row(&mut buf, y1 + 1, &r2, strip_ansi_width(&r2));
         push_framed_row(&mut buf, y1 + 2, &r3, strip_ansi_width(&r3));
     } else {
-        let r1 = format!("\x1b[38;2;148;163;184mtab{reset} {} \x1b[38;2;148;163;184m^g{reset} {sub_lbl}", profile.display_name());
-        let r2 = format!("\x1b[38;2;148;163;184m^k{reset} mdl \x1b[38;2;148;163;184m^p{reset} cfg \x1b[38;2;71;85;105m{ver}{reset}");
+        let r1 = format!("\x1b[38;2;{muted_rgb}mtab{reset} {}  \x1b[38;2;{muted_rgb}mctrl+g{reset} {sub_lbl}", profile.display_name());
+        let r2 = format!("\x1b[38;2;{muted_rgb}mctrl+k{reset} model  \x1b[38;2;{muted_rgb}mctrl+p{reset} cfg");
         push_framed_row(&mut buf, y1, &r1, strip_ansi_width(&r1));
         push_framed_row(&mut buf, y1 + 1, &r2, strip_ansi_width(&r2));
     }
@@ -1913,7 +1931,7 @@ fn draw_fullscreen_prompt(
     // Bottom rounded border
     let _ = write!(
         buf,
-        "\x1b[{};1H{border_col}╰{}╯{reset}\x1b[?2026l",
+        "\x1b[{};1H{border_col}╰{}╯\x1b[0m\x1b[?2026l",
         h,
         "─".repeat(w_us.saturating_sub(2))
     );
@@ -1951,6 +1969,7 @@ fn format_sky_row(
     tick: usize,
     seed: usize,
     skip_range: Option<(usize, usize)>,
+    pal: crate::config::ThemePalette,
 ) -> String {
     let target = (width / 15).clamp(2, 5);
     let usable = width.saturating_sub(2).max(1);
@@ -1990,13 +2009,14 @@ fn format_sky_row(
             out.push_str(&" ".repeat(col - cur));
         }
         let phase = (tick + off) % 48;
-        let (glyph, rgb) = match phase {
-            0 | 47 => ("✦", "168;152;226"),
-            1 | 2 | 45 | 46 => ("✧", "132;124;196"),
-            3..=6 | 41..=44 => ("∙", "76;84;122"),
-            _ => ("·", "46;52;78"),
+        let (glyph, (sr, sg, sb)) = match phase {
+            0 | 47 => ("✦", pal.star_hi),
+            1 | 2 | 45 | 46 => ("✧", pal.star_mid),
+            3..=6 | 41..=44 => ("∙", pal.star_lo),
+            _ => ("·", pal.border),
         };
-        out.push_str(&format!("\x1b[38;2;{rgb}m{glyph}\x1b[0m"));
+        let (br, bg, bb) = pal.bg;
+        out.push_str(&format!("\x1b[38;2;{sr};{sg};{sb};48;2;{br};{bg};{bb}m{glyph}\x1b[0;48;2;{br};{bg};{bb}m"));
         cur = col + 1;
     }
     out
@@ -2263,9 +2283,10 @@ mod tests {
 
     #[test]
     fn sky_row_is_deterministic_and_bounded() {
+        let pal = UiTheme::default().theme_palette();
         for width in [12usize, 30, 80, 160] {
-            let r1 = format_sky_row(2, width, 10, 77, Some((10, 22)));
-            let r2 = format_sky_row(2, width, 10, 77, Some((10, 22)));
+            let r1 = format_sky_row(2, width, 10, 77, Some((10, 22)), pal);
+            let r2 = format_sky_row(2, width, 10, 77, Some((10, 22)), pal);
             assert_eq!(r1, r2);
         }
     }

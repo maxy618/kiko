@@ -524,9 +524,12 @@ fn build_full_dossier(
 
     out.push_str("## Ranked Evidence Passages\n");
     for (i, p) in passages.iter().enumerate() {
-        let cite = url_to_idx.get(p.url.as_str()).copied().unwrap_or(1);
+        let cite_badge = match url_to_idx.get(p.url.as_str()).copied() {
+            Some(c) => format!("[{c}] "),
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "\n### {}. [{cite}] {} (score {:.2})\nURL: {}\n{}\n",
+            "\n### {}. {cite_badge}{} (score {:.2})\nURL: {}\n{}\n",
             i + 1,
             p.title,
             p.score,
@@ -598,15 +601,22 @@ pub fn run_local_discovery(topic: &str, cwd: &str) -> Vec<ScoredPassage> {
         }
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for ent in rd.flatten() {
+            let ft = match ent.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = ent.path();
             let name = ent.file_name().to_string_lossy().to_string();
-            if p.is_dir() {
+            if ft.is_dir() {
                 if !crate::coder_tools::SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') {
                     stack.push((p, depth + 1));
                 }
                 continue;
             }
-            let meta_ok = ent.metadata().map(|m| m.len() <= 200_000).unwrap_or(false);
+            let meta_ok = ft.is_file() && ent.metadata().map(|m| m.len() <= 200_000).unwrap_or(false);
             if !meta_ok {
                 continue;
             }
@@ -803,7 +813,7 @@ where
     }
 
     // ── Round 2: Primary document reading & semantic passage mining ─────────
-    if Instant::now() < deadline && !ranked_sources.is_empty() {
+    if target_depth >= 2 && Instant::now() < deadline && !ranked_sources.is_empty() {
         let to_read = pick_diverse_urls(&ranked_sources, &visited, 4.min(source_cap));
         if !to_read.is_empty() {
             on_progress(format!(
@@ -848,7 +858,7 @@ where
 
     // ── Round 3: Recursive follow-up search & citation traversal ────────────
     let followup_terms = extract_followup_terms(topic, &all_passages, 4);
-    if target_depth >= 2 && Instant::now() < deadline {
+    if target_depth >= 3 && Instant::now() < deadline {
         on_progress(format!("round {target_depth}/{target_depth} · recursive follow-up"));
 
         let mut follow_queries = Vec::new();

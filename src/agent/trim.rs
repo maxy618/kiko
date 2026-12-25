@@ -704,9 +704,12 @@ pub fn compact_messages_if_needed(
         sections.push(format!("Earlier Steps:\n- {}", notes.join("\n- ")));
     }
 
-    let mut next = Vec::with_capacity(messages.len() - cut + 2);
+    let mut next = Vec::with_capacity(messages.len() - cut + 3);
     next.push(messages[0].clone());
     next.push(Message::assistant(sections.join("\n\n"), Vec::new()));
+    if cut < messages.len() && messages[cut].role == Role::Assistant {
+        next.push(Message::user("[Resuming from checkpoint]".to_string()));
+    }
     next.extend(messages[cut..].iter().cloned());
     *messages = next;
     true
@@ -741,7 +744,7 @@ fn is_dcp_dedupable_tool(name: &str) -> bool {
 fn is_dcp_protected_tool(name: &str) -> bool {
     matches!(
         name,
-        "update_todo" | "memory_write" | "finish" | "ask_user" | "swarm" | "connect_mcp"
+        "update_todo" | "memory_save" | "memory_forget" | "finish" | "ask_user" | "swarm" | "connect_mcp"
     )
 }
 
@@ -802,7 +805,8 @@ pub fn apply_dcp_view(messages: &[Message]) -> Vec<Message> {
         if pos_rank < stale_cutoff && out[idx].content.chars().count() > 360 {
             let txt = &out[idx].content;
             let is_err = txt.starts_with("Error:")
-                || txt.contains("exit_code: ") && !txt.contains("exit_code: 0\n")
+                || (txt.contains("exit_code: ") && !txt.contains("exit_code: 0\n"))
+                || (txt.contains("exit ") && !txt.contains("exit 0"))
                 || txt.contains("FAILED")
                 || txt.contains("error[E");
             if is_err {
@@ -1069,5 +1073,11 @@ mod tests {
         assert!(view[4].content.contains("[full output in #1]"));
         assert!(view[6].content.contains("keep protected"));
         assert!(view[8].content.contains("latest content"));
+    }
+
+    #[test]
+    fn dcp_protects_memory_save_and_forget() {
+        assert!(is_dcp_protected_tool("memory_save"));
+        assert!(is_dcp_protected_tool("memory_forget"));
     }
 }

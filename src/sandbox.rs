@@ -24,9 +24,13 @@ impl SandboxEnforcer {
     pub fn new(policy: SandboxPolicy) -> Self {
         let canonical_root = match &policy {
             SandboxPolicy::Host => None,
-            SandboxPolicy::WorkspaceJail { root, .. } | SandboxPolicy::ReadOnly { root } => {
+            SandboxPolicy::WorkspaceJail { root, .. } => {
                 let p = PathBuf::from(root);
                 let _ = fs::create_dir_all(&p);
+                Some(fs::canonicalize(&p).unwrap_or(p))
+            }
+            SandboxPolicy::ReadOnly { root } => {
+                let p = PathBuf::from(root);
                 Some(fs::canonicalize(&p).unwrap_or(p))
             }
         };
@@ -150,49 +154,70 @@ impl SandboxEnforcer {
     }
 }
 
-/// Normalizes `path` lexically (eliminating all `..` segments), canonicalizes
-/// the longest existing ancestor to catch symlink escapes, and appends any
-/// remaining nonexistent normal components.
+/// Resolves `path` component-by-component following symlinks (including dangling
+/// symlinks!) up to 32 hops so dangling symlinks cannot escape the sandbox root.
 pub(crate) fn canonicalize_preserving_missing(path: &Path) -> Result<PathBuf> {
-    let mut normalized = PathBuf::new();
-    for c in path.components() {
-        match c {
+    const MAX_HOPS: usize = 32;
+    let mut pending: std::collections::VecDeque<std::ffi::OsString> = path
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+
+    while let Some(seg) = pending.pop_front() {
+        let comp = Path::new(&seg)
+            .components()
+            .next()
+            .unwrap_or(Component::CurDir);
+        match comp {
             Component::CurDir => {}
+            Component::RootDir => {
+                resolved.clear();
+                resolved.push(Component::RootDir);
+            }
+            Component::Prefix(p) => {
+                resolved.push(p.as_os_str());
+            }
             Component::ParentDir => {
-                if !normalized.pop() {
-                    normalized.push(Component::RootDir);
+                if resolved.components().count() > 1 {
+                    resolved.pop();
+                } else if resolved.as_os_str().is_empty() {
+                    resolved.push(Component::RootDir);
                 }
             }
-            Component::Normal(seg) => normalized.push(seg),
-            Component::RootDir => normalized.push(Component::RootDir),
-            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::Normal(name) => {
+                let next = resolved.join(name);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_HOPS {
+                            return Err(anyhow!(
+                                "Symlink recursion limit exceeded for '{}'",
+                                path.display()
+                            ));
+                        }
+                        let target = fs::read_link(&next)?;
+                        if target.is_absolute() {
+                            resolved.clear();
+                            resolved.push(Component::RootDir);
+                        }
+                        let owned: Vec<std::ffi::OsString> = target
+                            .components()
+                            .map(|c| c.as_os_str().to_os_string())
+                            .collect();
+                        for tc in owned.into_iter().rev() {
+                            pending.push_front(tc);
+                        }
+                    }
+                    _ => {
+                        resolved = next;
+                    }
+                }
+            }
         }
     }
-
-    let mut existing = normalized.clone();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name().map(|s| s.to_os_string()) else {
-            break;
-        };
-        let parent = match existing.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => break,
-        };
-        tail.push(name);
-        existing = parent;
-    }
-
-    let mut out = if existing.exists() {
-        fs::canonicalize(&existing)?
-    } else {
-        existing
-    };
-    tail.reverse();
-    for seg in tail {
-        out.push(seg);
-    }
-    Ok(out)
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -265,6 +290,20 @@ mod tests {
         assert!(jail_sh.check_shell("rm -rf /").is_err());
         assert!(!jail_sh.allow_network());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dangling_symlink_cannot_escape_jail() {
+        let root = tmp_dir("dangling");
+        let escape_link = root.join("link_out");
+        let _ = symlink("/etc/nonexistent_kiko_escape_target", &escape_link);
+        let jail = SandboxEnforcer::new(SandboxPolicy::WorkspaceJail {
+            root: root.to_string_lossy().to_string(),
+            allow_shell: false,
+            allow_network: false,
+        });
+        assert!(jail.resolve_path(&root, "link_out", true).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -82,7 +82,7 @@ impl WebSearcher {
     pub async fn search_recursive(&self, query: &str, scope: Option<&str>) -> Result<(String, String, usize)> {
         let sc = scope.unwrap_or("web").to_lowercase();
         let hits = if sc != "web" {
-            self.search(query, Some(&sc)).await.unwrap_or_default()
+            self.search(query, Some(&sc)).await?
         } else {
             self.search_intent_fanout(query).await
         };
@@ -124,8 +124,8 @@ impl WebSearcher {
             }
         }
 
-        // Round 2b: automatic single follow-up query when coverage is still thin.
-        if ranked.len() < 3 || (passages.is_empty() && avg_snip < 90) {
+        // Round 2b: automatic single follow-up query when coverage is still thin (web scope only).
+        if sc == "web" && (ranked.len() < 3 || (passages.is_empty() && avg_snip < 90)) {
             let refined = compact_search_keywords(query, 5);
             if !refined.is_empty() && !refined.eq_ignore_ascii_case(query.trim()) {
                 let (w2, c2, g2) = tokio::join!(
@@ -457,12 +457,16 @@ impl WebSearcher {
         let filter_terms: Vec<String> = tokens[1..].iter().map(|s| s.to_lowercase()).collect();
         let mut results = Vec::new();
 
-        if let Ok(out) = tokio::process::Command::new("tldr")
-            .arg(&topic)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .await
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::process::Command::new("tldr")
+                .arg(&topic)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
         {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -476,13 +480,17 @@ impl WebSearcher {
             }
         }
 
-        if let Ok(out) = tokio::process::Command::new("man")
-            .args(["-P", "cat", &topic])
-            .env("MANWIDTH", "100")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .await
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::process::Command::new("man")
+                .args(["-P", "cat", &topic])
+                .env("MANWIDTH", "100")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
         {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1073,7 +1081,17 @@ impl WebSearcher {
         {
             return Err(anyhow!("Skipped binary content-type: {content_type}"));
         }
-        let body = resp.text().await.context("Failed reading response body")?;
+        let mut raw_bytes = Vec::new();
+        let mut stream = resp;
+        const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+        while let Some(chunk) = stream.chunk().await.context("Failed reading response body")? {
+            let take = (MAX_BODY_BYTES - raw_bytes.len()).min(chunk.len());
+            raw_bytes.extend_from_slice(&chunk[..take]);
+            if raw_bytes.len() >= MAX_BODY_BYTES {
+                break;
+            }
+        }
+        let body = String::from_utf8_lossy(&raw_bytes).into_owned();
         let is_html = content_type.contains("html") || body.contains("<html");
         let (text, links) = if is_html {
             (extract_clean_text(&body), extract_http_links(&body, url, 24))
@@ -1668,7 +1686,8 @@ fn extract_clean_text(html: &str) -> String {
                         continue;
                     }
                 }
-                break;
+                pos = gt + 1;
+                continue;
             }
             if tag_name == "pre" {
                 in_pre = !is_close;

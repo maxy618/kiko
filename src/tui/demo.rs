@@ -3,7 +3,7 @@
 use crate::agent::format::compact_fallback_title;
 use crate::agent::guard::ImpactLevel;
 use crate::agent::runner::{run_readonly_shell, summarize_check_pill};
-use crate::config::UiTheme;
+use crate::config::Config;
 use crate::sysprobe::SystemProfile;
 use crate::tui::mascot::MascotMood;
 use crate::tui::{
@@ -54,7 +54,7 @@ pub async fn run_demo(
         profile.short_distro(),
         "demo".to_string(),
         show_mascot,
-        UiTheme::Violet,
+        Config::load().ok().flatten().map(|c| c.ui.theme).unwrap_or_default(),
         anchor_origin_y,
         if showcase || complex {
             None

@@ -81,10 +81,15 @@ impl McpClient {
         self.stdin.write_all(line.as_bytes()).await?;
         self.stdin.flush().await?;
 
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut buf = String::new();
         loop {
             buf.clear();
-            let n = tokio::time::timeout(std::time::Duration::from_secs(20), self.stdout.read_line(&mut buf))
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err(anyhow!("MCP `{}` timeout on {method}", self.server_name));
+            }
+            let n = tokio::time::timeout(rem, self.stdout.read_line(&mut buf))
                 .await
                 .map_err(|_| anyhow!("MCP `{}` timeout on {method}", self.server_name))??;
             if n == 0 {
@@ -117,10 +122,12 @@ impl McpClient {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                let raw_ident = format!("mcp_{}_{}", sanitize_ident(&self.server_name), sanitize_ident(raw_name));
+                let capped_name: String = raw_ident.chars().take(64).collect();
                 out.push((
                     raw_name.to_string(),
                     ToolDef {
-                        name: format!("mcp_{}_{}", sanitize_ident(&self.server_name), sanitize_ident(raw_name)),
+                        name: capped_name,
                         description: format!("[mcp:{}] {desc}", self.server_name),
                         parameters: schema,
                     },
@@ -134,16 +141,25 @@ impl McpClient {
         let res = self
             .rpc_call("tools/call", json!({ "name": tool_name, "arguments": args }))
             .await?;
-        if let Some(arr) = res.get("content").and_then(|v| v.as_array()) {
+        let is_err = res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+        let text = if let Some(arr) = res.get("content").and_then(|v| v.as_array()) {
             let parts: Vec<String> = arr
                 .iter()
                 .filter_map(|item| item.get("text").and_then(|v| v.as_str()).map(String::from))
                 .collect();
             if !parts.is_empty() {
-                return Ok(parts.join("\n"));
+                parts.join("\n")
+            } else {
+                serde_json::to_string_pretty(&res).unwrap_or_default()
             }
+        } else {
+            serde_json::to_string_pretty(&res).unwrap_or_default()
+        };
+        if is_err {
+            Err(anyhow!("{text}"))
+        } else {
+            Ok(text)
         }
-        Ok(serde_json::to_string_pretty(&res).unwrap_or_default())
     }
 }
 

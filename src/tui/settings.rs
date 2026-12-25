@@ -382,7 +382,7 @@ async fn manage_memory_interactive(ui: &mut KikoUi) -> UiResult<()> {
         match ui
             .ask_menu_backable(
                 format!(
-                    "Host memory ({} core, {} notes, {} episodic)",
+                    "Host memory ({} core, {} notes, {} history)",
                     store.core.len(),
                     store.notes.len(),
                     store.episodic.len()
@@ -520,7 +520,7 @@ async fn run_settings_menu_inner(
         );
         let mem_store = MemoryStore::load();
         let mem_hint = format!(
-            "{} core · {} semantic · {} episodic",
+            "{} core · {} notes · {} history",
             mem_store.core.len(),
             mem_store.notes.len(),
             mem_store.episodic.len()
@@ -550,7 +550,7 @@ async fn run_settings_menu_inner(
                 hint: Some(format!("{} · {}", cfg.profile.display_name(), cfg.profile.hint())),
             },
             PollOption {
-                label: "Depth / Sub-mode".to_string(),
+                label: "Mode".to_string(),
                 hint: Some(sub_hint),
             },
             PollOption {
@@ -590,11 +590,11 @@ async fn run_settings_menu_inner(
                 }),
             },
             PollOption {
-                label: "Context pruning (DCP)".to_string(),
+                label: "Context pruning".to_string(),
                 hint: Some(if cfg.dynamic_context_pruning {
-                    "on · dedupes reads & stale errors (breaks prompt KV cache, may cost more tokens)".to_string()
+                    "on · trims old reads and errors automatically (may use more tokens)".to_string()
                 } else {
-                    "off · keeps KV cache stable; 2-stage compaction handles long chats".to_string()
+                    "off · keeps prompts stable; auto-compacts long sessions".to_string()
                 }),
             },
             PollOption {
@@ -961,7 +961,7 @@ async fn view_plugins_and_mcp(ui: &mut KikoUi, cfg: &Config) -> UiResult<()> {
         hint: Some(format!("user dir: {}", crate::plugins::PluginRegistry::plugins_dir().display())),
     });
     let _ = ui
-        .ask_menu_backable("Plugins & MCP (lazy-loaded)".to_string(), opts, 0)
+        .ask_menu_backable("Plugins & MCP".to_string(), opts, 0)
         .await?;
     Ok(())
 }
@@ -969,12 +969,12 @@ async fn view_plugins_and_mcp(ui: &mut KikoUi, cfg: &Config) -> UiResult<()> {
 pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
     let search_opts = vec![
         PollOption {
-            label: format!("Auto search: {}", if cfg.search.enabled { "ON" } else { "OFF" }),
+            label: format!("Auto search: {}", if cfg.search.enabled { "on" } else { "off" }),
             hint: Some("toggle automatic recursive web search".to_string()),
         },
         PollOption {
             label: "Built-in (no key)".to_string(),
-            hint: Some("DDG + Lite + Context7 + StackExchange + ArchWiki + GH".to_string()),
+            hint: Some("DuckDuckGo, Context7, GitHub, ArchWiki".to_string()),
         },
         PollOption {
             label: "Tavily API".to_string(),

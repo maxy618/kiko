@@ -17,14 +17,15 @@ pub fn logs_dir() -> PathBuf {
 }
 
 pub fn display_path_tilde(path: &Path) -> String {
-    let raw = path.display().to_string();
     if let Some(home) = dirs::home_dir() {
-        let home_str = home.display().to_string();
-        if let Some(rest) = raw.strip_prefix(&home_str) {
-            return format!("~{rest}");
+        if path == home {
+            return "~".to_string();
+        }
+        if let Ok(rel) = path.strip_prefix(&home) {
+            return format!("~/{}", rel.display());
         }
     }
-    raw
+    path.display().to_string()
 }
 
 /// Howard Hinnant civil-from-days algorithm returning `(year, month, day)`.
@@ -299,5 +300,15 @@ mod tests {
             .sum();
         assert!(total <= MAX_LOG_TOTAL_BYTES, "total {total} exceeded cap");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_path_tilde_is_component_aware() {
+        if let Some(home) = dirs::home_dir() {
+            let sibling = PathBuf::from(format!("{}2/foo", home.display()));
+            assert!(!display_path_tilde(&sibling).starts_with("~2"));
+            let inside = home.join("projects/kiko");
+            assert_eq!(display_path_tilde(&inside), "~/projects/kiko");
+        }
     }
 }

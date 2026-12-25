@@ -315,6 +315,11 @@ async fn download_extract_verify(
         if actual != expected {
             return Err(anyhow!("Checksum mismatch for {}", release.asset_name));
         }
+    } else {
+        return Err(anyhow!(
+            "Release {} is missing its SHA-256 checksum asset; refusing unverified update",
+            release.version
+        ));
     }
 
     let status = Command::new("tar")
@@ -413,22 +418,39 @@ fn asset_name_for_arch(arch: &str) -> Option<&'static str> {
     }
 }
 
-fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
-    let core = s
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split(['-', '+'])
-        .next()?;
+fn parse_semver_full(s: &str) -> Option<(u64, u64, u64, Option<String>)> {
+    let trimmed = s.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next()?;
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
+        _ => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().unwrap_or("0").parse().ok()?;
     let patch = parts.next().unwrap_or("0").parse().ok()?;
-    Some((major, minor, patch))
+    Some((major, minor, patch, pre))
+}
+
+#[allow(dead_code)]
+fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+    let (ma, mi, pa, _) = parse_semver_full(s)?;
+    Some((ma, mi, pa))
 }
 
 pub fn is_newer(remote: &str, local: &str) -> bool {
-    match (parse_semver(remote), parse_semver(local)) {
-        (Some(r), Some(l)) => r > l,
+    match (parse_semver_full(remote), parse_semver_full(local)) {
+        (Some((rma, rmi, rpa, rpre)), Some((lma, lmi, lpa, lpre))) => {
+            if (rma, rmi, rpa) != (lma, lmi, lpa) {
+                return (rma, rmi, rpa) > (lma, lmi, lpa);
+            }
+            match (rpre, lpre) {
+                (None, Some(_)) => true,
+                (Some(_), None) => false,
+                (Some(rp), Some(lp)) => rp > lp,
+                (None, None) => false,
+            }
+        }
         _ => false,
     }
 }
@@ -495,6 +517,8 @@ mod tests {
         assert!(!is_newer("1.0.0-rc1", "1.0.0"));
         assert!(!is_newer("", "1.0.0"));
         assert!(!is_newer("1.0.0", "1.0.0"));
+        assert!(is_newer("2.3.0", "2.3.0-rc1"));
+        assert!(!is_newer("2.3.0-rc1", "2.3.0"));
         assert_eq!(parse_semver("v1.2.3+build.4"), Some((1, 2, 3)));
     }
 }

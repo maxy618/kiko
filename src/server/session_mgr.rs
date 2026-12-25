@@ -237,6 +237,7 @@ impl SessionManager {
         json!({
             "configured": true,
             "provider": cfg.provider.preset().display_name,
+            "provider_id": format!("{:?}", cfg.provider).to_lowercase(),
             "model": cfg.model,
             "profile": cfg.profile.display_name(),
             "depth": cfg.assistant_depth.display_name(),
@@ -366,21 +367,24 @@ impl SessionManager {
                 .map(|r| json!({ "id": r.id, "topic": r.topic, "fact": r.fact }))
                 .collect::<Vec<_>>(),
         };
-        json!({ "counts": { "core": c, "semantic": n, "episodic": e }, "items": hits })
+        json!({ "counts": { "core": c, "notes": n, "history": e }, "items": hits })
     }
 
     fn subscribe_client(session: Arc<ActiveSession>, out_tx: mpsc::UnboundedSender<ServerMessage>) {
         let mut rx = session.tx.subscribe();
         tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(msg) => {
-                        if out_tx.send(msg).is_err() {
-                            break;
+                tokio::select! {
+                    _ = out_tx.closed() => break,
+                    res = rx.recv() => match res {
+                        Ok(msg) => {
+                            if out_tx.send(msg).is_err() {
+                                break;
+                            }
                         }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -575,6 +579,9 @@ impl SessionManager {
                     .ok()
                     .and_then(|m| {
                         m.get(&session_id).cloned().or_else(|| {
+                            if session_id.trim().is_empty() {
+                                return None;
+                            }
                             m.iter()
                                 .find(|(k, _)| k.starts_with(&session_id))
                                 .map(|(_, v)| Arc::clone(v))
@@ -632,6 +639,7 @@ impl SessionManager {
             ClientMethod::GetConfig => Ok(self.config_masked_json()),
             ClientMethod::UpdateConfig { patch } => match Config::load() {
                 Ok(Some(mut cfg)) => (|| -> Result<Value, String> {
+                    let prev_model = cfg.model.clone();
                     Self::apply_config_overrides(
                         &mut cfg,
                         patch.get("profile").and_then(|v| v.as_str()),
@@ -641,6 +649,10 @@ impl SessionManager {
                         patch.get("effort").and_then(|v| v.as_str()),
                         patch.get("search_enabled").and_then(|v| v.as_bool()),
                     )?;
+                    if cfg.model != prev_model {
+                        cfg.clear_effort_cache();
+                        cfg.clear_context_window_cache();
+                    }
                     if let Some(au) = patch.get("auto_check_updates").and_then(|v| v.as_bool()) {
                         cfg.auto_check_updates = au;
                     }

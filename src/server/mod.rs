@@ -72,7 +72,9 @@ impl ServerOptions {
         Self {
             socket_path,
             bind_addr: bind,
-            token: token.or_else(|| std::env::var("KIKO_SERVER_TOKEN").ok()),
+            token: token
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("KIKO_SERVER_TOKEN").ok().filter(|s| !s.trim().is_empty())),
             sandbox,
             idle_timeout_secs,
             write_pid: true,
@@ -84,10 +86,14 @@ pub fn default_runtime_dir() -> PathBuf {
     if let Some(dir) = dirs::runtime_dir() {
         return dir.join("kiko");
     }
-    dirs::state_dir()
-        .or_else(dirs::data_local_dir)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("kiko")
+    if let Some(dir) = dirs::state_dir().or_else(dirs::data_local_dir) {
+        return dir.join("kiko");
+    }
+    let uid = std::env::var("UID").unwrap_or_else(|_| "0".to_string());
+    let dir = PathBuf::from(format!("/tmp/kiko-{uid}"));
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    dir
 }
 
 pub fn default_socket_path() -> PathBuf {
@@ -272,7 +278,31 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
 
     // Idle timeout + SIGTERM/SIGINT graceful shutdown loop
     let mut idle_tick = tokio::time::interval(Duration::from_secs(10));
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                break;
+            }
+            _ = sigterm.recv() => {
+                break;
+            }
+            _ = idle_tick.tick() => {
+                if let Some(limit) = opts.idle_timeout_secs {
+                    if mgr.active_running_count() == 0 && mgr.idle_secs() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {

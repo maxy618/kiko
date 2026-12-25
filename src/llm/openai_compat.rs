@@ -219,7 +219,7 @@ pub fn build_payload_cached(
         "messages": api_messages,
     });
     if is_openai_reasoning_model(model) {
-        body["max_completion_tokens"] = json!(max_tokens);
+        body["max_completion_tokens"] = json!(max_tokens.max(16_384));
     } else {
         body["temperature"] = json!(0.2);
         body["max_tokens"] = json!(max_tokens);
@@ -241,11 +241,15 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
         .get("message")
         .ok_or_else(|| anyhow!("LLM response missing choices[0].message"))?;
 
-    let text = message
-        .get("content")
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string();
+    let text = match message.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    };
 
     let reasoning = extract_reasoning(message);
 

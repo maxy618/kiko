@@ -1,6 +1,6 @@
 [package]
 name = "kiko-protocol"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 description = "Wire protocol DTOs and RPC schema shared by kiko-server and clients (TUI, desktop, Android, iOS)"
 license = "CC-BY-NC-ND-4.0"

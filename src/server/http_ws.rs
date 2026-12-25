@@ -212,12 +212,18 @@ pub async fn ws_read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<(u8
                 *b ^= mk[i & 3];
             }
         }
+        if opcode >= 0x08 && (!fin || len > 125) {
+            return Err(anyhow!("Invalid WebSocket control frame"));
+        }
         if opcode == 0x08 {
             return Ok(None);
         }
-        // Control frames (Ping/Pong) may arrive between fragments and are returned immediately.
+        // Control frames (Ping/Pong) may arrive between fragments; keep assembled buffer intact!
         if opcode >= 0x09 {
-            return Ok(Some((opcode, payload)));
+            if assembled_opcode.is_none() {
+                return Ok(Some((opcode, payload)));
+            }
+            continue;
         }
         if opcode == 0x00 {
             let Some(op) = assembled_opcode else {
@@ -270,6 +276,25 @@ async fn write_http_json<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut String,
+    deadline: tokio::time::Instant,
+) -> Result<usize> {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        return Err(anyhow!("HTTP header read timeout"));
+    }
+    buf.clear();
+    let n = tokio::time::timeout(rem, reader.read_line(buf))
+        .await
+        .map_err(|_| anyhow!("HTTP header read timeout"))??;
+    if buf.len() > 8192 {
+        return Err(anyhow!("HTTP header line exceeds 8 KiB"));
+    }
+    Ok(n)
+}
+
 pub async fn handle_http_or_ws(
     stream: TcpStream,
     mgr: Arc<SessionManager>,
@@ -278,8 +303,10 @@ pub async fn handle_http_or_ws(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
+    let header_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).await? == 0 {
+    if read_bounded_line(&mut reader, &mut request_line, header_deadline).await? == 0 {
         return Ok(());
     }
     let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
@@ -290,14 +317,22 @@ pub async fn handle_http_or_ws(
     let target = parts[1];
 
     let mut headers = HashMap::new();
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
+        if read_bounded_line(&mut reader, &mut line, header_deadline).await? == 0 {
             break;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
+        }
+        if headers.len() >= 64 {
+            return write_http_json(
+                &mut write_half,
+                "431 Request Header Fields Too Large",
+                &serde_json::json!({"ok": false, "error": "too many headers"}),
+            )
+            .await;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
@@ -368,11 +403,17 @@ pub async fn handle_http_or_ws(
         let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<WsOut>();
         let frame_tx_bg = frame_tx.clone();
         let bridge_task = tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                if let Ok(json) = serde_json::to_vec(&msg) {
-                    if frame_tx_bg.send(WsOut::Text(json)).is_err() {
-                        break;
+            loop {
+                tokio::select! {
+                    maybe_msg = out_rx.recv() => {
+                        let Some(msg) = maybe_msg else { break };
+                        if let Ok(json) = serde_json::to_vec(&msg) {
+                            if frame_tx_bg.send(WsOut::Text(json)).is_err() {
+                                break;
+                            }
+                        }
                     }
+                    _ = frame_tx_bg.closed() => break,
                 }
             }
         });
