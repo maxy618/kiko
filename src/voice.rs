@@ -11,10 +11,24 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command as TokioCommand;
 
-pub const WHISPERFILE_URL: &str =
-    "https://github.com/mozilla-ai/llamafile/releases/download/0.10.7/whisperfile-0.10.7";
 const SAMPLE_RATE: u32 = 16_000;
 const MAX_PCM_BYTES: usize = (SAMPLE_RATE as usize) * 2 * 120; // 120s mono s16le
+const WAVEFORM_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+fn is_valid_file(path: &Path, min_bytes: u64) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > min_bytes)
+        .unwrap_or(false)
+}
+
+fn waveform_rgb(lvl: u8) -> (u8, u8, u8) {
+    match lvl {
+        0..=1 => (124, 106, 178),
+        2..=3 => (167, 139, 250),
+        4..=5 => (244, 114, 182),
+        _ => (255, 204, 224),
+    }
+}
 
 pub fn voice_dir() -> PathBuf {
     let base = dirs::data_local_dir().unwrap_or_else(|| {
@@ -24,11 +38,7 @@ pub fn voice_dir() -> PathBuf {
     base.join("kiko").join("voice")
 }
 
-pub fn engine_path() -> PathBuf {
-    voice_dir().join("whisperfile")
-}
-
-pub fn native_engine_path() -> PathBuf {
+fn native_engine_path() -> PathBuf {
     voice_dir().join("whisper-cli")
 }
 
@@ -37,18 +47,8 @@ pub fn active_engine_path() -> Option<PathBuf> {
         return Some(sys);
     }
     let native = native_engine_path();
-    if fs::metadata(&native)
-        .map(|m| m.is_file() && m.len() > 200_000)
-        .unwrap_or(false)
-    {
+    if is_valid_file(&native, 200_000) {
         return Some(native);
-    }
-    let legacy = engine_path();
-    if fs::metadata(&legacy)
-        .map(|m| m.is_file() && m.len() > 1_000_000)
-        .unwrap_or(false)
-    {
-        return Some(legacy);
     }
     None
 }
@@ -69,32 +69,11 @@ pub fn model_path(size: VoiceModelSize) -> PathBuf {
 }
 
 pub fn is_engine_installed() -> bool {
-    if find_system_whisper_cli().is_some() {
-        return true;
-    }
-    if fs::metadata(native_engine_path())
-        .map(|m| m.is_file() && m.len() > 200_000)
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    // Keep whisperfile valid as fallback on non-x86_64/aarch64 targets.
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        return fs::metadata(engine_path())
-            .map(|m| m.is_file() && m.len() > 1_000_000)
-            .unwrap_or(false);
-    }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        false
-    }
+    active_engine_path().is_some()
 }
 
 pub fn is_model_installed(size: VoiceModelSize) -> bool {
-    fs::metadata(model_path(size))
-        .map(|m| m.is_file() && m.len() > 1_000_000)
-        .unwrap_or(false)
+    is_valid_file(&model_path(size), 1_000_000)
 }
 
 pub fn is_voice_ready(size: VoiceModelSize) -> bool {
@@ -223,11 +202,7 @@ pub async fn ensure_voice_ready(
                     .status()
                     .await;
                 let _ = fs::remove_file(&tmp_tar);
-                if unpack.is_ok_and(|s| s.success())
-                    && fs::metadata(&native)
-                        .map(|m| m.is_file() && m.len() > 200_000)
-                        .unwrap_or(false)
-                {
+                if unpack.is_ok_and(|s| s.success()) && is_valid_file(&native, 200_000) {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
@@ -241,27 +216,11 @@ pub async fn ensure_voice_ready(
         }
 
         if installed_native {
-            // Remove stale legacy whisperfile once native whisper-cli is ready (~60 MB saved).
-            let legacy = engine_path();
-            if legacy != native && legacy.is_file() {
-                let _ = fs::remove_file(&legacy);
-            }
             Some(native)
         } else {
-            let local_engine = engine_path();
-            if !fs::metadata(&local_engine)
-                .map(|m| m.is_file() && m.len() > 1_000_000)
-                .unwrap_or(false)
-            {
-                download_from_mirrors(&[WHISPERFILE_URL.to_string()], &local_engine, &progress)
-                    .await?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&local_engine, fs::Permissions::from_mode(0o755));
-                }
-            }
-            Some(local_engine)
+            return Err(anyhow!(
+                "Could not download whisper-cli binary. Install whisper-cli manually and retry."
+            ));
         }
     } else {
         active_engine_path()
@@ -553,13 +512,17 @@ impl AudioRecorder {
         self.bars.lock().map(|g| *g).unwrap_or([0u8; 12])
     }
 
-    pub fn stop_and_write_wav(mut self) -> Result<(PathBuf, f32)> {
+    fn stop_inner(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(h) = self.reader_handle.take() {
             let _ = h.join();
         }
+    }
+
+    pub fn stop_and_write_wav(mut self) -> Result<(PathBuf, f32)> {
+        self.stop_inner();
         let data = self.pcm.lock().map(|g| g.clone()).unwrap_or_default();
         if data.len() < 3200 {
             return Err(anyhow!("Recording too short."));
@@ -579,20 +542,13 @@ impl AudioRecorder {
     }
 
     pub fn cancel(mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(h) = self.reader_handle.take() {
-            let _ = h.join();
-        }
+        self.stop_inner();
     }
 }
 
 impl Drop for AudioRecorder {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop_inner();
     }
 }
 
@@ -749,8 +705,8 @@ pub fn compute_rms_bar(pcm_s16le: &[u8]) -> u8 {
     (norm * 8.0).round() as u8
 }
 
-/// Blends live AC-RMS history with a subtle breathing wave so the meter always feels alive.
-pub fn compute_waveform_levels(history: &[u8; 12], tick: usize) -> [u8; 12] {
+/// Blends live AC-RMS levels with an idle sine wave.
+fn compute_waveform_levels(history: &[u8; 12], tick: usize) -> [u8; 12] {
     let mut out = [0u8; 12];
     for (i, &lvl) in history.iter().enumerate() {
         let phase = (tick as f64) * 0.35 + (i as f64) * 0.65;
@@ -766,38 +722,24 @@ pub fn compute_waveform_levels(history: &[u8; 12], tick: usize) -> [u8; 12] {
     out
 }
 
-#[cfg(test)]
-pub fn render_equalizer_bars(history: &[u8; 12], tick: usize) -> String {
-    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let levels = compute_waveform_levels(history, tick);
-    let mut out = String::with_capacity(12 * 3);
-    for lvl in levels {
-        out.push(BLOCKS[(lvl as usize).min(7)]);
-    }
-    out
-}
-
-/// Sleek spaced multi-tone ANSI waveform (10 bars + gaps = 19 cols) for the inline prompt bar.
+/// Renders a 10-bar ANSI waveform for the prompt bar.
 pub fn render_waveform_ansi(history: &[u8; 12], tick: usize) -> String {
-    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let levels = compute_waveform_levels(history, tick);
     let mut out = String::with_capacity(256);
     for (i, &lvl) in levels[2..12].iter().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        let rgb = match lvl {
-            0..=1 => "124;106;178",
-            2..=3 => "167;139;250",
-            4..=5 => "244;114;182",
-            _ => "255;204;224",
-        };
-        out.push_str(&format!("\x1b[38;2;{rgb}m{}\x1b[0m", BLOCKS[(lvl as usize).min(7)]));
+        let (r, g, b) = waveform_rgb(lvl);
+        out.push_str(&format!(
+            "\x1b[38;2;{r};{g};{b}m{}\x1b[0m",
+            WAVEFORM_BLOCKS[(lvl as usize).min(7)]
+        ));
     }
     out
 }
 
-/// Sleek spaced multi-tone Ratatui waveform spans for in-frame VoiceDictation overlay.
+/// Renders Ratatui waveform spans for the dictation overlay.
 #[cfg(feature = "tui")]
 pub fn render_waveform_spans(
     history: &[u8; 12],
@@ -806,9 +748,8 @@ pub fn render_waveform_spans(
 ) -> Vec<ratatui::text::Span<'static>> {
     use ratatui::style::{Color, Modifier, Style};
     use ratatui::text::Span;
-    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let levels = compute_waveform_levels(history, tick);
-    let mut spans = Vec::with_capacity(20);
+    let mut spans = Vec::with_capacity(23);
     for (i, &lvl) in levels.iter().enumerate() {
         if i > 0 {
             let sp = match bg {
@@ -817,38 +758,29 @@ pub fn render_waveform_spans(
             };
             spans.push(sp);
         }
-        let fg = match lvl {
-            0..=1 => Color::Rgb(124, 106, 178),
-            2..=3 => Color::Rgb(167, 139, 250),
-            4..=5 => Color::Rgb(244, 114, 182),
-            _ => Color::Rgb(255, 204, 224),
-        };
-        let mut st = Style::default().fg(fg);
+        let (r, g, b) = waveform_rgb(lvl);
+        let mut st = Style::default().fg(Color::Rgb(r, g, b));
         if lvl >= 4 {
             st = st.add_modifier(Modifier::BOLD);
         }
         if let Some(c) = bg {
             st = st.bg(c);
         }
-        spans.push(Span::styled(BLOCKS[(lvl as usize).min(7)].to_string(), st));
+        spans.push(Span::styled(
+            WAVEFORM_BLOCKS[(lvl as usize).min(7)].to_string(),
+            st,
+        ));
     }
     spans
 }
 
 async fn run_whisper_once(
     exe: &Path,
-    use_sh: bool,
     args: &[String],
     vk_device: Option<&str>,
     timeout_secs: u64,
 ) -> Result<std::process::Output> {
-    let mut cmd = if use_sh {
-        let mut c = TokioCommand::new("sh");
-        c.arg(exe);
-        c
-    } else {
-        TokioCommand::new(exe)
-    };
+    let mut cmd = TokioCommand::new(exe);
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -860,37 +792,6 @@ async fn run_whisper_once(
         Ok(Ok(out)) => Ok(out),
         Ok(Err(e)) => Err(anyhow!("Failed executing whisper engine: {e}")),
         Err(_) => Err(anyhow!("Transcription timed out ({timeout_secs}s).")),
-    }
-}
-
-/// Inspects `/sys/class/drm/card*/device/vendor` to avoid Intel Mesa Vulkan hangs.
-/// Returns `Some(vk_index)` to select a discrete NVIDIA/AMD Vulkan device, or `None` to use CPU `-ng`.
-pub fn detect_fast_vulkan_device() -> Option<&'static str> {
-    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
-        return None;
-    };
-    let mut vendors: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("card") || name.contains('-') {
-            continue;
-        }
-        let vpath = entry.path().join("device/vendor");
-        if let Ok(raw) = fs::read_to_string(vpath) {
-            let v = raw.trim().to_ascii_lowercase();
-            if !v.is_empty() {
-                vendors.push(v);
-            }
-        }
-    }
-    let has_intel = vendors.iter().any(|v| v == "0x8086");
-    let has_dgpu = vendors.iter().any(|v| v == "0x10de" || v == "0x1002");
-    if has_dgpu && has_intel {
-        Some("1")
-    } else if has_dgpu {
-        Some("0")
-    } else {
-        None
     }
 }
 
@@ -915,7 +816,6 @@ pub async fn transcribe_wav(
         let _ = fs::remove_file(wav_path);
         return Err(anyhow!("Voice engine not found."));
     };
-    let use_sh = exe.file_name().and_then(|n| n.to_str()) == Some("whisperfile");
 
     let lang = if language.trim().is_empty() {
         "auto"
@@ -963,17 +863,17 @@ pub async fn transcribe_wav(
         a
     };
 
-    let out = if use_sh {
-        run_whisper_once(&exe, true, &with_decode("1", "1", false), None, 45).await
-    } else if let Some(vk_dev) = detect_fast_vulkan_device() {
-        // Prefer discrete GPU Vulkan with tight timeout; fall back cleanly to fast CPU greedy `-ng`.
-        match run_whisper_once(&exe, false, &with_decode("2", "2", false), Some(vk_dev), 15).await {
+    // Optional explicit Vulkan device override via env; default to CPU greedy (-ng).
+    let vk_override = std::env::var("KIKO_WHISPER_VK_DEVICE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let out = if let Some(vk_dev) = vk_override.as_deref() {
+        match run_whisper_once(&exe, &with_decode("2", "2", false), Some(vk_dev), 15).await {
             Ok(res) if res.status.success() => Ok(res),
-            _ => run_whisper_once(&exe, false, &with_decode("1", "1", true), None, 45).await,
+            _ => run_whisper_once(&exe, &with_decode("1", "1", true), None, 45).await,
         }
     } else {
-        // Intel iGPU / CPU-only: go straight to `-ng` greedy decoding (fast even on weak CPUs).
-        run_whisper_once(&exe, false, &with_decode("1", "1", true), None, 45).await
+        run_whisper_once(&exe, &with_decode("1", "1", true), None, 45).await
     };
 
     let _ = fs::remove_file(wav_path);
@@ -1202,8 +1102,11 @@ mod tests {
             .collect();
         assert!(compute_rms_bar(&loud) >= 6);
 
-        let bars = render_equalizer_bars(&[0, 2, 4, 8, 5, 1, 0, 3, 6, 2, 1, 0], 4);
-        assert_eq!(bars.chars().count(), 12);
+        let levels = compute_waveform_levels(&[0, 2, 4, 8, 5, 1, 0, 3, 6, 2, 1, 0], 4);
+        assert_eq!(levels.len(), 12);
+        assert!(levels.iter().all(|&l| l <= 7));
+        let ansi = render_waveform_ansi(&[0, 2, 4, 8, 5, 1, 0, 3, 6, 2, 1, 0], 4);
+        assert!(ansi.contains("\x1b[38;2;"));
     }
 
     #[test]
@@ -1243,7 +1146,7 @@ mod tests {
 
     #[test]
     fn download_urls_include_mirror_and_parse_content_range() {
-        let urls = VoiceModelSize::Medium.download_urls();
+        let urls = VoiceModelSize::Small.download_urls();
         assert!(urls.iter().any(|u| u.contains("huggingface.co") && u.contains("ggml-small-q5_1.bin")));
         assert!(urls.iter().any(|u| u.contains("hf-mirror.com") && u.contains("ggml-small-q5_1.bin")));
         assert_eq!(parse_content_range_total("bytes 0-99/12345"), Some(12345));

@@ -160,13 +160,12 @@ pub fn swarm_board_to_dto(board: &SwarmBoard) -> SwarmBoardDto {
                 state: match m.state {
                     WorkerState::Waiting => WorkerStateDto::Waiting,
                     WorkerState::Working => WorkerStateDto::Working,
-                    WorkerState::Stopped => WorkerStateDto::Stopped,
                     WorkerState::Killed => WorkerStateDto::Killed,
                 },
                 workspace: m.workspace.display_name().to_string(),
                 workdir: m.workdir.to_string_lossy().to_string(),
                 branch: m.branch.clone(),
-                parent: m.parent.clone(),
+                parent: String::new(),
                 is_worktree: m.is_worktree,
             })
             .collect(),
@@ -197,15 +196,13 @@ pub fn dto_to_swarm_board(dto: &SwarmBoardDto) -> SwarmBoard {
                 state: match m.state {
                     WorkerStateDto::Waiting => WorkerState::Waiting,
                     WorkerStateDto::Working => WorkerState::Working,
-                    WorkerStateDto::Stopped => WorkerState::Stopped,
+                    WorkerStateDto::Stopped => WorkerState::Waiting,
                     WorkerStateDto::Killed => WorkerState::Killed,
                 },
                 workspace: crate::swarm::SwarmWorkspace::from_str_lossy(&m.workspace),
                 workdir: std::path::PathBuf::from(&m.workdir),
                 branch: m.branch.clone(),
-                parent: m.parent.clone(),
                 is_worktree: m.is_worktree,
-                last_seen_post: 0,
             })
             .collect(),
         posts: dto
@@ -225,7 +222,6 @@ pub fn dto_to_swarm_board(dto: &SwarmBoardDto) -> SwarmBoard {
 /// Abstract frontend interface driven by `agent::runner`.
 #[allow(async_fn_in_trait)]
 pub trait SessionSink {
-    fn show_mascot(&self) -> bool;
     fn step_count(&self) -> usize;
     fn done_step_count(&self) -> usize;
 
@@ -279,7 +275,6 @@ pub trait SessionSink {
     );
     fn set_step_detail(&mut self, index: usize, detail: String);
     fn pop_step_if_label(&mut self, label: &str);
-    fn pop_last_step(&mut self);
 
     fn push_note(&mut self, kind: StepKind, status: StepStatus, label: impl Into<String>);
     fn push_trace(
@@ -356,20 +351,18 @@ pub trait SessionSink {
     async fn run_native_command(&mut self, cmd: &str) -> SinkResult<i32>;
 
     fn finish_session_log(&mut self, data: &ExitLogData<'_>);
-    fn finish_cancelled(&mut self);
     fn cancel_and_restore(&mut self);
 }
 
 /// Event/interaction bridge used by the headless `kiko-server` daemon.
 pub struct SessionEventSink {
     steps: Vec<(StepStatus, String)>,
-    pub show_mascot_flag: bool,
     event_tx: Arc<dyn Fn(SessionEvent) + Send + Sync>,
     interaction_tx:
         Arc<dyn Fn(InteractionPrompt) -> oneshot::Receiver<InteractionReply> + Send + Sync>,
     cancel_rx: watch::Receiver<bool>,
     swarm_board: Option<Arc<Mutex<SwarmBoard>>>,
-    last_swarm_sig: (String, usize, usize),
+    last_swarm_sig: (String, Vec<(String, u8)>, usize),
     session_id: String,
     model: String,
     distro: String,
@@ -382,7 +375,6 @@ impl SessionEventSink {
         session_id: String,
         distro: String,
         model: String,
-        show_mascot_flag: bool,
         event_tx: Arc<dyn Fn(SessionEvent) + Send + Sync>,
         interaction_tx: Arc<
             dyn Fn(InteractionPrompt) -> oneshot::Receiver<InteractionReply> + Send + Sync,
@@ -391,12 +383,11 @@ impl SessionEventSink {
     ) -> Self {
         Self {
             steps: Vec::new(),
-            show_mascot_flag,
             event_tx,
             interaction_tx,
             cancel_rx,
             swarm_board: None,
-            last_swarm_sig: (String::new(), 0, 0),
+            last_swarm_sig: (String::new(), Vec::new(), 0),
             session_id,
             model,
             distro,
@@ -432,10 +423,13 @@ impl SessionEventSink {
             return;
         };
         if let Ok(guard) = b.lock() {
-            let sig = (guard.title.clone(), guard.members.len(), guard.posts.len());
-            if sig != self.last_swarm_sig
-                || guard.members.iter().any(|m| m.state == WorkerState::Working)
-            {
+            let member_states: Vec<(String, u8)> = guard
+                .members
+                .iter()
+                .map(|m| (m.name.clone(), m.state as u8))
+                .collect();
+            let sig = (guard.title.clone(), member_states, guard.posts.len());
+            if sig != self.last_swarm_sig {
                 self.last_swarm_sig = sig;
                 (self.event_tx)(SessionEvent::SwarmBoardUpdated {
                     board: swarm_board_to_dto(&guard),
@@ -462,10 +456,6 @@ impl SessionEventSink {
 }
 
 impl SessionSink for SessionEventSink {
-    fn show_mascot(&self) -> bool {
-        self.show_mascot_flag
-    }
-
     fn step_count(&self) -> usize {
         self.steps.len()
     }
@@ -617,13 +607,6 @@ impl SessionSink for SessionEventSink {
                 expected_label: Some(label.to_string()),
             });
         }
-    }
-
-    fn pop_last_step(&mut self) {
-        self.steps.pop();
-        (self.event_tx)(SessionEvent::StepPopped {
-            expected_label: None,
-        });
     }
 
     fn push_note(&mut self, kind: StepKind, status: StepStatus, label: impl Into<String>) {
@@ -881,13 +864,9 @@ impl SessionSink for SessionEventSink {
         });
     }
 
-    fn finish_cancelled(&mut self) {
+    fn cancel_and_restore(&mut self) {
         (self.event_tx)(SessionEvent::SessionCancelled {
             steps_done: self.done_step_count(),
         });
-    }
-
-    fn cancel_and_restore(&mut self) {
-        self.finish_cancelled();
     }
 }

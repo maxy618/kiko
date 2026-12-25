@@ -51,15 +51,6 @@ impl PolicyGuard {
         Self::new_with_profile(original_prompt, install_backends, false, None)
     }
 
-    #[allow(dead_code)]
-    pub fn new_with_mode(
-        original_prompt: String,
-        install_backends: Vec<String>,
-        _unused_safe: bool,
-    ) -> Self {
-        Self::new_with_profile(original_prompt, install_backends, false, None)
-    }
-
     pub fn new_with_profile(
         original_prompt: String,
         install_backends: Vec<String>,
@@ -177,8 +168,8 @@ impl PolicyGuard {
         } else {
             root.join(p)
         };
-        let norm_root = canonical_or_lexical(root);
-        let norm_cand = canonical_or_lexical(&candidate);
+        let norm_root = crate::sandbox::canonicalize_preserving_missing(root).unwrap_or_else(|_| root.to_path_buf());
+        let norm_cand = crate::sandbox::canonicalize_preserving_missing(&candidate).unwrap_or(candidate);
         norm_cand.starts_with(&norm_root)
     }
 
@@ -224,7 +215,7 @@ impl PolicyGuard {
                     return GuardDecision::RequireConfirm {
                         effective_impact: ImpactLevel::Hardware,
                         warning: Some(
-                            "Agent skipped choice repeatedly — verify carefully before running."
+                            "Agent skipped choice repeatedly; verify carefully before running."
                                 .to_string(),
                         ),
                     };
@@ -242,7 +233,7 @@ impl PolicyGuard {
         if effective.is_high_risk() && self.readonly_checks == 0 && self.asked_user_count == 0 {
             if self.rejections >= 3 {
                 warning = Some(
-                    "Agent skipped inspection repeatedly — verify carefully before running."
+                    "Agent skipped inspection repeatedly; verify carefully before running."
                         .to_string(),
                 );
                 return GuardDecision::RequireConfirm {
@@ -312,30 +303,24 @@ fn strip_quoted_segments(s: &str) -> String {
     out
 }
 
-fn canonical_or_lexical(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 fn is_safe_dev_command(lower_cmd: &str) -> bool {
     let trimmed = lower_cmd.trim();
+    let unquoted = strip_quoted_segments(trimmed);
+    // Reject shell chaining, redirection, command substitution, or newlines outside quotes.
+    if unquoted.contains(';')
+        || unquoted.contains("||")
+        || unquoted.contains('|')
+        || unquoted.contains('>')
+        || unquoted.contains('<')
+        || unquoted.contains("$(")
+        || unquoted.contains('`')
+        || unquoted.contains('\n')
+    {
+        return false;
+    }
     if trimmed.contains("rm -rf")
         || trimmed.contains("curl ")
         || trimmed.contains("wget ")
-        || trimmed.contains("| sh")
-        || trimmed.contains("| bash")
         || trimmed.contains("systemctl ")
         || trimmed.contains("pkill ")
         || trimmed.contains("killall ")
@@ -395,7 +380,7 @@ fn is_safe_dev_command(lower_cmd: &str) -> bool {
             return !after_cd.contains("sudo");
         }
         if let Some(rest) = seg.strip_prefix("export ") {
-            return !rest.contains("$( ");
+            return !rest.contains("$(");
         }
         safe_prefixes.iter().any(|p| seg.starts_with(p) || *seg == p.trim_end())
     })
@@ -594,7 +579,7 @@ mod tests {
 
     #[test]
     fn file_edit_escalates_system_paths() {
-        let mut g = PolicyGuard::new_with_mode("tweak".into(), backends(), false);
+        let mut g = PolicyGuard::new("tweak".into(), backends());
         for p in ["/etc/fstab", "/boot/grub2/grub.cfg", "/usr/local/bin/foo"] {
             assert_eq!(
                 g.validate_file_edit(p, "normal"),
@@ -604,5 +589,16 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn safe_dev_command_rejects_shell_chaining_and_subst() {
+        assert!(is_safe_dev_command("cargo test --workspace"));
+        assert!(is_safe_dev_command("cd src && cargo check"));
+        assert!(!is_safe_dev_command("ls ; rm -rf /"));
+        assert!(!is_safe_dev_command("cargo test | sh"));
+        assert!(!is_safe_dev_command("cat a.txt > /etc/passwd"));
+        assert!(!is_safe_dev_command("export x=$(id)"));
+        assert!(!is_safe_dev_command("python3 -c 'print(1)'\nwhoami"));
     }
 }

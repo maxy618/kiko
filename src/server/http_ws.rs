@@ -1,19 +1,43 @@
 //! Pure-Rust HTTP/1.1 REST + RFC 6455 WebSocket transport for `kiko-server`.
 //! Zero external crypto or HTTP crates so static musl builds stay tiny and self-contained.
 
+use crate::server::dispatch_request_bytes;
 use crate::server::session_mgr::SessionManager;
 use anyhow::{anyhow, Result};
-use kiko_protocol::{ClientRequest, ServerMessage};
+use kiko_protocol::ServerMessage;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WS_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+static MASK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Pure-Rust SHA-1 (FIPS 180-4) used exclusively for RFC 6455 `Sec-WebSocket-Accept`.
-pub fn sha1_digest(input: &[u8]) -> [u8; 20] {
+fn random_mask_key() -> [u8; 4] {
+    use std::io::Read;
+    let mut mk = [0u8; 4];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut mk))
+        .is_err()
+    {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let seq = MASK_SEQ.fetch_add(1, Ordering::Relaxed);
+        mk = ns.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(seq).to_le_bytes()[..4]
+            .try_into()
+            .unwrap_or([0x5A, 0xA5, 0x3C, 0xC3]);
+    }
+    mk
+}
+
+/// Pure-Rust SHA-1 (FIPS 180-4) used for RFC 6455 `Sec-WebSocket-Accept`.
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let mut msg = input.to_vec();
     let bit_len = (msg.len() as u64).wrapping_mul(8);
@@ -93,14 +117,14 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub fn ws_accept_key(client_key: &str) -> String {
+pub(crate) fn ws_accept_key(client_key: &str) -> String {
     let mut combined = String::with_capacity(client_key.len() + WS_GUID.len());
     combined.push_str(client_key.trim());
     combined.push_str(WS_GUID);
     base64_encode(&sha1_digest(combined.as_bytes()))
 }
 
-pub fn constant_time_eq(a: &str, b: &str) -> bool {
+fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     if ab.len() != bb.len() {
@@ -133,7 +157,7 @@ pub async fn ws_write_frame<W: AsyncWrite + Unpin>(
         w.write_u64(len as u64).await?;
     }
     if mask {
-        let mk: [u8; 4] = [0xA7, 0x3C, 0x91, 0x5E];
+        let mk = random_mask_key();
         w.write_all(&mk).await?;
         let mut masked = Vec::with_capacity(len);
         for (i, &b) in payload.iter().enumerate() {
@@ -147,48 +171,72 @@ pub async fn ws_write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads one RFC 6455 message frame (handles fragmentation up to 16 MiB).
+/// Reads one RFC 6455 message (reassembling fragmented frames up to 16 MiB).
 /// Returns `Ok(None)` on clean Close or EOF.
 pub async fn ws_read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<(u8, Vec<u8>)>> {
-    let mut b0 = [0u8; 1];
-    match r.read_exact(&mut b0).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let _fin = (b0[0] & 0x80) != 0;
-    let opcode = b0[0] & 0x0F;
-    let b1 = r.read_u8().await?;
-    let masked = (b1 & 0x80) != 0;
-    let mut len = (b1 & 0x7F) as u64;
-    if len == 126 {
-        len = r.read_u16().await? as u64;
-    } else if len == 127 {
-        len = r.read_u64().await?;
-    }
-    if len > 16 * 1024 * 1024 {
-        return Err(anyhow!("WebSocket frame too large: {len}"));
-    }
-    let mask_key = if masked {
-        let mut mk = [0u8; 4];
-        r.read_exact(&mut mk).await?;
-        Some(mk)
-    } else {
-        None
-    };
-    let mut payload = vec![0u8; len as usize];
-    if len > 0 {
-        r.read_exact(&mut payload).await?;
-    }
-    if let Some(mk) = mask_key {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mk[i & 3];
+    let mut assembled_opcode: Option<u8> = None;
+    let mut assembled_payload: Vec<u8> = Vec::new();
+    loop {
+        let mut b0 = [0u8; 1];
+        match r.read_exact(&mut b0).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let fin = (b0[0] & 0x80) != 0;
+        let opcode = b0[0] & 0x0F;
+        let b1 = r.read_u8().await?;
+        let masked = (b1 & 0x80) != 0;
+        let mut len = (b1 & 0x7F) as u64;
+        if len == 126 {
+            len = r.read_u16().await? as u64;
+        } else if len == 127 {
+            len = r.read_u64().await?;
+        }
+        if len > WS_MAX_FRAME_BYTES as u64 {
+            return Err(anyhow!("WebSocket frame too large: {len}"));
+        }
+        let mask_key = if masked {
+            let mut mk = [0u8; 4];
+            r.read_exact(&mut mk).await?;
+            Some(mk)
+        } else {
+            None
+        };
+        let mut payload = vec![0u8; len as usize];
+        if len > 0 {
+            r.read_exact(&mut payload).await?;
+        }
+        if let Some(mk) = mask_key {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mk[i & 3];
+            }
+        }
+        if opcode == 0x08 {
+            return Ok(None);
+        }
+        // Control frames (Ping/Pong) may arrive between fragments and are returned immediately.
+        if opcode >= 0x09 {
+            return Ok(Some((opcode, payload)));
+        }
+        if opcode == 0x00 {
+            let Some(op) = assembled_opcode else {
+                return Err(anyhow!("Unexpected WebSocket continuation frame"));
+            };
+            if assembled_payload.len().saturating_add(payload.len()) > WS_MAX_FRAME_BYTES {
+                return Err(anyhow!("Fragmented WebSocket message exceeds 16 MiB"));
+            }
+            assembled_payload.extend_from_slice(&payload);
+            if fin {
+                return Ok(Some((op, assembled_payload)));
+            }
+        } else if fin {
+            return Ok(Some((opcode, payload)));
+        } else {
+            assembled_opcode = Some(opcode);
+            assembled_payload = payload;
         }
     }
-    if opcode == 0x08 {
-        return Ok(None);
-    }
-    Ok(Some((opcode, payload)))
 }
 
 fn parse_query_params(raw_target: &str) -> (&str, HashMap<String, String>) {
@@ -259,7 +307,7 @@ pub async fn handle_http_or_ws(
     let (path, query) = parse_query_params(target);
 
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nConnection: close\r\n\r\n";
         write_half.write_all(resp.as_bytes()).await?;
         return Ok(());
     }
@@ -312,16 +360,33 @@ pub async fn handle_http_or_ws(
         write_half.write_all(upgrade_resp.as_bytes()).await?;
         write_half.flush().await?;
 
+        enum WsOut {
+            Text(Vec<u8>),
+            Pong(Vec<u8>),
+        }
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMessage>();
-        let writer_task = tokio::spawn(async move {
+        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<WsOut>();
+        let frame_tx_bg = frame_tx.clone();
+        let bridge_task = tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
-                if let Ok(json) = serde_json::to_string(&msg) {
-                    if ws_write_frame(&mut write_half, 0x01, json.as_bytes(), false)
-                        .await
-                        .is_err()
-                    {
+                if let Ok(json) = serde_json::to_vec(&msg) {
+                    if frame_tx_bg.send(WsOut::Text(json)).is_err() {
                         break;
                     }
+                }
+            }
+        });
+        let writer_task = tokio::spawn(async move {
+            while let Some(frame) = frame_rx.recv().await {
+                let (opcode, data) = match frame {
+                    WsOut::Text(b) => (0x01, b),
+                    WsOut::Pong(b) => (0x0A, b),
+                };
+                if ws_write_frame(&mut write_half, opcode, &data, false)
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
         });
@@ -329,27 +394,21 @@ pub async fn handle_http_or_ws(
         while let Ok(Some((opcode, payload))) = ws_read_frame(&mut reader).await {
             match opcode {
                 0x01 => {
-                    if let Ok(req) = serde_json::from_slice::<ClientRequest>(&payload) {
-                        let resp = mgr.handle_request(req, out_tx.clone()).await;
-                        if out_tx.send(resp).is_err() {
-                            break;
-                        }
-                    } else {
-                        let _ = out_tx.send(ServerMessage::Response {
-                            id: String::new(),
-                            ok: false,
-                            data: None,
-                            error: Some("invalid ClientRequest JSON".to_string()),
-                        });
+                    if !dispatch_request_bytes(&payload, &mgr, &out_tx).await {
+                        break;
                     }
                 }
                 0x09 => {
-                    // Ping frames are acknowledged silently by closing only on EOF/error.
+                    if frame_tx.send(WsOut::Pong(payload)).is_err() {
+                        break;
+                    }
                 }
                 _ => {}
             }
         }
         drop(out_tx);
+        drop(frame_tx);
+        let _ = bridge_task.await;
         let _ = writer_task.await;
         return Ok(());
     }

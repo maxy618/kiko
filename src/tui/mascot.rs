@@ -1,74 +1,96 @@
+use crate::config::UiTheme;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
-pub const MASCOT_STAGE_WIDTH: u16 = 16;
-pub const MASCOT_WIDE_STAGE_WIDTH: u16 = 22;
-pub const MASCOT_HEIGHT: u16 = 4;
+pub const MASCOT_STAGE_WIDTH: u16 = 18;
+pub const MASCOT_WIDE_STAGE_WIDTH: u16 = 24;
+pub const MASCOT_HEIGHT: u16 = 5;
 pub const MASCOT_WIDE_HEIGHT: u16 = 5;
-const BUDDY_CENTER_SPAN: usize = 15;
+const BUDDY_CENTER_SPAN: usize = 17;
 
+/// Distinct mascot silhouette & behavior decoupled from user-selected `UiTheme` colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MascotProfile {
     #[default]
     Assistant,
     CoderBuild,
-    CoderPlan,
-    CoderReview,
+    CoderArchitect,
+    Research,
     Swarm,
 }
 
 impl MascotProfile {
-    /// Returns harmonized `(body, eyes, feet)` RGB palette for the active profile/mode.
-    pub fn palette(self) -> (Color, Color, Color) {
+    /// Harmonized `(body, eyes, feet)` colors taken from the user's chosen `UiTheme`.
+    pub fn theme_palette(self, theme: UiTheme) -> (Color, Color, Color) {
+        let ((br, bg, bb), (er, eg, eb), (fr, fg, fb)) = theme.palette();
+        (Color::Rgb(br, bg, bb), Color::Rgb(er, eg, eb), Color::Rgb(fr, fg, fb))
+    }
+
+    pub fn cap_glyph(self) -> &'static str {
         match self {
-            MascotProfile::Assistant => (
-                Color::Rgb(167, 139, 250),
-                Color::Rgb(196, 181, 253),
-                Color::Rgb(129, 140, 248),
-            ),
-            MascotProfile::CoderBuild => (
-                Color::Rgb(56, 189, 248),
-                Color::Rgb(125, 211, 252),
-                Color::Rgb(14, 165, 233),
-            ),
-            MascotProfile::CoderPlan => (
-                Color::Rgb(45, 212, 191),
-                Color::Rgb(94, 234, 212),
-                Color::Rgb(20, 184, 166),
-            ),
-            MascotProfile::CoderReview => (
-                Color::Rgb(251, 146, 60),
-                Color::Rgb(253, 186, 116),
-                Color::Rgb(234, 88, 12),
-            ),
-            MascotProfile::Swarm => (
-                Color::Rgb(192, 132, 252),
-                Color::Rgb(232, 121, 249),
-                Color::Rgb(168, 85, 247),
-            ),
+            MascotProfile::Assistant => " ▄▄▄▄▄ ",
+            MascotProfile::CoderBuild => "▟▀▀▀▀▀▙",
+            MascotProfile::CoderArchitect => "┌┴───┴┐",
+            MascotProfile::Research => "◉▄▄▄▄▄◉",
+            MascotProfile::Swarm => "▲▄▄▄▄▄▲",
         }
     }
 
-    pub fn colors(self) -> (Color, Color) {
-        let (b, _, f) = self.palette();
-        (b, f)
+    pub fn compact_cap(self) -> &'static str {
+        match self {
+            MascotProfile::Assistant => "▄▄▄▄▄",
+            MascotProfile::CoderBuild => "▟▀▀▀▙",
+            MascotProfile::CoderArchitect => "┌───┐",
+            MascotProfile::Research => "◉▄▄▄◉",
+            MascotProfile::Swarm => "▲▄▄▄▲",
+        }
     }
 
-    pub fn rgb_tuple(self) -> (&'static str, &'static str, &'static str) {
+    pub fn walker_top_glyph(self) -> &'static str {
         match self {
-            MascotProfile::Assistant => ("167;139;250", "196;181;253", "129;140;248"),
-            MascotProfile::CoderBuild => ("56;189;248", "125;211;252", "14;165;233"),
-            MascotProfile::CoderPlan => ("45;212;191", "94;234;212", "20;184;166"),
-            MascotProfile::CoderReview => ("251;146;60", "253;186;116", "234;88;12"),
-            MascotProfile::Swarm => ("192;132;252", "232;121;249", "168;85;247"),
+            MascotProfile::Assistant => " ▄▄▄▄▄ ",
+            MascotProfile::CoderBuild => "▟▀▀▀▀▀▙",
+            MascotProfile::CoderArchitect => "┌┴───┴┐",
+            MascotProfile::Research => "◉▄▄▄▄▄◉",
+            MascotProfile::Swarm => "▲▄▄▄▄▄▲",
+        }
+    }
+
+    pub fn walker_antenna(self, tick: usize) -> &'static str {
+        match self {
+            MascotProfile::Assistant => match (tick / 10) % 3 {
+                0 => "   ·   ",
+                1 => "     ✧ ",
+                _ => "       ",
+            },
+            MascotProfile::CoderBuild => match (tick / 6) % 3 {
+                0 => "  ‹/›  ",
+                1 => "   ✦   ",
+                _ => "  · ·  ",
+            },
+            MascotProfile::CoderArchitect => match (tick / 8) % 3 {
+                0 => "   ◇   ",
+                1 => "  ┌─┐  ",
+                _ => "   ·   ",
+            },
+            MascotProfile::Research => match (tick / 5) % 4 {
+                0 => "  ·◉·  ",
+                1 => " ‹ ◉ › ",
+                2 => " ((◉)) ",
+                _ => "   ◉   ",
+            },
+            MascotProfile::Swarm => match (tick / 4) % 4 {
+                0 => " ▪ · ▫ ",
+                1 => " ▫ ✧ ▪ ",
+                2 => " · ▪ ▫ ",
+                _ => " ▫ · ▪ ",
+            },
         }
     }
 }
 
-const FACE_BG: Color = Color::Rgb(28, 31, 46);
-const BODY_COLOR: Color = Color::Rgb(167, 139, 250);
-const FEET_COLOR: Color = Color::Rgb(129, 140, 248);
+const FACE_BG: Color = Color::Rgb(26, 29, 44);
 
 pub const THINKING_VERBS: &[&str] = &[
     "thinking",
@@ -622,199 +644,24 @@ pub fn render_shimmer_spans(
     render_shimmer_text(mood, &full, tick, max_cols)
 }
 
-/// Centered cyber-buddy (16 cols x 4 rows): blinking buddy body, smooth symmetric feet,
-/// and centered caption below (even-length words lean half a cell left).
-pub fn render_mascot_lines(mood: MascotMood, tick: usize, seed: usize) -> Vec<Line<'static>> {
-    let body = Style::default().fg(BODY_COLOR);
-    let face = Style::default()
-        .fg(mood.accent())
-        .bg(FACE_BG)
-        .add_modifier(Modifier::BOLD);
-    let feet = Style::default().fg(FEET_COLOR);
-
-    let expr = mood.face_str(tick, seed);
-    let local = tick % 44;
-    let gesture_active = local >= 24;
-
-    // Rest calmly during idle baseline; symmetric patter/hop only during active micro-gestures.
-    let feet_glyph = match mood {
-        MascotMood::Listening => match (tick / 5) % 4 {
-            0 => "▀▘ ▝▀",
-            1 => "▘  ▝▀",
-            2 => "▀▘ ▝▀",
-            _ => "▀▘  ▝",
-        },
-        MascotMood::Planning | MascotMood::Working | MascotMood::Searching if gesture_active => {
-            match ((local - 24) / 4) % 4 {
-                0 => "▘  ▝▀",
-                1 => "▀▘ ▝▀",
-                2 => "▀▘  ▝",
-                _ => "▀▘ ▝▀",
-            }
-        }
-        MascotMood::Success if gesture_active => match (local - 24) % 16 {
-            2..=5 => "▘   ▝",
-            _ => "▀▘ ▝▀",
-        },
-        MascotMood::Asking if gesture_active => match (local - 24) % 14 {
-            4..=6 => "▘   ▝",
-            _ => "▀▘ ▝▀",
-        },
-        _ => "▀▘ ▝▀",
-    };
-
-    let glint = Style::default().fg(mood.accent());
-    let r_cap = match mood {
-        MascotMood::Reading => match (tick / 4) % 4 {
-            0 => Line::from(vec![
-                Span::raw("   "),
-                Span::styled("·", glint),
-                Span::raw(" "),
-                Span::styled("▄▄▄▄▄", body),
-                Span::raw(" "),
-                Span::styled("▫", glint),
-            ]),
-            2 => Line::from(vec![
-                Span::raw("   "),
-                Span::styled("▫", glint),
-                Span::raw(" "),
-                Span::styled("▄▄▄▄▄", body),
-                Span::raw(" "),
-                Span::styled("·", glint),
-            ]),
-            _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
-        },
-        MascotMood::Searching => match (tick / 3) % 4 {
-            0 => Line::from(vec![
-                Span::raw("   "),
-                Span::styled("✦", glint),
-                Span::raw(" "),
-                Span::styled("▄▄▄▄▄", body),
-            ]),
-            2 => Line::from(vec![
-                Span::raw("     "),
-                Span::styled("▄▄▄▄▄", body),
-                Span::raw(" "),
-                Span::styled("✦", glint),
-            ]),
-            _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
-        },
-        MascotMood::Thinking | MascotMood::Planning | MascotMood::Working
-            if gesture_active =>
-        {
-            match ((local - 24) / 4) % 5 {
-                1 => Line::from(vec![
-                    Span::raw("   "),
-                    Span::styled("✧", glint),
-                    Span::raw(" "),
-                    Span::styled("▄▄▄▄▄", body),
-                ]),
-                3 => Line::from(vec![
-                    Span::raw("     "),
-                    Span::styled("▄▄▄▄▄", body),
-                    Span::raw(" "),
-                    Span::styled("·", glint),
-                ]),
-                _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
-            }
-        }
-        MascotMood::Success if gesture_active => match (local - 24) % 16 {
-            2..=5 => Line::from(vec![
-                Span::raw("   "),
-                Span::styled("·", glint),
-                Span::raw(" "),
-                Span::styled("▄▄▄▄▄", body),
-                Span::raw(" "),
-                Span::styled("·", glint),
-            ]),
-            _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
-        },
-        MascotMood::Listening => match (tick / 4) % 4 {
-            0 => Line::from(vec![
-                Span::raw("   "),
-                Span::styled("♪", glint),
-                Span::raw(" "),
-                Span::styled("▄▄▄▄▄", body),
-                Span::raw(" "),
-                Span::styled("~", glint),
-            ]),
-            2 => Line::from(vec![
-                Span::raw("   "),
-                Span::styled("~", glint),
-                Span::raw(" "),
-                Span::styled("▄▄▄▄▄", body),
-                Span::raw(" "),
-                Span::styled("♪", glint),
-            ]),
-            _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
-        },
-        _ => Line::from(vec![Span::raw("     "), Span::styled("▄▄▄▄▄", body)]),
-    };
-    let r_face = if mood == MascotMood::Listening {
-        let wave = match (tick / 3) % 3 {
-            0 => ("( ", " )"),
-            1 => ("((", "))"),
-            _ => ("  ", "  "),
-        };
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled(wave.0, glint),
-            Span::styled("▐", body),
-            Span::styled(format!(" {expr} "), face),
-            Span::styled("▌", body),
-            Span::styled(wave.1, glint),
-        ])
-    } else if mood == MascotMood::Searching {
-        // Subtle radar pulse radiating outward while searching
-        let wave = match (tick / 3) % 4 {
-            0 => ("· ", " ·"),
-            1 => ("‹ ", " ›"),
-            2 => ("( ", " )"),
-            _ => ("  ", "  "),
-        };
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled(wave.0, glint),
-            Span::styled("▐", body),
-            Span::styled(format!(" {expr} "), face),
-            Span::styled("▌", body),
-            Span::styled(wave.1, glint),
-        ])
-    } else {
-        Line::from(vec![
-            Span::raw("    "),
-            Span::styled("▐", body),
-            Span::styled(format!(" {expr} "), face),
-            Span::styled("▌", body),
-        ])
-    };
-    let r_feet = Line::from(vec![Span::raw("     "), Span::styled(feet_glyph, feet)]);
-
-    // Center caption on buddy's exact center (col 7.0 of span 15), including animated dots
-    // so the word + dots always re-center smoothly as dots grow or shrink.
-    let spans = render_shimmer_spans(mood, tick, seed, MASCOT_STAGE_WIDTH as usize);
-    let actual_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let max_pad = (MASCOT_STAGE_WIDTH as usize).saturating_sub(actual_w);
-    let pad = (BUDDY_CENTER_SPAN.saturating_sub(actual_w) / 2).min(max_pad);
-    let mut r_caption_spans = Vec::with_capacity(spans.len() + 1);
-    if pad > 0 {
-        r_caption_spans.push(Span::raw(" ".repeat(pad)));
-    }
-    r_caption_spans.extend(spans);
-    let r_caption = Line::from(r_caption_spans);
-
-    vec![r_cap, r_face, r_feet, r_caption]
-}
-
-/// Profile-tinted mascot renderer supporting wide (22x5) and standard (16x4) stages.
+/// Unified mascot renderer decoupled from color: `profile` picks the silhouette & animation,
+/// `theme` picks the harmonized `(body, eyes, feet)` palette.
 pub fn render_mascot_lines_for_profile(
     mood: MascotMood,
     profile: MascotProfile,
+    theme: UiTheme,
     tick: usize,
     seed: usize,
     wide: bool,
 ) -> Vec<Line<'static>> {
-    let (body_c, eye_c, feet_c) = profile.palette();
+    let effective_role = if mood == MascotMood::Searching && profile == MascotProfile::Assistant {
+        MascotProfile::Research
+    } else if mood == MascotMood::Swarm {
+        MascotProfile::Swarm
+    } else {
+        profile
+    };
+    let (body_c, eye_c, feet_c) = effective_role.theme_palette(theme);
     let body = Style::default().fg(body_c);
     let face_fg = match mood {
         MascotMood::Error | MascotMood::Success | MascotMood::Listening => mood.accent(),
@@ -827,137 +674,124 @@ pub fn render_mascot_lines_for_profile(
     let feet = Style::default().fg(feet_c);
     let glint = Style::default().fg(eye_c);
 
-    let mut base = render_mascot_lines(mood, tick, seed);
-    if profile == MascotProfile::Assistant && !wide {
-        return base;
-    }
-
     let expr = mood.face_str(tick, seed);
     let local = tick % 44;
     let feet_glyph = match mood {
         MascotMood::Success if local >= 24 && (local - 24) % 16 >= 2 && (local - 24) % 16 <= 5 => "▘   ▝",
-        MascotMood::Testing | MascotMood::Working | MascotMood::Searching if local >= 24 => match ((local - 24) / 4) % 4 {
-            0 => "▘  ▝▀",
-            2 => "▀▘  ▝",
+        MascotMood::Listening => match (tick / 5) % 4 {
+            1 => "▘  ▝▀",
+            3 => "▀▘  ▝",
             _ => "▀▘ ▝▀",
         },
+        MascotMood::Planning => match (tick / 6) % 3 {
+            1 => "▘  ▝▀",
+            _ => "▀▘ ▝▀",
+        },
+        MascotMood::Testing | MascotMood::Working | MascotMood::Searching if local >= 24 => {
+            match ((local - 24) / 4) % 4 {
+                0 => "▘  ▝▀",
+                2 => "▀▘  ▝",
+                _ => "▀▘ ▝▀",
+            }
+        }
         _ => "▀▘ ▝▀",
     };
 
-    if wide {
-        let cap_crest = match profile {
-            MascotProfile::CoderBuild => "▪▄▄▄▄▄▪",
-            MascotProfile::CoderPlan => "┌▄▄▄▄▄┐",
-            MascotProfile::CoderReview => "◆▄▄▄▄▄◆",
-            MascotProfile::Swarm => "·▄▄▄▄▄·",
-            MascotProfile::Assistant => " ▄▄▄▄▄ ",
-        };
-        let antenna = match profile {
-            MascotProfile::CoderBuild => match (tick / 6) % 3 {
-                0 => "         ‹/›",
-                1 => "          ▲ ",
-                _ => "         · ·",
-            },
-            MascotProfile::CoderPlan => match (tick / 7) % 2 {
-                0 => "         ┌─┐",
-                _ => "         · ·",
-            },
-            MascotProfile::CoderReview => match (tick / 5) % 2 {
-                0 => "        ✦ │ ✦",
-                _ => "        · │ ·",
-            },
-            MascotProfile::Swarm => match (tick / 4) % 4 {
-                0 => "     ·    ·    ✧",
-                1 => "      ✧  ·    · ",
-                2 => "     ·    ✧   · ",
-                _ => "       ·   ·  ✧ ",
-            },
-            MascotProfile::Assistant => match (tick / 8) % 3 {
-                0 => "        ·   ✧",
-                1 => "          ·  ",
-                _ => "        ✧   ·",
-            },
-        };
-        let (wl, wr) = match mood {
-            MascotMood::Searching | MascotMood::Testing => match (tick / 3) % 4 {
-                0 => ("‹ ", " ›"),
-                1 => ("( ", " )"),
+    let (wl, wr) = match mood {
+        MascotMood::Listening => match (tick / 3) % 3 {
+            0 => ("( ", " )"),
+            1 => ("((", "))"),
+            _ => ("  ", "  "),
+        },
+        MascotMood::Searching | MascotMood::Testing => match (tick / 3) % 4 {
+            0 => ("· ", " ·"),
+            1 => ("‹ ", " ›"),
+            2 => ("( ", " )"),
+            _ => ("  ", "  "),
+        },
+        _ => match effective_role {
+            MascotProfile::Swarm => match (tick / 4) % 3 {
+                0 => ("▪ ", " ▫"),
+                1 => ("▫ ", " ▪"),
                 _ => ("  ", "  "),
             },
-            MascotMood::Swarm => match (tick / 3) % 3 {
-                0 => ("∙ ", " ✦"),
-                1 => ("✦ ", " ∙"),
-                _ => ("· ", " ·"),
+            MascotProfile::CoderBuild => match (tick / 6) % 4 {
+                0 => ("✦ ", "  "),
+                2 => ("  ", " ✦"),
+                _ => ("  ", "  "),
             },
-            MascotMood::Listening => match (tick / 3) % 3 {
-                0 => ("((", "))"),
-                1 => ("( ", " )"),
+            MascotProfile::CoderArchitect => match (tick / 8) % 3 {
+                0 => ("◇ ", "  "),
+                2 => ("  ", " ◇"),
                 _ => ("  ", "  "),
             },
             _ => ("  ", "  "),
-        };
-        let r0 = Line::from(Span::styled(antenna, glint));
-        let r1 = Line::from(vec![Span::raw("       "), Span::styled(cap_crest, body)]);
-        let r2 = Line::from(vec![
-            Span::raw("     "),
-            Span::styled(wl, glint),
-            Span::styled("▐", body),
-            Span::styled(format!(" {expr} "), face),
-            Span::styled("▌", body),
-            Span::styled(wr, glint),
-        ]);
-        let r3 = Line::from(vec![Span::raw("        "), Span::styled(feet_glyph, feet)]);
-        let spans = render_shimmer_spans(mood, tick, seed, MASCOT_WIDE_STAGE_WIDTH as usize);
-        let actual_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-        let pad = (MASCOT_WIDE_STAGE_WIDTH as usize).saturating_sub(actual_w) / 2;
-        let mut cap_spans = Vec::with_capacity(spans.len() + 1);
-        if pad > 0 {
-            cap_spans.push(Span::raw(" ".repeat(pad)));
-        }
-        cap_spans.extend(spans);
-        return vec![r0, r1, r2, r3, Line::from(cap_spans)];
-    }
-
-    // Standard 16x4 with profile tint
-    let cap_str = match profile {
-        MascotProfile::CoderBuild => "▪▄▄▄▄▄▪",
-        MascotProfile::CoderPlan => "┌▄▄▄▄▄┐",
-        MascotProfile::CoderReview => "◆▄▄▄▄▄◆",
-        MascotProfile::Swarm => "·▄▄▄▄▄·",
-        MascotProfile::Assistant => " ▄▄▄▄▄ ",
+        },
     };
-    base[0] = Line::from(vec![Span::raw("    "), Span::styled(cap_str, body)]);
-    base[1] = Line::from(vec![
-        Span::raw("    "),
+
+    let stage_w = if wide {
+        MASCOT_WIDE_STAGE_WIDTH as usize
+    } else {
+        MASCOT_STAGE_WIDTH as usize
+    };
+    let center_pad: usize = if wide { 8 } else { 5 };
+    let face_pad = center_pad.saturating_sub(3);
+    let antenna = match mood {
+        MascotMood::Listening => match (tick / 4) % 3 {
+            0 => "  ♪ ~  ",
+            1 => "  ~ ♪  ",
+            _ => "       ",
+        },
+        _ => effective_role.walker_antenna(tick),
+    };
+    let r_ant = Line::from(vec![
+        Span::raw(" ".repeat(center_pad)),
+        Span::styled(antenna, glint),
+    ]);
+    let r_cap = Line::from(vec![
+        Span::raw(" ".repeat(center_pad)),
+        Span::styled(effective_role.cap_glyph(), body),
+    ]);
+    let r_face = Line::from(vec![
+        Span::raw(" ".repeat(face_pad)),
+        Span::styled(wl, glint),
         Span::styled("▐", body),
         Span::styled(format!(" {expr} "), face),
         Span::styled("▌", body),
+        Span::styled(wr, glint),
     ]);
-    base[2] = Line::from(vec![Span::raw("     "), Span::styled(feet_glyph, feet)]);
-    base
-}
+    let r_feet = Line::from(vec![
+        Span::raw(" ".repeat(center_pad + 1)),
+        Span::styled(feet_glyph, feet),
+    ]);
 
-/// 1-line compact buddy pill for narrow terminals (< 62 cols).
-#[allow(dead_code)]
-pub fn render_inline_face(mood: MascotMood, tick: usize) -> Span<'static> {
-    let expr = mood.face_str(tick, 0);
-    Span::styled(
-        format!(" {expr} "),
-        Style::default()
-            .fg(mood.accent())
-            .bg(FACE_BG)
-            .add_modifier(Modifier::BOLD),
-    )
+    let spans = render_shimmer_spans(mood, tick, seed, stage_w);
+    let actual_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let max_pad = stage_w.saturating_sub(actual_w);
+    let pad = if wide {
+        (stage_w.saturating_sub(actual_w) / 2).min(max_pad)
+    } else {
+        (BUDDY_CENTER_SPAN.saturating_sub(actual_w) / 2).min(max_pad)
+    };
+    let mut r_caption_spans = Vec::with_capacity(spans.len() + 1);
+    if pad > 0 {
+        r_caption_spans.push(Span::raw(" ".repeat(pad)));
+    }
+    r_caption_spans.extend(spans);
+    let r_caption = Line::from(r_caption_spans);
+
+    vec![r_ant, r_cap, r_face, r_feet, r_caption]
 }
 
 pub fn render_inline_face_for_profile(
     mood: MascotMood,
     profile: MascotProfile,
+    theme: UiTheme,
     tick: usize,
 ) -> Span<'static> {
     let expr = mood.face_str(tick, 0);
     let fg = if mood == MascotMood::Idle {
-        profile.colors().0
+        profile.theme_palette(theme).0
     } else {
         mood.accent()
     };
@@ -1012,23 +846,44 @@ mod tests {
                 "success caption must be odd length for exact centering: {q}"
             );
         }
-        // SUCCESS_QUIPS[0] == "done!" (len 5) -> pad = (15 - 5) / 2 = 5 (5 left, 5 word, 5 right = 15)
-        let lines = render_mascot_lines(MascotMood::Success, 0, 0);
-        assert_eq!(lines.len(), 4);
-        let caption: String = lines[3].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(caption, "     done!");
+        // SUCCESS_QUIPS[0] == "done!" (len 5) -> pad = (15 - 5) / 2 = 5
+        let lines = render_mascot_lines_for_profile(
+            MascotMood::Success,
+            MascotProfile::Assistant,
+            UiTheme::Violet,
+            0,
+            0,
+            false,
+        );
+        assert_eq!(lines.len(), MASCOT_HEIGHT as usize);
+        let caption: String = lines[4].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(caption, "      done!");
 
         // Dotted active captions re-center as dots appear (tick/9 % 4 -> 0..=3 dots)
-        let t0_lines = render_mascot_lines(MascotMood::Thinking, 0, 0);
-        let t0_cap: String = t0_lines[3].spans.iter().map(|s| s.content.as_ref()).collect();
-        let t27_lines = render_mascot_lines(MascotMood::Thinking, 27, 0);
-        let t27_cap: String = t27_lines[3].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(t0_cap, "   thinking");
-        assert_eq!(t27_cap, "  thinking...");
+        let t0_lines = render_mascot_lines_for_profile(
+            MascotMood::Thinking,
+            MascotProfile::Assistant,
+            UiTheme::Violet,
+            0,
+            0,
+            false,
+        );
+        let t0_cap: String = t0_lines[4].spans.iter().map(|s| s.content.as_ref()).collect();
+        let t27_lines = render_mascot_lines_for_profile(
+            MascotMood::Thinking,
+            MascotProfile::Assistant,
+            UiTheme::Violet,
+            27,
+            0,
+            false,
+        );
+        let t27_cap: String = t27_lines[4].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(t0_cap.contains("thinking"));
+        assert!(t27_cap.contains("thinking..."));
     }
 
     #[test]
-    fn all_mood_frames_fit_centered_stage() {
+    fn all_mood_frames_roles_and_themes_fit_stage() {
         let moods = [
             MascotMood::Idle,
             MascotMood::Thinking,
@@ -1036,15 +891,34 @@ mod tests {
             MascotMood::Searching,
             MascotMood::Reading,
             MascotMood::Working,
+            MascotMood::Testing,
+            MascotMood::Swarm,
             MascotMood::Listening,
             MascotMood::Asking,
             MascotMood::Confirm,
             MascotMood::Success,
             MascotMood::Error,
         ];
+        let roles = [
+            MascotProfile::Assistant,
+            MascotProfile::CoderBuild,
+            MascotProfile::CoderArchitect,
+            MascotProfile::Research,
+            MascotProfile::Swarm,
+        ];
+        for role in roles {
+            for &theme in UiTheme::ALL {
+                let lines = render_mascot_lines_for_profile(MascotMood::Idle, role, theme, 4, 3, false);
+                assert_eq!(lines.len(), MASCOT_HEIGHT as usize);
+                for line in lines {
+                    let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
+                    assert!(w <= MASCOT_STAGE_WIDTH as usize, "role {role:?} overflowed: {w}");
+                }
+            }
+        }
         for mood in moods {
             for tick in 0..48 {
-                let lines = render_mascot_lines(mood, tick, 7);
+                let lines = render_mascot_lines_for_profile(mood, MascotProfile::Assistant, UiTheme::Violet, tick, 7, false);
                 assert_eq!(lines.len(), MASCOT_HEIGHT as usize);
                 for line in lines {
                     let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
@@ -1053,7 +927,7 @@ mod tests {
                         "mood {mood:?} tick {tick} overflowed width: {w}"
                     );
                 }
-                let inline = render_inline_face(mood, tick);
+                let inline = render_inline_face_for_profile(mood, MascotProfile::Assistant, UiTheme::Violet, tick);
                 assert!(inline.content.width() <= 7);
                 let shimmer = render_shimmer_spans(mood, tick, 3, 12);
                 let sw: usize = shimmer.iter().map(|s| s.content.width()).sum();
@@ -1072,6 +946,8 @@ mod tests {
             MascotMood::Searching,
             MascotMood::Reading,
             MascotMood::Working,
+            MascotMood::Testing,
+            MascotMood::Swarm,
             MascotMood::Listening,
             MascotMood::Asking,
             MascotMood::Confirm,

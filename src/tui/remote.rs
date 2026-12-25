@@ -1,22 +1,59 @@
 //! Thin TUI client renderer that drives `KikoUi` strictly from `kiko-server` events
 //! (`ServerMessage::Event`) and forwards interactive approvals back via `RespondInteraction`.
 
+use crate::agent::format::clean_step_label;
 use crate::agent::sink::{dto_to_diff_lines, dto_to_impact, dto_to_swarm_board};
 use crate::client::KikoClient;
-use crate::config::{AgentProfile, VoiceConfig};
+use crate::config::{AgentProfile, UiTheme, VoiceConfig};
 use crate::tui::local_sink::{map_kind, map_mood, map_status, map_todo_status};
 use crate::tui::{
     ConfirmAction, ExitLogData, KikoUi, PollAnswer, PollOption, PollQuestion, StepEntry, TodoItem,
     UiError,
 };
 use anyhow::Result;
-use crossterm::event::KeyEventKind;
 use kiko_protocol::{
-    ClientMethod, InteractionPrompt, InteractionReply, PollAnswerDto, ServerMessage, SessionEvent,
-    SessionStateSnapshot,
+    ClientMethod, ExitLogDto, InteractionPrompt, InteractionReply, PollAnswerDto, ServerMessage,
+    SessionEvent, SessionStateSnapshot,
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+fn finish_with_exit_log(ui: &mut KikoUi, log: &ExitLogDto) -> bool {
+    ui.finish_session_log(&ExitLogData {
+        title: &log.query_title,
+        summary: &log.summary,
+        changes: &log.changes,
+        executed: &log.executed,
+        log_path: &log.log_path,
+        session_id: &log.session_id,
+        is_error: log.is_error,
+        cancelled: log.cancelled,
+        done_steps: log.done_steps,
+    });
+    log.cancelled
+}
+
+fn handle_session_event(
+    ui: &mut KikoUi,
+    ev: SessionEvent,
+    pending_ix: &mut Option<(String, InteractionPrompt)>,
+) -> Option<bool> {
+    match ev {
+        SessionEvent::InteractionRequested { request_id, prompt } => {
+            *pending_ix = Some((request_id, prompt));
+            None
+        }
+        SessionEvent::SessionFinished { exit_log } => Some(finish_with_exit_log(ui, &exit_log)),
+        SessionEvent::SessionCancelled { .. } => {
+            ui.finish_cancelled();
+            Some(true)
+        }
+        other => {
+            apply_event_to_ui(ui, &other);
+            None
+        }
+    }
+}
 
 fn apply_event_to_ui(ui: &mut KikoUi, ev: &SessionEvent) {
     match ev {
@@ -58,7 +95,7 @@ fn apply_event_to_ui(ui: &mut KikoUi, ev: &SessionEvent) {
             let entry = StepEntry {
                 kind: map_kind(*kind),
                 status: map_status(*status),
-                label: label.clone(),
+                label: clean_step_label(label),
                 detail: detail.clone(),
                 invocation: invocation.clone(),
                 full_output: output.clone(),
@@ -85,7 +122,7 @@ fn apply_event_to_ui(ui: &mut KikoUi, ev: &SessionEvent) {
             ui.update_step_with_output(
                 *index,
                 map_status(*status),
-                label.clone(),
+                label.as_deref().map(clean_step_label),
                 detail.clone(),
                 output.clone(),
             );
@@ -165,7 +202,7 @@ fn replay_snapshot(ui: &mut KikoUi, snap: &SessionStateSnapshot) {
         ui.steps.push(StepEntry {
             kind: map_kind(s.kind),
             status: map_status(s.status),
-            label: s.label.clone(),
+            label: clean_step_label(&s.label),
             detail: s.detail.clone(),
             invocation: s.invocation.clone(),
             full_output: s.output.clone(),
@@ -173,21 +210,21 @@ fn replay_snapshot(ui: &mut KikoUi, snap: &SessionStateSnapshot) {
             elapsed_ms: Some(0),
         });
     }
-    if !snap.todos.is_empty() {
-        ui.set_todos(
-            snap.todo_title.clone(),
-            snap.todos
-                .iter()
-                .map(|t| TodoItem {
-                    text: t.text.clone(),
-                    status: map_todo_status(t.status),
-                })
-                .collect(),
-        );
-    }
-    if let Some(ref b) = snap.swarm_board {
-        ui.set_swarm_board(Some(Arc::new(Mutex::new(dto_to_swarm_board(b)))));
-    }
+    ui.set_todos(
+        snap.todo_title.clone(),
+        snap.todos
+            .iter()
+            .map(|t| TodoItem {
+                text: t.text.clone(),
+                status: map_todo_status(t.status),
+            })
+            .collect(),
+    );
+    ui.set_swarm_board(
+        snap.swarm_board
+            .as_ref()
+            .map(|b| Arc::new(Mutex::new(dto_to_swarm_board(b)))),
+    );
 }
 
 async fn handle_interaction(
@@ -306,8 +343,15 @@ pub async fn run_remote_session(
     anchor_origin_y: Option<u16>,
     initial_snapshot: Option<SessionStateSnapshot>,
 ) -> Result<bool> {
-    let mut ui = KikoUi::new_anchored(distro, model, show_mascot, anchor_origin_y, None)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut ui = KikoUi::new_anchored(
+        distro,
+        model,
+        show_mascot,
+        UiTheme::default(),
+        anchor_origin_y,
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
     ui.set_voice_config(voice_cfg);
 
     let mut pending_ix: Option<(String, InteractionPrompt)> = None;
@@ -317,18 +361,7 @@ pub async fn run_remote_session(
             pending_ix = Some((ix.request_id.clone(), ix.prompt.clone()));
         }
         if let Some(ref log) = snap.exit_log {
-            ui.finish_session_log(&ExitLogData {
-                title: &log.query_title,
-                summary: &log.summary,
-                changes: &log.changes,
-                executed: &log.executed,
-                log_path: &log.log_path,
-                session_id: &log.session_id,
-                is_error: log.is_error,
-                cancelled: log.cancelled,
-                done_steps: log.done_steps,
-            });
-            return Ok(log.cancelled);
+            return Ok(finish_with_exit_log(&mut ui, log));
         }
     }
 
@@ -369,30 +402,11 @@ pub async fn run_remote_session(
                 if ev_sid != session_id && !ev_sid.is_empty() {
                     continue;
                 }
-                match event {
-                    SessionEvent::InteractionRequested { request_id, prompt } => {
-                        pending_ix = Some((request_id, prompt));
-                        break;
-                    }
-                    SessionEvent::SessionFinished { exit_log } => {
-                        ui.finish_session_log(&ExitLogData {
-                            title: &exit_log.query_title,
-                            summary: &exit_log.summary,
-                            changes: &exit_log.changes,
-                            executed: &exit_log.executed,
-                            log_path: &exit_log.log_path,
-                            session_id: &exit_log.session_id,
-                            is_error: exit_log.is_error,
-                            cancelled: exit_log.cancelled,
-                            done_steps: exit_log.done_steps,
-                        });
-                        return Ok(exit_log.cancelled);
-                    }
-                    SessionEvent::SessionCancelled { .. } => {
-                        ui.finish_cancelled();
-                        return Ok(true);
-                    }
-                    other => apply_event_to_ui(&mut ui, &other),
+                if let Some(cancelled) = handle_session_event(&mut ui, event, &mut pending_ix) {
+                    return Ok(cancelled);
+                }
+                if pending_ix.is_some() {
+                    break;
                 }
             }
         }
@@ -416,36 +430,16 @@ pub async fn run_remote_session(
                 });
             }
         }
-        let _ = KeyEventKind::Press; // keep import explicit for future key handlers
 
         tokio::select! {
             maybe = client.events_rx.recv() => {
                 match maybe {
                     Some(ServerMessage::Event { session_id: ev_sid, event, .. }) => {
                         if ev_sid == session_id || ev_sid.is_empty() {
-                            match event {
-                                SessionEvent::InteractionRequested { request_id, prompt } => {
-                                    pending_ix = Some((request_id, prompt));
-                                }
-                                SessionEvent::SessionFinished { exit_log } => {
-                                    ui.finish_session_log(&ExitLogData {
-                                        title: &exit_log.query_title,
-                                        summary: &exit_log.summary,
-                                        changes: &exit_log.changes,
-                                        executed: &exit_log.executed,
-                                        log_path: &exit_log.log_path,
-                                        session_id: &exit_log.session_id,
-                                        is_error: exit_log.is_error,
-                                        cancelled: exit_log.cancelled,
-                                        done_steps: exit_log.done_steps,
-                                    });
-                                    return Ok(exit_log.cancelled);
-                                }
-                                SessionEvent::SessionCancelled { .. } => {
-                                    ui.finish_cancelled();
-                                    return Ok(true);
-                                }
-                                other => apply_event_to_ui(&mut ui, &other),
+                            if let Some(cancelled) =
+                                handle_session_event(&mut ui, event, &mut pending_ix)
+                            {
+                                return Ok(cancelled);
                             }
                         }
                     }

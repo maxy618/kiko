@@ -150,10 +150,26 @@ impl SandboxEnforcer {
     }
 }
 
-/// Canonicalizes the longest existing ancestor of `path` and appends normalized
-/// remaining components (rejecting `..` escapes above the existing prefix).
-fn canonicalize_preserving_missing(path: &Path) -> Result<PathBuf> {
-    let mut existing = path.to_path_buf();
+/// Normalizes `path` lexically (eliminating all `..` segments), canonicalizes
+/// the longest existing ancestor to catch symlink escapes, and appends any
+/// remaining nonexistent normal components.
+pub(crate) fn canonicalize_preserving_missing(path: &Path) -> Result<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(Component::RootDir);
+                }
+            }
+            Component::Normal(seg) => normalized.push(seg),
+            Component::RootDir => normalized.push(Component::RootDir),
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+        }
+    }
+
+    let mut existing = normalized.clone();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while !existing.exists() {
         let Some(name) = existing.file_name().map(|s| s.to_os_string()) else {
@@ -166,48 +182,17 @@ fn canonicalize_preserving_missing(path: &Path) -> Result<PathBuf> {
         tail.push(name);
         existing = parent;
     }
-    let mut base = if existing.exists() {
+
+    let mut out = if existing.exists() {
         fs::canonicalize(&existing)?
     } else {
         existing
     };
-    let rel_from_existing = path.strip_prefix(&base).ok();
-    if let Some(rel) = rel_from_existing {
-        let mut out = base;
-        for c in rel.components() {
-            match c {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    out.pop();
-                }
-                Component::Normal(seg) => out.push(seg),
-                Component::RootDir => out = PathBuf::from("/"),
-                Component::Prefix(_) => {}
-            }
-        }
-        return Ok(out);
-    }
-
     tail.reverse();
     for seg in tail {
-        base.push(seg);
+        out.push(seg);
     }
-    let mut lex = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                lex.pop();
-            }
-            Component::Normal(seg) => lex.push(seg),
-            Component::RootDir => lex.push("/"),
-            Component::Prefix(p) => lex.push(p.as_os_str()),
-        }
-    }
-    if lex.exists() {
-        return Ok(fs::canonicalize(&lex)?);
-    }
-    Ok(if base.as_os_str().is_empty() { lex } else { base })
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -245,8 +230,9 @@ mod tests {
         assert!(sb.resolve_path(&root, "ok.txt", true).is_ok());
         assert!(sb.resolve_path(&root, "sub/new_file.rs", true).is_ok());
 
-        // Blocked traversal
+        // Blocked traversal (including through nonexistent intermediate dirs)
         assert!(sb.resolve_path(&root, "../outside/secret.txt", false).is_err());
+        assert!(sb.resolve_path(&root, "nonexistent/../../etc/evil", false).is_err());
         assert!(sb.resolve_path(&root, "/etc/passwd", false).is_err());
 
         // Blocked symlink escape

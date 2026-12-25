@@ -3,6 +3,7 @@
 use crate::agent::format::compact_fallback_title;
 use crate::agent::guard::ImpactLevel;
 use crate::agent::runner::{run_readonly_shell, summarize_check_pill};
+use crate::config::UiTheme;
 use crate::sysprobe::SystemProfile;
 use crate::tui::mascot::MascotMood;
 use crate::tui::{
@@ -42,7 +43,7 @@ pub async fn run_demo(
         .await
         {
             Ok(res) => (Some(res.origin_y), res.query),
-            Err(UiError::Cancelled) => std::process::exit(130),
+            Err(UiError::Cancelled) => return Ok(()),
             Err(UiError::Io(e)) => return Err(anyhow!(e)),
         }
     } else {
@@ -53,6 +54,7 @@ pub async fn run_demo(
         profile.short_distro(),
         "demo".to_string(),
         show_mascot,
+        UiTheme::Violet,
         anchor_origin_y,
         if showcase || complex {
             None
@@ -412,7 +414,7 @@ pub async fn run_demo(
         }
         Err(UiError::Cancelled) => {
             ui.finish_cancelled();
-            std::process::exit(130);
+            Ok(())
         }
         Err(UiError::Io(e)) => {
             ui.cancel_and_restore();

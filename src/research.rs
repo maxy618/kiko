@@ -578,25 +578,19 @@ pub fn topic_implies_local(topic: &str) -> bool {
     .any(|k| l.contains(k))
 }
 
-/// Scans the local workspace for files, regex hits, and recent git history matching `topic`.
+/// Scans the local workspace for files matching `topic` terms (case-insensitive substring match).
 pub fn run_local_discovery(topic: &str, cwd: &str) -> Vec<ScoredPassage> {
     let root = std::path::Path::new(cwd);
     if !root.is_dir() {
         return Vec::new();
     }
-    let terms: Vec<String> = topic
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .map(|w| w.to_lowercase())
-        .filter(|w| w.chars().count() >= 3 && !EN_STOPWORDS.contains(&w.as_str()) && !RU_STOPWORDS.contains(&w.as_str()))
-        .take(6)
-        .collect();
+    let terms: Vec<String> = tokenize_semantic(topic).into_iter().take(6).collect();
     if terms.is_empty() {
         return Vec::new();
     }
     let mut hits = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut scanned = 0usize;
-    let skip_dirs = [".git", "target", "node_modules", ".venv", "__pycache__", "dist", "build"];
 
     while let Some((dir, depth)) = stack.pop() {
         if depth > 4 || scanned > 350 || hits.len() >= 10 {
@@ -607,7 +601,7 @@ pub fn run_local_discovery(topic: &str, cwd: &str) -> Vec<ScoredPassage> {
             let p = ent.path();
             let name = ent.file_name().to_string_lossy().to_string();
             if p.is_dir() {
-                if !skip_dirs.contains(&name.as_str()) && !name.starts_with('.') {
+                if !crate::coder_tools::SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') {
                     stack.push((p, depth + 1));
                 }
                 continue;
@@ -701,9 +695,11 @@ where
 
     let mut report = run_deep_research(searcher, topic, sub_queries, depth, max_sources, on_progress).await;
     if !local_passages.is_empty() {
+        let local_count = local_passages.len();
         let mut combined = local_passages.clone();
         combined.extend(report.passages);
         report.passages = combined;
+        report.docs_read += local_count;
         for p in local_passages {
             report.sources.insert(
                 0,
@@ -761,7 +757,6 @@ where
     {
         r1_queries.push(("archwiki".to_string(), topic.to_string()));
     }
-    let lower_topic = topic.to_lowercase();
     if [
         "news", "latest", "2025", "2026", "release", "новост", "сегодня", "релиз", "верси",
     ]

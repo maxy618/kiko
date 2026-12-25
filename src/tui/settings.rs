@@ -3,8 +3,9 @@ use super::{
     ModelPickerOutcome, KikoUi, PollAnswer, PollOption, StepKind, StepStatus, UiResult,
 };
 use crate::config::{
-    hotkey_display, AgentMode, AgentProfile, AssistantDepth, CoderSubMode, Config, ProviderKind,
-    ReasoningEffort, SearchProviderKind, PRESET_VOICE_HOTKEYS, PROVIDER_PRESETS, VOICE_LANGUAGES,
+    hotkey_display, AgentProfile, AssistantDepth, CoderSubMode, Config, ProviderKind,
+    ReasoningEffort, SearchProviderKind, UiTheme, PRESET_VOICE_HOTKEYS, PROVIDER_PRESETS,
+    VOICE_LANGUAGES,
 };
 use crate::llm::models::{
     fallback_effort_spec, fetch_model_effort_spec, fetch_provider_models_detailed, ModelEffortSpec,
@@ -138,6 +139,7 @@ async fn run_model_switcher_inner(
         profile.short_distro(),
         cfg.model.clone(),
         cfg.ui.show_mascot,
+        cfg.ui.theme,
         anchor_origin_y,
         Some("model".to_string()),
     )?;
@@ -254,38 +256,6 @@ pub async fn pick_effort_interactive(
     }
 }
 
-#[allow(dead_code)]
-async fn pick_mode_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
-    let opts: Vec<PollOption> = AgentMode::ALL
-        .iter()
-        .map(|&m| {
-            let active = if m == cfg.mode { "active · " } else { "" };
-            PollOption {
-                label: m.display_name().to_string(),
-                hint: Some(format!("{active}{}", m.hint())),
-            }
-        })
-        .collect();
-    let initial = AgentMode::ALL
-        .iter()
-        .position(|&m| m == cfg.mode)
-        .unwrap_or(1);
-    match ui
-        .ask_menu_backable("Agent mode".to_string(), opts, initial)
-        .await?
-    {
-        Some(PollAnswer::Selected(idx, _)) => {
-            if let Some(&picked) = AgentMode::ALL.get(idx) {
-                cfg.mode = picked;
-                ui.set_mood(MascotMood::Success);
-                return Ok(true);
-            }
-            Ok(false)
-        }
-        _ => Ok(false),
-    }
-}
-
 async fn pick_voice_language_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
     let opts: Vec<PollOption> = VOICE_LANGUAGES
         .iter()
@@ -382,6 +352,9 @@ async fn manage_memory_interactive(ui: &mut KikoUi) -> UiResult<()> {
         for e in &store.notes {
             entries.push((MemoryTier::Note, e.id, e.topic.clone(), e.fact.clone()));
         }
+        for e in &store.episodic {
+            entries.push((MemoryTier::Episodic, e.id, e.topic.clone(), e.fact.clone()));
+        }
 
         let mut opts = vec![PollOption {
             label: "+ add core fact".to_string(),
@@ -408,7 +381,12 @@ async fn manage_memory_interactive(ui: &mut KikoUi) -> UiResult<()> {
         let clear_idx = if entries.is_empty() { None } else { Some(back_idx - 1) };
         match ui
             .ask_menu_backable(
-                format!("Host memory ({} core, {} notes)", store.core.len(), store.notes.len()),
+                format!(
+                    "Host memory ({} core, {} notes, {} episodic)",
+                    store.core.len(),
+                    store.notes.len(),
+                    store.episodic.len()
+                ),
                 opts,
                 0,
             )
@@ -503,6 +481,7 @@ async fn run_settings_menu_inner(
         profile.short_distro(),
         cfg.model.clone(),
         cfg.ui.show_mascot,
+        cfg.ui.theme,
         anchor_origin_y,
         Some("settings".to_string()),
     )?;
@@ -611,6 +590,18 @@ async fn run_settings_menu_inner(
                 }),
             },
             PollOption {
+                label: "Context pruning (DCP)".to_string(),
+                hint: Some(if cfg.dynamic_context_pruning {
+                    "on · dedupes reads & stale errors (breaks prompt KV cache, may cost more tokens)".to_string()
+                } else {
+                    "off · keeps KV cache stable; 2-stage compaction handles long chats".to_string()
+                }),
+            },
+            PollOption {
+                label: "Theme".to_string(),
+                hint: Some(format!("{} · {}", cfg.ui.theme.display_name(), cfg.ui.theme.hint())),
+            },
+            PollOption {
                 label: "Mascot".to_string(),
                 hint: Some(if cfg.ui.show_mascot {
                     "on".to_string()
@@ -700,12 +691,45 @@ async fn run_settings_menu_inner(
             }
             Some(PollAnswer::Selected(10, _)) => {
                 menu_cursor = 10;
+                cfg.dynamic_context_pruning = !cfg.dynamic_context_pruning;
+                let _ = cfg.save();
+                any_changed = true;
+            }
+            Some(PollAnswer::Selected(11, _)) => {
+                menu_cursor = 11;
+                if pick_theme_interactive(&mut ui, cfg).await? {
+                    let _ = cfg.save();
+                    ui.set_theme(cfg.ui.theme);
+                    any_changed = true;
+                }
+            }
+            Some(PollAnswer::Selected(12, _)) => {
+                menu_cursor = 12;
                 cfg.ui.show_mascot = !cfg.ui.show_mascot;
                 let _ = cfg.save();
                 ui.set_mascot_enabled(cfg.ui.show_mascot);
                 any_changed = true;
             }
-            None | Some(PollAnswer::Selected(11, _)) | Some(_) => {
+            None => {
+                if any_changed {
+                    let _ = cfg.save();
+                }
+                if standalone {
+                    ui.finish_with_summary(
+                        if any_changed {
+                            "Saved settings."
+                        } else {
+                            "No changes."
+                        },
+                        Some("kiko"),
+                        false,
+                    );
+                } else {
+                    ui.cancel_and_restore();
+                }
+                return Ok(any_changed);
+            }
+            Some(PollAnswer::Selected(13, _)) | Some(_) => {
                 match cfg.save() {
                     Ok(path) => {
                         if standalone {
@@ -835,6 +859,38 @@ pub async fn change_provider_interactive(ui: &mut KikoUi, cfg: &mut Config) -> U
     Ok(true)
 }
 
+async fn pick_theme_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let opts: Vec<PollOption> = UiTheme::ALL
+        .iter()
+        .map(|&t| {
+            let active = if t == cfg.ui.theme { "active · " } else { "" };
+            PollOption {
+                label: t.display_name().to_string(),
+                hint: Some(format!("{active}{}", t.hint())),
+            }
+        })
+        .collect();
+    let initial = UiTheme::ALL
+        .iter()
+        .position(|&t| t == cfg.ui.theme)
+        .unwrap_or(0);
+    match ui
+        .ask_menu_backable("UI theme".to_string(), opts, initial)
+        .await?
+    {
+        Some(PollAnswer::Selected(idx, _)) => {
+            if let Some(&picked) = UiTheme::ALL.get(idx) {
+                cfg.ui.theme = picked;
+                ui.set_theme(picked);
+                ui.set_mood(MascotMood::Success);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
 async fn pick_submode_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
     match cfg.profile {
         AgentProfile::Assistant => {
@@ -853,7 +909,7 @@ async fn pick_submode_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult
                 .ask_menu_backable("Assistant depth".to_string(), opts, cur)
                 .await?
             {
-                cfg.set_assistant_depth(AssistantDepth::ALL[idx]);
+                cfg.assistant_depth = AssistantDepth::ALL[idx];
                 return Ok(true);
             }
             Ok(false)
@@ -953,7 +1009,6 @@ pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiR
 
     if picked == 0 {
         cfg.search.enabled = !cfg.search.enabled;
-        cfg.always_search = cfg.search.enabled;
         return Ok(true);
     }
     if picked == 5 {

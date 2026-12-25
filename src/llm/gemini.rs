@@ -1,46 +1,37 @@
 use super::{
-    format_http_error, is_reasoning_param_rejected, send_with_backoff, LlmResponse, Message, Role,
-    ToolCall, ToolDef,
+    format_http_error, is_reasoning_param_rejected, send_with_backoff, ChatRequest, LlmResponse,
+    Message, Role, ToolCall, ToolDef,
 };
-use crate::config::{Config, ReasoningEffort};
+use crate::config::ReasoningEffort;
 use anyhow::{Context, Result};
-use reqwest::Client;
 use serde_json::{json, Value};
 
-#[allow(clippy::too_many_arguments)]
-pub async fn call_with_options(
-    http: &Client,
-    config: &Config,
-    api_key: &str,
-    system_prompt: &str,
-    messages: &[Message],
-    tools: &[ToolDef],
-    max_tokens_override: Option<u32>,
-    effort: ReasoningEffort,
-) -> Result<LlmResponse> {
-    let base = config.effective_base_url();
-    let model = config.model.strip_prefix("models/").unwrap_or(&config.model);
+pub(crate) async fn call_with_options(req: ChatRequest<'_>) -> Result<LlmResponse> {
+    let base = req.config.effective_base_url();
+    let model = req.config.model.strip_prefix("models/").unwrap_or(&req.config.model);
     let url = format!("{base}/models/{model}:generateContent");
+    let api_key = req.api_key.unwrap_or("");
 
-    let mut payload = build_payload(system_prompt, messages, tools);
-    if let Some(mt) = max_tokens_override {
+    let mut payload = build_payload(req.system_prompt, req.messages, req.tools);
+    if let Some(mt) = req.max_tokens_override {
         payload["generationConfig"]["maxOutputTokens"] = json!(mt);
     }
-    apply_reasoning_effort(&mut payload, effort);
+    apply_reasoning_effort(&mut payload, req.effort);
 
-    let (mut status, mut body) = send_with_backoff("Google Gemini", &url, || {
-        http.post(&url).header("x-goog-api-key", api_key).json(&payload)
-    })
-    .await?;
+    async fn send_once(http: &reqwest::Client, url: &str, api_key: &str, body: &Value) -> Result<(reqwest::StatusCode, String)> {
+        send_with_backoff("Google Gemini", url, || {
+            http.post(url).header("x-goog-api-key", api_key).json(body)
+        })
+        .await
+    }
 
-    if effort != ReasoningEffort::Default && is_reasoning_param_rejected(status, &body) {
+    let (mut status, mut body) = send_once(req.http, &url, api_key, &payload).await?;
+
+    if req.effort != ReasoningEffort::Default && is_reasoning_param_rejected(status, &body) {
         if let Some(gen) = payload.get_mut("generationConfig").and_then(|v| v.as_object_mut()) {
             gen.remove("thinkingConfig");
         }
-        (status, body) = send_with_backoff("Google Gemini", &url, || {
-            http.post(&url).header("x-goog-api-key", api_key).json(&payload)
-        })
-        .await?;
+        (status, body) = send_once(req.http, &url, api_key, &payload).await?;
     }
 
     if !status.is_success() {
@@ -225,23 +216,13 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
         }
     }
 
-    let reasoning = if reasoning_parts.is_empty() {
-        None
-    } else {
-        Some(reasoning_parts.join("\n"))
-    };
-
-    let finish_reason = json
-        .pointer("/candidates/0/finishReason")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let reasoning = (!reasoning_parts.is_empty()).then(|| reasoning_parts.join("\n"));
 
     Ok(LlmResponse {
         text: text_parts.join("\n"),
         reasoning,
         tool_calls,
         thinking_signature: None,
-        finish_reason,
     })
 }
 

@@ -2,7 +2,7 @@
 
 use crate::agent::runner::run_agent_on_sink;
 use crate::agent::sink::{SessionEventSink, SessionSink};
-use crate::config::{AgentProfile, CoderSubMode, Config, ReasoningEffort};
+use crate::config::{AgentProfile, AssistantDepth, CoderSubMode, Config, ProviderKind, ReasoningEffort, UiTheme};
 use crate::llm::models::fetch_provider_models_detailed;
 use crate::memory::{MemoryStore, MemoryTier};
 use crate::plugins::PluginRegistry;
@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 struct PendingInteraction {
@@ -72,13 +72,10 @@ impl ActiveSession {
     }
 
     pub fn emit(&self, event: SessionEvent) {
+        let mut snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let sid = if let Ok(mut snap) = self.snapshot.lock() {
-            snap.apply_event(seq, &event);
-            snap.session_id.clone()
-        } else {
-            String::new()
-        };
+        snap.apply_event(seq, &event);
+        let sid = snap.session_id.clone();
         let _ = self.tx.send(ServerMessage::Event {
             session_id: sid,
             seq,
@@ -135,7 +132,7 @@ impl ActiveSession {
     }
 
     pub fn summary(&self) -> ActiveSessionSummary {
-        let snap = self.snapshot.lock().unwrap();
+        let snap = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
         ActiveSessionSummary {
             session_id: snap.session_id.clone(),
             title: snap.title.clone(),
@@ -236,28 +233,68 @@ impl SessionManager {
         })
     }
 
+    fn format_config_masked(cfg: &Config) -> Value {
+        json!({
+            "configured": true,
+            "provider": cfg.provider.preset().display_name,
+            "model": cfg.model,
+            "profile": cfg.profile.display_name(),
+            "depth": cfg.assistant_depth.display_name(),
+            "coder_sub_mode": cfg.coder_mode.display_name(),
+            "effort": cfg.reasoning_effort.display_name(),
+            "search_enabled": cfg.search.enabled,
+            "search_provider": cfg.search.provider.display_name(),
+            "auto_check_updates": cfg.auto_check_updates,
+            "dynamic_context_pruning": cfg.dynamic_context_pruning,
+            "api_key_masked": cfg.masked_key(),
+            "base_url": cfg.effective_base_url(),
+            "mcp_servers": cfg.mcp_servers.len(),
+            "voice_model": cfg.voice.model.display_name(),
+            "voice_hotkey": cfg.voice.hotkey,
+            "show_mascot": cfg.ui.show_mascot,
+            "theme": cfg.ui.theme.display_name(),
+        })
+    }
+
     pub fn config_masked_json(&self) -> Value {
         match Config::load() {
-            Ok(Some(cfg)) => json!({
-                "configured": true,
-                "provider": cfg.provider.preset().display_name,
-                "model": cfg.model,
-                "profile": cfg.profile.display_name(),
-                "depth": cfg.assistant_depth.display_name(),
-                "coder_sub_mode": cfg.coder_mode.display_name(),
-                "effort": cfg.reasoning_effort.display_name(),
-                "search_enabled": cfg.search.enabled,
-                "search_provider": cfg.search.provider.display_name(),
-                "auto_check_updates": cfg.auto_check_updates,
-                "api_key_masked": cfg.masked_key(),
-                "base_url": cfg.effective_base_url(),
-                "mcp_servers": cfg.mcp_servers.len(),
-                "voice_model": cfg.voice.model.display_name(),
-                "voice_hotkey": cfg.voice.hotkey,
-                "show_mascot": cfg.ui.show_mascot,
-            }),
+            Ok(Some(cfg)) => Self::format_config_masked(&cfg),
             _ => json!({ "configured": false }),
         }
+    }
+
+    fn apply_config_overrides(
+        cfg: &mut Config,
+        profile: Option<&str>,
+        depth: Option<&str>,
+        coder_sub_mode: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        search_enabled: Option<bool>,
+    ) -> Result<(), String> {
+        if let Some(p) = profile {
+            cfg.profile = AgentProfile::from_cli_str(p)
+                .ok_or_else(|| format!("Invalid profile '{p}'"))?;
+        }
+        if let Some(d) = depth {
+            cfg.assistant_depth = AssistantDepth::from_cli_str(d)
+                .ok_or_else(|| format!("Invalid depth '{d}'"))?;
+        }
+        if let Some(cm) = coder_sub_mode {
+            cfg.coder_mode = CoderSubMode::from_cli_str(cm)
+                .ok_or_else(|| format!("Invalid coder_sub_mode '{cm}'"))?;
+        }
+        if let Some(m) = model {
+            cfg.model = m.to_string();
+        }
+        if let Some(eff) = effort {
+            cfg.reasoning_effort = ReasoningEffort::from_cli_str(eff)
+                .ok_or_else(|| format!("Invalid effort '{eff}'"))?;
+        }
+        if let Some(se) = search_enabled {
+            cfg.search.enabled = se;
+        }
+        Ok(())
     }
 
     pub fn list_sessions_json(&self) -> Value {
@@ -358,30 +395,15 @@ impl SessionManager {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "kiko is not configured yet; run `kiko setup`".to_string())?;
 
-        if let Some(ref p) = params.profile {
-            if let Some(parsed) = AgentProfile::from_cli_str(p) {
-                cfg.profile = parsed;
-            }
-        }
-        if let Some(ref d) = params.depth {
-            if let Some(parsed) = crate::config::AgentMode::from_cli_str(d) {
-                cfg.set_assistant_depth(parsed.to_depth());
-            }
-        }
-        if let Some(ref cm) = params.coder_sub_mode {
-            cfg.coder_mode = CoderSubMode::from_str_lossy(cm);
-        }
-        if let Some(ref m) = params.model {
-            cfg.model = m.clone();
-        }
-        if let Some(ref eff) = params.effort {
-            if let Some(parsed) = ReasoningEffort::from_cli_str(eff) {
-                cfg.reasoning_effort = parsed;
-            }
-        }
-        if let Some(se) = params.search_enabled {
-            cfg.search.enabled = se;
-        }
+        Self::apply_config_overrides(
+            &mut cfg,
+            params.profile.as_deref(),
+            params.depth.as_deref(),
+            params.coder_sub_mode.as_deref(),
+            params.model.as_deref(),
+            params.effort.as_deref(),
+            params.search_enabled,
+        )?;
 
         let resumed: Option<SavedSession> = if let Some(ref rid) = params.resume_session_id {
             SessionStore::load(rid).ok().flatten()
@@ -453,7 +475,6 @@ impl SessionManager {
         let sid_bg = session_id.clone();
         let distro = sys_profile.short_distro();
         let model_bg = cfg.model.clone();
-        let show_mascot = cfg.ui.show_mascot;
         let pipe_lines = params
             .piped_input
             .as_ref()
@@ -479,7 +500,6 @@ impl SessionManager {
                 sid_bg.clone(),
                 distro,
                 model_bg,
-                show_mascot,
                 event_tx,
                 interaction_tx,
                 cancel_rx,
@@ -501,10 +521,6 @@ impl SessionManager {
             .await;
 
             if let Err(err) = res {
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
                 active_bg.emit(SessionEvent::SessionFinished {
                     exit_log: kiko_protocol::ExitLogDto {
                         session_id: sid_bg,
@@ -512,7 +528,7 @@ impl SessionManager {
                         summary: format!("{err}"),
                         changes: Vec::new(),
                         executed: Vec::new(),
-                        log_path: format!("err@{ts}"),
+                        log_path: String::new(),
                         is_error: true,
                         cancelled: false,
                         done_steps: 0,
@@ -566,8 +582,13 @@ impl SessionManager {
                     });
                 match found {
                     Some(sess) => {
-                        let snap = sess.snapshot.lock().unwrap().clone();
-                        Self::subscribe_client(sess, out_tx);
+                        // Subscribe before cloning snapshot so no event is dropped in the gap.
+                        Self::subscribe_client(Arc::clone(&sess), out_tx);
+                        let snap = sess
+                            .snapshot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
                         Ok(serde_json::to_value(snap).unwrap_or(Value::Null))
                     }
                     None => Err(format!("Active session '{session_id}' not found")),
@@ -610,41 +631,33 @@ impl SessionManager {
             ClientMethod::GetSystemInfo => Ok(self.system_info_json()),
             ClientMethod::GetConfig => Ok(self.config_masked_json()),
             ClientMethod::UpdateConfig { patch } => match Config::load() {
-                Ok(Some(mut cfg)) => {
-                    if let Some(p) = patch.get("profile").and_then(|v| v.as_str()) {
-                        if let Some(parsed) = AgentProfile::from_cli_str(p) {
-                            cfg.profile = parsed;
-                        }
-                    }
-                    if let Some(d) = patch.get("depth").and_then(|v| v.as_str()) {
-                        if let Some(parsed) = crate::config::AgentMode::from_cli_str(d) {
-                            cfg.set_assistant_depth(parsed.to_depth());
-                        }
-                    }
-                    if let Some(cm) = patch.get("coder_sub_mode").and_then(|v| v.as_str()) {
-                        cfg.coder_mode = CoderSubMode::from_str_lossy(cm);
-                    }
-                    if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
-                        cfg.model = m.to_string();
-                    }
-                    if let Some(e) = patch.get("effort").and_then(|v| v.as_str()) {
-                        if let Some(parsed) = ReasoningEffort::from_cli_str(e) {
-                            cfg.reasoning_effort = parsed;
-                        }
-                    }
-                    if let Some(se) = patch.get("search_enabled").and_then(|v| v.as_bool()) {
-                        cfg.search.enabled = se;
-                    }
+                Ok(Some(mut cfg)) => (|| -> Result<Value, String> {
+                    Self::apply_config_overrides(
+                        &mut cfg,
+                        patch.get("profile").and_then(|v| v.as_str()),
+                        patch.get("depth").and_then(|v| v.as_str()),
+                        patch.get("coder_sub_mode").and_then(|v| v.as_str()),
+                        patch.get("model").and_then(|v| v.as_str()),
+                        patch.get("effort").and_then(|v| v.as_str()),
+                        patch.get("search_enabled").and_then(|v| v.as_bool()),
+                    )?;
                     if let Some(au) = patch.get("auto_check_updates").and_then(|v| v.as_bool()) {
                         cfg.auto_check_updates = au;
+                    }
+                    if let Some(dcp) = patch.get("dynamic_context_pruning").and_then(|v| v.as_bool()) {
+                        cfg.dynamic_context_pruning = dcp;
                     }
                     if let Some(sm) = patch.get("show_mascot").and_then(|v| v.as_bool()) {
                         cfg.ui.show_mascot = sm;
                     }
+                    if let Some(th) = patch.get("theme").and_then(|v| v.as_str()) {
+                        cfg.ui.theme = UiTheme::from_cli_str(th)
+                            .ok_or_else(|| format!("Invalid theme '{th}'"))?;
+                    }
                     cfg.save()
-                        .map(|_| self.config_masked_json())
+                        .map(|_| Self::format_config_masked(&cfg))
                         .map_err(|e| e.to_string())
-                }
+                })(),
                 _ => Err("Config not found; run `kiko setup`".to_string()),
             },
             ClientMethod::ListPlugins => Ok(self.list_plugins_json()),
@@ -652,15 +665,37 @@ impl SessionManager {
             ClientMethod::RememberFact { fact } => {
                 let mut mem = MemoryStore::load();
                 let entry = mem.save_fact(&fact, MemoryTier::Core, None);
-                let _ = mem.save();
-                Ok(json!({ "saved": true, "id": entry.id, "fact": entry.fact }))
+                mem.save()
+                    .map(|_| json!({ "saved": true, "id": entry.id, "fact": entry.fact }))
+                    .map_err(|e| e.to_string())
             }
-            ClientMethod::ListModels { provider: _ } => match Config::load() {
+            ClientMethod::ListModels { provider } => match Config::load() {
                 Ok(Some(cfg)) => {
-                    let (models_raw, fetched_live, _err) = fetch_provider_models_detailed(
-                        cfg.provider,
-                        &cfg.effective_base_url(),
-                        cfg.api_key.as_deref(),
+                    let target_provider_res = match provider.as_deref() {
+                        Some(p) if !p.trim().is_empty() => ProviderKind::from_cli_str(p)
+                            .ok_or_else(|| format!("Unknown provider '{p}'")),
+                        _ => Ok(cfg.provider),
+                    };
+                    match target_provider_res {
+                        Err(e) => Err(e),
+                        Ok(target_provider) => {
+                    let (base_url, api_key) = if target_provider == cfg.provider {
+                        (cfg.effective_base_url(), cfg.effective_api_key())
+                    } else {
+                        let preset = target_provider.preset();
+                        let env_key = if preset.env_var.is_empty() {
+                            None
+                        } else {
+                            std::env::var(preset.env_var)
+                                .ok()
+                                .filter(|k| !k.trim().is_empty())
+                        };
+                        (preset.default_base_url.to_string(), env_key)
+                    };
+                    let (models_raw, fetched_live, err) = fetch_provider_models_detailed(
+                        target_provider,
+                        &base_url,
+                        api_key.as_deref(),
                         &cfg.custom_models,
                     )
                     .await;
@@ -668,7 +703,15 @@ impl SessionManager {
                         .into_iter()
                         .map(|m| json!({ "id": m.id, "label": m.display_name, "context_length": m.context_length }))
                         .collect();
-                    Ok(json!({ "fetched_live": fetched_live, "models": models }))
+                    let mut out = json!({ "fetched_live": fetched_live, "models": models });
+                    if !fetched_live {
+                        if let Some(e) = err {
+                            out["error"] = json!(e);
+                        }
+                    }
+                    Ok(out)
+                        }
+                    }
                 }
                 _ => Err("Config not found".to_string()),
             },

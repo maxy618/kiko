@@ -42,6 +42,44 @@ impl Default for ServerOptions {
     }
 }
 
+impl ServerOptions {
+    pub fn from_cli_args(
+        socket: Option<&str>,
+        bind: Option<String>,
+        token: Option<String>,
+        sandbox_root: Option<PathBuf>,
+        readonly: bool,
+        allow_shell: bool,
+        no_network: bool,
+        idle_timeout_secs: Option<u64>,
+    ) -> Self {
+        let socket_path = match socket {
+            Some("none") | Some("") => None,
+            Some(p) => Some(PathBuf::from(p)),
+            None => Some(default_socket_path()),
+        };
+        let sandbox = match sandbox_root {
+            Some(root) if readonly => SandboxPolicy::ReadOnly {
+                root: root.to_string_lossy().to_string(),
+            },
+            Some(root) => SandboxPolicy::WorkspaceJail {
+                root: root.to_string_lossy().to_string(),
+                allow_shell,
+                allow_network: !no_network,
+            },
+            None => SandboxPolicy::Host,
+        };
+        Self {
+            socket_path,
+            bind_addr: bind,
+            token: token.or_else(|| std::env::var("KIKO_SERVER_TOKEN").ok()),
+            sandbox,
+            idle_timeout_secs,
+            write_pid: true,
+        }
+    }
+}
+
 pub fn default_runtime_dir() -> PathBuf {
     if let Some(dir) = dirs::runtime_dir() {
         return dir.join("kiko");
@@ -56,31 +94,53 @@ pub fn default_socket_path() -> PathBuf {
     default_runtime_dir().join("kiko.sock")
 }
 
-pub fn default_pid_path() -> PathBuf {
+fn default_pid_path() -> PathBuf {
     default_runtime_dir().join("kiko.pid")
 }
 
 /// Generates a random hex token using OS entropy when `--bind` is exposed without `--token`.
-pub fn generate_bearer_token() -> String {
-    let mut buf = [0u8; 16];
-    if let Ok(raw) = fs::read("/dev/urandom") {
-        let _ = raw; // avoid reading huge file; read exact bytes below
-    }
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut buf);
-    } else {
+fn generate_bearer_token() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 32];
+    if fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_err()
+    {
         let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        buf.copy_from_slice(&ns.to_le_bytes());
+        let bytes = ns.to_le_bytes();
+        buf[..16].copy_from_slice(&bytes);
+        let pid = (std::process::id() as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        buf[16..].copy_from_slice(&pid.to_le_bytes());
     }
-    let mut out = String::with_capacity(32);
+    let mut out = String::with_capacity(64);
     for b in buf {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+pub(crate) async fn dispatch_request_bytes(
+    raw: &[u8],
+    mgr: &Arc<SessionManager>,
+    out_tx: &mpsc::UnboundedSender<ServerMessage>,
+) -> bool {
+    match serde_json::from_slice::<ClientRequest>(raw) {
+        Ok(req) => {
+            let resp = mgr.handle_request(req, out_tx.clone()).await;
+            out_tx.send(resp).is_ok()
+        }
+        Err(e) => out_tx
+            .send(ServerMessage::Response {
+                id: String::new(),
+                ok: false,
+                data: None,
+                error: Some(format!("invalid JSON request: {e}")),
+            })
+            .is_ok(),
+    }
 }
 
 async fn handle_uds_client(stream: UnixStream, mgr: Arc<SessionManager>) {
@@ -110,21 +170,8 @@ async fn handle_uds_client(stream: UnixStream, mgr: Arc<SessionManager>) {
                 if trimmed.is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<ClientRequest>(trimmed) {
-                    Ok(req) => {
-                        let resp = mgr.handle_request(req, out_tx.clone()).await;
-                        if out_tx.send(resp).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = out_tx.send(ServerMessage::Response {
-                            id: String::new(),
-                            ok: false,
-                            data: None,
-                            error: Some(format!("invalid JSON request: {e}")),
-                        });
-                    }
+                if !dispatch_request_bytes(trimmed.as_bytes(), &mgr, &out_tx).await {
+                    break;
                 }
             }
         }
@@ -258,7 +305,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
 mod tests {
     use super::*;
     use crate::client::KikoClient;
-    use kiko_protocol::{ClientMethod, SessionEvent};
+    use kiko_protocol::ClientMethod;
     use tokio::io::AsyncReadExt;
 
     fn temp_sock(tag: &str) -> PathBuf {
@@ -357,11 +404,13 @@ mod tests {
         let sessions = client.call(ClientMethod::ListSessions).await.unwrap().unwrap();
         assert!(sessions.get("sessions").is_some());
 
-        // Multi-client event broadcast check via SessionEvent
-        let _ = SessionEvent::ChatHistoryUpdated {
-            turns: Vec::new(),
-            interrupted: true,
-        };
+        // Ensure bearer token generation returns a non-zero 64-hex token without hanging.
+        let tok_a = generate_bearer_token();
+        let tok_b = generate_bearer_token();
+        assert_eq!(tok_a.len(), 64);
+        assert!(tok_a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(tok_a, "0".repeat(64));
+        assert_ne!(tok_a, tok_b);
 
         srv.abort();
     }

@@ -248,7 +248,7 @@ impl BrowserSession {
             console_errors: Vec::new(),
             network_errors: Vec::new(),
         };
-        for domain in ["Page.enable", "Runtime.enable", "Network.enable", "Accessibility.enable"] {
+        for domain in ["Page.enable", "Runtime.enable", "Network.enable"] {
             let _ = sess.cdp(domain, json!({})).await;
         }
         sess.cdp("Page.navigate", json!({ "url": url })).await?;
@@ -385,6 +385,12 @@ impl BrowserSession {
         if !self.network_errors.is_empty() {
             out.push_str(&format!("Network errors ({}): {}\n", self.network_errors.len(), self.network_errors.join(" | ")));
         }
+        if let Some(heads) = parsed.get("headings").and_then(|v| v.as_array()) {
+            let list: Vec<&str> = heads.iter().filter_map(|v| v.as_str()).collect();
+            if !list.is_empty() {
+                out.push_str(&format!("\nHeadings: {}\n", list.join(" | ")));
+            }
+        }
         if let Some(items) = parsed.get("items").and_then(|v| v.as_array()) {
             out.push_str(&format!("\nInteractive elements ({}):\n", items.len()));
             for item in items.iter().take(60) {
@@ -425,10 +431,14 @@ impl BrowserSession {
                     let clear = a.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
                     on_step(format!("type {}", ref_id.unwrap_or("focused")));
                     if let Some(r) = ref_id {
+                        let ref_lit = serde_json::to_string(r).unwrap_or_else(|_| "\"\"".into());
                         let js = format!(
-                            "(() => {{ const el = document.querySelector('[data-kiko-ref=\"{r}\"]'); if (el) {{ el.focus(); {} }} }})()",
+                            "(() => {{ const el = document.querySelector(`[data-kiko-ref=${{{ref_lit}}}]`); if (el) {{ el.focus(); {} }} }})()",
                             if clear { "el.value = ''; el.dispatchEvent(new Event('input', {bubbles:true}));" } else { "" }
                         );
+                        let _ = self.cdp("Runtime.evaluate", json!({ "expression": js })).await;
+                    } else if clear {
+                        let js = "(() => { const el = document.activeElement; if (el && 'value' in el) { el.value = ''; el.dispatchEvent(new Event('input', {bubbles:true})); } })()";
                         let _ = self.cdp("Runtime.evaluate", json!({ "expression": js })).await;
                     }
                     let _ = self.cdp("Input.insertText", json!({ "text": text })).await;
@@ -437,10 +447,31 @@ impl BrowserSession {
                 "press_key" => {
                     let key = a.get("key").and_then(|v| v.as_str()).unwrap_or("Enter");
                     on_step(format!("key {key}"));
+                    let (code, vk, text) = match key {
+                        "Enter" => ("Enter", 13, Some("\r")),
+                        "Tab" => ("Tab", 9, None),
+                        "Backspace" => ("Backspace", 8, None),
+                        "Escape" => ("Escape", 27, None),
+                        "Space" | " " => ("Space", 32, Some(" ")),
+                        "ArrowUp" => ("ArrowUp", 38, None),
+                        "ArrowDown" => ("ArrowDown", 40, None),
+                        "ArrowLeft" => ("ArrowLeft", 37, None),
+                        "ArrowRight" => ("ArrowRight", 39, None),
+                        other => (other, 0, None),
+                    };
                     for ev_type in ["keyDown", "keyUp"] {
-                        let _ = self
-                            .cdp("Input.dispatchKeyEvent", json!({ "type": ev_type, "key": key }))
-                            .await;
+                        let mut params = json!({
+                            "type": ev_type,
+                            "key": key,
+                            "code": code,
+                            "windowsVirtualKeyCode": vk,
+                        });
+                        if ev_type == "keyDown" {
+                            if let Some(t) = text {
+                                params["text"] = json!(t);
+                            }
+                        }
+                        let _ = self.cdp("Input.dispatchKeyEvent", params).await;
                     }
                     log.push(format!("press_key({key})"));
                 }
@@ -485,8 +516,9 @@ impl BrowserSession {
 
     async fn resolve_xy(&mut self, ref_id: Option<&str>, a: &Value) -> Result<(f64, f64)> {
         if let Some(r) = ref_id {
+            let ref_lit = serde_json::to_string(r).unwrap_or_else(|_| "\"\"".into());
             let js = format!(
-                "(() => {{ const el = document.querySelector('[data-kiko-ref=\"{r}\"]'); if (!el) return null; const rc = el.getBoundingClientRect(); return JSON.stringify([rc.left+rc.width/2, rc.top+rc.height/2]); }})()"
+                "(() => {{ const el = document.querySelector(`[data-kiko-ref=${{{ref_lit}}}]`); if (!el) return null; const rc = el.getBoundingClientRect(); return JSON.stringify([rc.left+rc.width/2, rc.top+rc.height/2]); }})()"
             );
             let res = self
                 .cdp("Runtime.evaluate", json!({ "expression": js, "returnByValue": true }))

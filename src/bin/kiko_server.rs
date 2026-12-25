@@ -3,8 +3,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use kiko::server::{default_socket_path, run_server, ServerOptions};
-use kiko_protocol::SandboxPolicy;
+use kiko::server::{run_server, ServerOptions};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -50,29 +49,15 @@ struct Args {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let socket_path = match args.socket.as_deref() {
-        Some("none") | Some("") => None,
-        Some(p) => Some(PathBuf::from(p)),
-        None => Some(default_socket_path()),
-    };
-    let sandbox = match args.sandbox_root {
-        Some(root) if args.readonly => SandboxPolicy::ReadOnly {
-            root: root.to_string_lossy().to_string(),
-        },
-        Some(root) => SandboxPolicy::WorkspaceJail {
-            root: root.to_string_lossy().to_string(),
-            allow_shell: args.allow_shell,
-            allow_network: !args.no_network,
-        },
-        None => SandboxPolicy::Host,
-    };
-    run_server(ServerOptions {
-        socket_path,
-        bind_addr: args.bind,
-        token: args.token.or_else(|| std::env::var("KIKO_SERVER_TOKEN").ok()),
-        sandbox,
-        idle_timeout_secs: args.idle_timeout,
-        write_pid: true,
-    })
+    run_server(ServerOptions::from_cli_args(
+        args.socket.as_deref(),
+        args.bind,
+        args.token,
+        args.sandbox_root,
+        args.readonly,
+        args.allow_shell,
+        args.no_network,
+        args.idle_timeout,
+    ))
     .await
 }

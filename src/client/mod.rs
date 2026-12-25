@@ -3,7 +3,7 @@
 //! - RFC 6455 WebSocket JSON over TCP (`ws://host:port/v1/ws` for LAN / mobile / remote hosts)
 
 use crate::server::default_socket_path;
-use crate::server::http_ws::{base64_encode, ws_read_frame, ws_write_frame};
+use crate::server::http_ws::{base64_encode, ws_accept_key, ws_read_frame, ws_write_frame};
 use anyhow::{anyhow, Context, Result};
 use kiko_protocol::{
     ClientCapabilities, ClientMethod, ClientRequest, HealthResponse, ServerMessage,
@@ -15,14 +15,65 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
+type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Option<Value>>>>>>;
+
+async fn dispatch_server_message(
+    msg: ServerMessage,
+    pending: &PendingMap,
+    events_tx: &mpsc::UnboundedSender<ServerMessage>,
+) {
+    match msg {
+        ServerMessage::Response {
+            id,
+            ok,
+            data,
+            error,
+        } => {
+            if let Some(tx) = pending.lock().await.remove(&id) {
+                let _ = tx.send(if ok {
+                    Ok(data)
+                } else {
+                    Err(anyhow!(error.unwrap_or_else(|| "server error".into())))
+                });
+            }
+        }
+        ev @ ServerMessage::Event { .. } => {
+            let _ = events_tx.send(ev);
+        }
+    }
+}
+
+async fn drain_pending(pending: &PendingMap, err_msg: &str) {
+    let mut map = pending.lock().await;
+    for (_, tx) in map.drain() {
+        let _ = tx.send(Err(anyhow!("{err_msg}")));
+    }
+}
+
+fn random_ws_key() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_err()
+    {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        buf = ns.to_le_bytes();
+    }
+    base64_encode(&buf)
+}
+
 pub struct KikoClient {
     out_tx: mpsc::UnboundedSender<ClientRequest>,
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Option<Value>>>>>>,
+    pending: PendingMap,
     pub events_rx: mpsc::UnboundedReceiver<ServerMessage>,
     next_id: AtomicU64,
 }
@@ -71,27 +122,11 @@ impl KikoClient {
                         let Ok(msg) = serde_json::from_str::<ServerMessage>(line.trim()) else {
                             continue;
                         };
-                        match msg {
-                            ServerMessage::Response { id, ok, data, error } => {
-                                if let Some(tx) = pending_bg.lock().await.remove(&id) {
-                                    let _ = tx.send(if ok {
-                                        Ok(data)
-                                    } else {
-                                        Err(anyhow!(error.unwrap_or_else(|| "server error".into())))
-                                    });
-                                }
-                            }
-                            ev @ ServerMessage::Event { .. } => {
-                                let _ = events_tx.send(ev);
-                            }
-                        }
+                        dispatch_server_message(msg, &pending_bg, &events_tx).await;
                     }
                 }
             }
-            let mut map = pending_bg.lock().await;
-            for (_, tx) in map.drain() {
-                let _ = tx.send(Err(anyhow!("disconnected from kiko daemon")));
-            }
+            drain_pending(&pending_bg, "disconnected from kiko daemon").await;
         });
 
         Ok(Self {
@@ -116,7 +151,8 @@ impl KikoClient {
         let (r, mut w) = stream.into_split();
         let mut reader = BufReader::new(r);
 
-        let key = base64_encode(b"kiko-client-v2.1");
+        let key = random_ws_key();
+        let expected_accept = ws_accept_key(&key);
         let auth_hdr = match token.filter(|s| !s.trim().is_empty()) {
             Some(tok) => format!("Authorization: Bearer {}\r\n", tok.trim()),
             None => String::new(),
@@ -135,27 +171,52 @@ impl KikoClient {
                 status_line.trim()
             ));
         }
+        let mut accept_ok = false;
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line).await? == 0 || line.trim().is_empty() {
                 break;
             }
+            if let Some((name, val)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("sec-websocket-accept")
+                    && val.trim() == expected_accept
+                {
+                    accept_ok = true;
+                }
+            }
+        }
+        if !accept_ok {
+            return Err(anyhow!("WebSocket handshake failed: invalid Sec-WebSocket-Accept"));
         }
 
+        enum WsClientOut {
+            Req(ClientRequest),
+            Pong(Vec<u8>),
+        }
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientRequest>();
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<ServerMessage>();
-        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Option<Value>>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-
+        let (wire_tx, mut wire_rx) = mpsc::unbounded_channel::<WsClientOut>();
+        let wire_tx_req = wire_tx.clone();
         tokio::spawn(async move {
             while let Some(req) = out_rx.recv().await {
-                if let Ok(json) = serde_json::to_string(&req) {
-                    if ws_write_frame(&mut w, 0x01, json.as_bytes(), true)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+                if wire_tx_req.send(WsClientOut::Req(req)).is_err() {
+                    break;
+                }
+            }
+        });
+        let (events_tx, events_rx) = mpsc::unbounded_channel::<ServerMessage>();
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+
+        tokio::spawn(async move {
+            while let Some(frame) = wire_rx.recv().await {
+                let res = match frame {
+                    WsClientOut::Req(req) => match serde_json::to_vec(&req) {
+                        Ok(json) => ws_write_frame(&mut w, 0x01, &json, true).await,
+                        Err(_) => continue,
+                    },
+                    WsClientOut::Pong(data) => ws_write_frame(&mut w, 0x0A, &data, true).await,
+                };
+                if res.is_err() {
+                    break;
                 }
             }
         });
@@ -163,31 +224,19 @@ impl KikoClient {
         let pending_bg = Arc::clone(&pending);
         tokio::spawn(async move {
             while let Ok(Some((opcode, payload))) = ws_read_frame(&mut reader).await {
+                if opcode == 0x09 {
+                    let _ = wire_tx.send(WsClientOut::Pong(payload));
+                    continue;
+                }
                 if opcode != 0x01 {
                     continue;
                 }
                 let Ok(msg) = serde_json::from_slice::<ServerMessage>(&payload) else {
                     continue;
                 };
-                match msg {
-                    ServerMessage::Response { id, ok, data, error } => {
-                        if let Some(tx) = pending_bg.lock().await.remove(&id) {
-                            let _ = tx.send(if ok {
-                                Ok(data)
-                            } else {
-                                Err(anyhow!(error.unwrap_or_else(|| "server error".into())))
-                            });
-                        }
-                    }
-                    ev @ ServerMessage::Event { .. } => {
-                        let _ = events_tx.send(ev);
-                    }
-                }
+                dispatch_server_message(msg, &pending_bg, &events_tx).await;
             }
-            let mut map = pending_bg.lock().await;
-            for (_, tx) in map.drain() {
-                let _ = tx.send(Err(anyhow!("WebSocket disconnected")));
-            }
+            drain_pending(&pending_bg, "WebSocket disconnected").await;
         });
 
         Ok(Self {
@@ -202,13 +251,21 @@ impl KikoClient {
         let id = format!("c{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id.clone(), tx);
-        self.out_tx
-            .send(ClientRequest { id, method })
-            .map_err(|_| anyhow!("kiko daemon connection closed"))?;
-        tokio::time::timeout(Duration::from_secs(30), rx)
-            .await
-            .map_err(|_| anyhow!("Timed out waiting for kiko daemon response"))?
-            .map_err(|_| anyhow!("kiko daemon dropped response"))?
+        if self.out_tx.send(ClientRequest { id: id.clone(), method }).is_err() {
+            self.pending.lock().await.remove(&id);
+            return Err(anyhow!("kiko daemon connection closed"));
+        }
+        match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => {
+                self.pending.lock().await.remove(&id);
+                Err(anyhow!("kiko daemon dropped response"))
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(anyhow!("Timed out waiting for kiko daemon response"))
+            }
+        }
     }
 
     pub fn send_fire_and_forget(&self, method: ClientMethod) {
@@ -217,7 +274,7 @@ impl KikoClient {
     }
 
     pub async fn hello(&self, client_name: &str, platform: &str, local_tty: bool) -> Result<()> {
-        let _ = self
+        let resp = self
             .call(ClientMethod::Hello {
                 client_name: client_name.to_string(),
                 client_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -229,6 +286,15 @@ impl KikoClient {
                 },
             })
             .await?;
+        if let Some(val) = resp {
+            if let Some(srv_proto) = val.get("protocol_version").and_then(|v| v.as_str()) {
+                if srv_proto != PROTOCOL_VERSION {
+                    return Err(anyhow!(
+                        "Protocol mismatch: client={PROTOCOL_VERSION}, server={srv_proto}"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 

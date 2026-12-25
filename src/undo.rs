@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -48,10 +47,7 @@ fn journal_path(dir: &Path) -> PathBuf {
 }
 
 pub fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::log::now_unix_secs()
 }
 
 pub fn format_timestamp_local(ts_unix: u64) -> String {
@@ -68,42 +64,17 @@ pub fn format_timestamp_local(ts_unix: u64) -> String {
             }
         }
     }
-    // Pure-Rust UTC fallback (zero external crates)
     let days = (ts_unix / 86_400) as i64;
     let secs_of_day = ts_unix % 86_400;
     let h = secs_of_day / 3600;
     let m = (secs_of_day % 3600) / 60;
     let s = secs_of_day % 60;
-    let (y, mo, d) = civil_from_days(days);
+    let (y, mo, d) = crate::log::civil_from_days(days);
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02} UTC")
 }
 
-// Howard Hinnant's civil-from-days algorithm
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mo <= 2 { y + 1 } else { y };
-    (y, mo as u32, d as u32)
-}
-
 pub fn format_relative_age(ts_unix: u64) -> String {
-    let diff = now_unix().saturating_sub(ts_unix);
-    if diff < 60 {
-        "just now".to_string()
-    } else if diff < 3600 {
-        format!("{}m ago", diff / 60)
-    } else if diff < 86_400 {
-        format!("{}h ago", diff / 3600)
-    } else {
-        format!("{}d ago", diff / 86_400)
-    }
+    crate::log::format_relative_age(ts_unix)
 }
 
 pub fn load_journal() -> Vec<UndoEntry> {
@@ -330,7 +301,7 @@ pub fn preview_file_edit(
     let count = current.matches(old_text).count();
     if count == 0 {
         return Err(anyhow!(
-            "`old_text` was not found in `{}`. Inspect the exact lines first with check_system.",
+            "`old_text` was not found in `{}`. Inspect the exact lines first before retrying.",
             path.display()
         ));
     }
@@ -343,6 +314,81 @@ pub fn preview_file_edit(
     let updated = current.replacen(old_text, new_text, 1);
     let (diff, added, removed) = compute_unified_diff(&current, &updated, 2);
     Ok((current, updated, diff, added, removed, true))
+}
+
+/// Full-file write/overwrite with raw-byte backup and undo journal entry.
+/// Handles creating new files as well as overwriting empty or non-UTF-8 files.
+pub fn write_file_with_backup(
+    path: &Path,
+    content: &str,
+    description: &str,
+) -> Result<(UndoEntry, usize, usize)> {
+    let store_dir = backups_dir();
+    fs::create_dir_all(&store_dir)?;
+    let existed_before = path.is_file();
+    let old_bytes = if existed_before {
+        fs::read(path).with_context(|| format!("Failed reading `{}`", path.display()))?
+    } else {
+        Vec::new()
+    };
+    let old_lines = if old_bytes.is_empty() {
+        0
+    } else {
+        String::from_utf8_lossy(&old_bytes).lines().count()
+    };
+    let new_lines = content.lines().count();
+    let added = new_lines.saturating_sub(old_lines);
+    let removed = old_lines.saturating_sub(new_lines);
+
+    let ts = now_unix();
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = format!("{ts}_{}_{seq}", std::process::id());
+    let backup_file = if existed_before {
+        let fname = format!("{id}.bak");
+        let bak_path = store_dir.join(&fname);
+        fs::write(&bak_path, &old_bytes)
+            .with_context(|| format!("Failed writing backup for `{}`", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&bak_path, fs::Permissions::from_mode(0o600));
+        }
+        Some(fname)
+    } else {
+        None
+    };
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed creating `{}`", parent.display()))?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".kiko_tmp_{}_{}",
+        std::process::id(),
+        ID_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp, content).with_context(|| format!("Failed writing `{}`", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("Failed moving temp file to `{}`", path.display()))?;
+
+    let entry = UndoEntry {
+        id,
+        timestamp_unix: ts,
+        timestamp_local: format_timestamp_local(ts),
+        path: path.to_string_lossy().to_string(),
+        description: description.trim().to_string(),
+        backup_file,
+        existed_before,
+        needs_sudo: false,
+        added,
+        removed,
+        restored: false,
+    };
+    let mut journal = load_journal_from(&store_dir);
+    journal.push(entry.clone());
+    save_journal_to(&store_dir, &mut journal)?;
+
+    let changed = old_bytes != content.as_bytes();
+    Ok((entry, added.max(usize::from(changed)), removed))
 }
 
 pub fn apply_file_edit(

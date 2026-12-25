@@ -1,62 +1,46 @@
 use super::{
-    format_http_error, is_reasoning_param_rejected, send_with_backoff, LlmResponse, Message, Role,
-    ToolCall, ToolDef,
+    format_http_error, is_reasoning_param_rejected, send_with_backoff, ChatRequest, LlmResponse,
+    Message, Role, ToolCall, ToolDef, ANTHROPIC_VERSION,
 };
-use crate::config::{Config, ReasoningEffort};
+use crate::config::ReasoningEffort;
 use anyhow::{Context, Result};
-use reqwest::Client;
 use serde_json::{json, Value};
 
-#[allow(clippy::too_many_arguments)]
-pub async fn call_with_options(
-    http: &Client,
-    config: &Config,
-    api_key: &str,
-    system_prompt: &str,
-    messages: &[Message],
-    tools: &[ToolDef],
-    max_tokens_override: Option<u32>,
-    effort: ReasoningEffort,
-) -> Result<LlmResponse> {
-    let base = config.effective_base_url();
+pub(crate) async fn call_with_options(req: ChatRequest<'_>) -> Result<LlmResponse> {
+    let base = req.config.effective_base_url();
     let url = format!("{base}/messages");
+    let api_key = req.api_key.unwrap_or("");
 
-    let base_max = max_tokens_override.unwrap_or(2048);
-    let mut payload = build_payload_cached(&config.model, system_prompt, messages, tools, base_max, true);
-    apply_reasoning_effort(&mut payload, effort, base_max);
+    let base_max = req.max_tokens_override.unwrap_or(2048);
+    let mut payload =
+        build_payload_cached(&req.config.model, req.system_prompt, req.messages, req.tools, base_max, true);
+    apply_reasoning_effort(&mut payload, req.effort, base_max);
 
-    let (mut status, mut body) = send_with_backoff("Anthropic", &url, || {
-        http.post(&url)
-            .header("x-api-key", api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&payload)
-    })
-    .await?;
-
-    if super::is_cache_control_rejected(status, &body) {
-        payload = build_payload_cached(&config.model, system_prompt, messages, tools, base_max, false);
-        apply_reasoning_effort(&mut payload, effort, base_max);
-        (status, body) = send_with_backoff("Anthropic", &url, || {
-            http.post(&url)
+    async fn send_once(http: &reqwest::Client, url: &str, api_key: &str, body: &Value) -> Result<(reqwest::StatusCode, String)> {
+        send_with_backoff("Anthropic", url, || {
+            http.post(url)
                 .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&payload)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .json(body)
         })
-        .await?;
+        .await
     }
 
-    if effort != ReasoningEffort::Default && is_reasoning_param_rejected(status, &body) {
+    let (mut status, mut body) = send_once(req.http, &url, api_key, &payload).await?;
+
+    if super::is_cache_control_rejected(status, &body) {
+        payload =
+            build_payload_cached(&req.config.model, req.system_prompt, req.messages, req.tools, base_max, false);
+        apply_reasoning_effort(&mut payload, req.effort, base_max);
+        (status, body) = send_once(req.http, &url, api_key, &payload).await?;
+    }
+
+    if req.effort != ReasoningEffort::Default && is_reasoning_param_rejected(status, &body) {
         if let Some(obj) = payload.as_object_mut() {
             obj.remove("thinking");
-            obj.insert("max_tokens".to_string(), json!(base_max.max(4096)));
+            obj.insert("max_tokens".to_string(), json!(base_max));
         }
-        (status, body) = send_with_backoff("Anthropic", &url, || {
-            http.post(&url)
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&payload)
-        })
-        .await?;
+        (status, body) = send_once(req.http, &url, api_key, &payload).await?;
     }
 
     if !status.is_success() {
@@ -284,23 +268,13 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
         }
     }
 
-    let reasoning = if reasoning_parts.is_empty() {
-        None
-    } else {
-        Some(reasoning_parts.join("\n"))
-    };
-
-    let finish_reason = json
-        .get("stop_reason")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let reasoning = (!reasoning_parts.is_empty()).then(|| reasoning_parts.join("\n"));
 
     Ok(LlmResponse {
         text: text_parts.join("\n"),
         reasoning,
         tool_calls,
         thinking_signature,
-        finish_reason,
     })
 }
 

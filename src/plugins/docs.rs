@@ -22,7 +22,7 @@ pub const PPTX_INSTRUCTIONS: &str = "\
 
 pub const PDF_INSTRUCTIONS: &str = "\
 ## Skill: @pdf (Create, Merge, Split, Extract PDFs)
-- For styled reports/invoices/resumes: write clean semantic HTML+CSS (`@page { size: A4; margin: 16mm; }`) and render silently via `google-chrome --headless=new --no-pdf-header-footer --print-to-pdf=<out.pdf> file://<abs.html>`.
+- For styled reports/invoices/resumes: write clean semantic HTML+CSS (`@page { size: A4; margin: 16mm; }`) and render silently via `google-chrome` or `chromium` with `--headless=new --no-pdf-header-footer --print-to-pdf=<out.pdf> file://<abs.html>`.
 - For programmatic PDFs, merging, splitting, or extraction: bootstrap `pypdf`/`reportlab` in `~/.local/share/kiko/docvenv` if missing, or use `gs` / `pdftoppm`.
 - Verify generated PDF exists, is non-empty, and inspect extracted text/page count before finishing.";
 

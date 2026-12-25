@@ -1,5 +1,5 @@
-use super::guard::{GuardDecision, PolicyGuard};
-use super::prompt::{build_system_prompt_v2, build_tools_v2};
+use super::guard::{GuardDecision, ImpactLevel, PolicyGuard};
+use super::prompt::{build_system_prompt, build_tools, REMEMBER_TEMPLATE};
 use super::trim::{self, OutputStore};
 use crate::browser_test::BrowserSession;
 use crate::coder_tools;
@@ -10,7 +10,7 @@ use crate::mcp::McpClient;
 use crate::memory::{MemoryStore, MemoryTier};
 use crate::plugins::PluginRegistry;
 use crate::research::ResearchScope;
-use crate::search::{format_results_for_llm, WebSearcher};
+use crate::search::WebSearcher;
 use crate::session::{SavedSession, SessionStore};
 use crate::swarm::SwarmRuntime;
 use crate::sysprobe::SystemProfile;
@@ -377,13 +377,14 @@ struct SessionRuntime {
     sandbox: SandboxEnforcer,
     edits_since_verify: bool,
     verify_nudged: bool,
+    persist_reviewed: bool,
+    persist_todo_nudged: bool,
+    last_todos: Vec<String>,
     agent_profile: AgentProfile,
     depth: AssistantDepth,
     coder_mode: CoderSubMode,
-    persistent_goal: bool,
+    persist_active: bool,
     search_enabled: bool,
-    force_search: bool,
-    activate_deep_research: bool,
 }
 
 impl SessionRuntime {
@@ -397,10 +398,37 @@ impl SessionRuntime {
         Some((id, instr))
     }
 
+    fn ensure_swarm<U: SessionSink + ?Sized>(&mut self, cfg: &Config, ui: &mut U) -> &mut SwarmRuntime {
+        if self.swarm.is_none() {
+            let srt = SwarmRuntime::new(
+                self.session_id.clone(),
+                std::path::PathBuf::from(&self.cwd),
+                cfg.clone(),
+                self.sandbox.clone(),
+            );
+            ui.set_swarm_board(Some(Arc::clone(&srt.board)));
+            self.swarm = Some(srt);
+        }
+        self.swarm.as_mut().unwrap()
+    }
+
+    async fn connect_single_mcp(&mut self, sc: &crate::config::McpServerConfig) -> Result<usize> {
+        let mut c = McpClient::connect(sc).await?;
+        let c_idx = self.mcp_clients.len();
+        let tools = c.list_tools().await?;
+        let count = tools.len();
+        for (raw_name, def) in tools {
+            self.mcp_tool_map.insert(def.name.clone(), (c_idx, raw_name));
+            self.mcp_tools.push(def);
+        }
+        self.mcp_clients.push(c);
+        Ok(count)
+    }
+
     async fn connect_mcp_if_needed(&mut self, cfg: &Config) -> String {
         if !self.mcp_clients.is_empty() || cfg.mcp_servers.is_empty() {
             return if cfg.mcp_servers.is_empty() {
-                "No MCP servers configured in config.toml.".to_string()
+                "No MCP servers configured yet. Share a JSON config or file path to connect via `connect_mcp`.".to_string()
             } else {
                 format!("MCP already connected ({} tools).", self.mcp_tools.len())
             };
@@ -408,26 +436,8 @@ impl SessionRuntime {
         let mut connected = 0usize;
         let mut errs = Vec::new();
         for sc in &cfg.mcp_servers {
-            match McpClient::connect(sc).await {
-                Ok(mut c) => {
-                    let c_idx = self.mcp_clients.len();
-                    if let Ok(tools) = c.list_tools().await {
-                        let srv_prefix = format!(
-                            "mcp_{}_",
-                            sc.name
-                                .chars()
-                                .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '_' })
-                                .collect::<String>()
-                        );
-                        for t in tools {
-                            let raw_name = t.name.strip_prefix(&srv_prefix).unwrap_or(&t.name).to_string();
-                            self.mcp_tool_map.insert(t.name.clone(), (c_idx, raw_name));
-                            self.mcp_tools.push(t);
-                        }
-                    }
-                    self.mcp_clients.push(c);
-                    connected += 1;
-                }
+            match self.connect_single_mcp(sc).await {
+                Ok(_) => connected += 1,
                 Err(e) => errs.push(format!("{}: {e}", sc.name)),
             }
         }
@@ -439,7 +449,7 @@ impl SessionRuntime {
     }
 
     fn current_tools(&self) -> Vec<ToolDef> {
-        build_tools_v2(
+        build_tools(
             self.agent_profile,
             self.coder_mode,
             self.search_enabled,
@@ -447,6 +457,31 @@ impl SessionRuntime {
             &self.mcp_tools,
             &self.registry,
         )
+    }
+}
+
+fn persist_instructions_block() -> &'static str {
+    "\n\n## Persistent Mode (3-Gate Verification)\n\
+     Stay on task until every requirement is implemented, tested, and independently verified:\n\
+     1. Maintain a concrete `update_todo` checklist (mark steps done only after verifying them).\n\
+     2. Read all relevant files and docs (`web_search` / Context7) before editing.\n\
+     3. After every edit batch, run real builds, tests, and checks.\n\
+     4. For multi-file or non-trivial changes, run a self-audit or `review_work` pass before finishing.\n\
+     5. If stuck after 3 identical failures, change strategy instead of looping. Never use dummy `sleep` calls."
+}
+
+fn apply_directive_notes(
+    directives: &crate::plugins::ParsedInputDirectives,
+    target_msg: &mut String,
+) {
+    if directives.force_search {
+        target_msg.push_str("\n\n[Directive: @search active — run recursive web_search before answering.]");
+    }
+    if directives.activate_research {
+        target_msg.push_str("\n\n[Directive: /research active — call research(topic=..., questions=[...], depth=3, scope=\"both\") before answering.]");
+    }
+    if directives.activate_remember {
+        target_msg.push_str(REMEMBER_TEMPLATE);
     }
 }
 
@@ -463,6 +498,7 @@ pub async fn run_agent(
         profile.short_distro(),
         config.model.clone(),
         config.ui.show_mascot,
+        config.ui.theme,
         anchor_origin_y,
         None,
     )
@@ -501,7 +537,7 @@ pub async fn run_agent(
 pub async fn run_agent_on_sink<S: SessionSink>(
     ui: &mut S,
     prompt: String,
-    mut config: Config,
+    config: Config,
     profile: SystemProfile,
     piped_stdin: Option<String>,
     resumed: Option<SavedSession>,
@@ -522,11 +558,8 @@ pub async fn run_agent_on_sink<S: SessionSink>(
     let directives = registry.parse_directives(&prompt);
     let cleaned_prompt = directives.cleaned_prompt.clone();
 
-    let persistent_goal = directives.activate_persistent_goal;
-    if persistent_goal {
-        config.profile = AgentProfile::Coder;
-        config.coder_mode = CoderSubMode::Build;
-    }
+    let persist_active =
+        config.profile == AgentProfile::Coder && config.coder_mode == CoderSubMode::Persist;
 
     let mut saved_session = resumed.unwrap_or_else(|| {
         SavedSession::new(
@@ -555,7 +588,7 @@ pub async fn run_agent_on_sink<S: SessionSink>(
     let _ = memory_store.save();
 
     let plugin_catalog = registry.compact_catalog_for_profile(config.profile);
-    let mut system_prompt = build_system_prompt_v2(
+    let mut system_prompt = build_system_prompt(
         &profile,
         config.profile,
         config.assistant_depth,
@@ -563,16 +596,8 @@ pub async fn run_agent_on_sink<S: SessionSink>(
         config.search.enabled,
         &plugin_catalog,
     );
-    if persistent_goal {
-        system_prompt.push_str(
-            "\n\n## Autonomous Goal Active (/goal)\n\
-             Work persistently until the objective is complete and verified from multiple angles:\n\
-             1. Plan concrete milestones with `update_todo`.\n\
-             2. Read relevant code and docs (`web_search` / Context7) before editing.\n\
-             3. Run builds, tests, linters, and runtime checks after edits.\n\
-             4. Load `@reviewer` (`review_work`) for non-trivial changes or `@playtest` for web UIs.\n\
-             5. Fix every defect found and re-verify. Never use dummy `sleep` loops."
-        );
+    if persist_active {
+        system_prompt.push_str(persist_instructions_block());
     }
 
     let mut rt = SessionRuntime {
@@ -588,13 +613,14 @@ pub async fn run_agent_on_sink<S: SessionSink>(
         sandbox,
         edits_since_verify: false,
         verify_nudged: false,
+        persist_reviewed: false,
+        persist_todo_nudged: false,
+        last_todos: Vec::new(),
         agent_profile: config.profile,
         depth: config.assistant_depth,
         coder_mode: config.coder_mode,
-        persistent_goal,
+        persist_active,
         search_enabled: config.search.enabled,
-        force_search: directives.force_search,
-        activate_deep_research: directives.activate_deep_research,
     };
 
     let mut plugin_preamble = Vec::new();
@@ -636,12 +662,7 @@ pub async fn run_agent_on_sink<S: SessionSink>(
             plugin_preamble.join("\n\n")
         ));
     }
-    if rt.force_search {
-        initial_user_msg.push_str("\n\n[Directive: @search active — run recursive web_search before answering.]");
-    }
-    if rt.activate_deep_research {
-        initial_user_msg.push_str("\n\n[Directive: /deep_research active — call deep_research(depth=3, scope=\"both\") before answering.]");
-    }
+    apply_directive_notes(&directives, &mut initial_user_msg);
 
     let mut messages = saved_session.messages.clone();
     // Avoid stacking consecutive user messages when resuming an interrupted session.
@@ -676,21 +697,19 @@ pub async fn run_agent_on_sink<S: SessionSink>(
         ui.set_session_title(session_title.clone());
     }
     ui.set_voice_config(config.voice.clone());
-    let sub_lbl = match config.profile {
-        AgentProfile::Assistant => config.assistant_depth.display_name(),
-        AgentProfile::Coder => config.coder_mode.display_name(),
+    let sub_lbl = if rt.persist_active {
+        "persist"
+    } else {
+        match config.profile {
+            AgentProfile::Assistant => config.assistant_depth.display_name(),
+            AgentProfile::Coder => config.coder_mode.display_name(),
+        }
     };
     ui.set_profile_badge(config.profile, sub_lbl);
     ui.set_pipe_badge(pipe_line_count);
 
-    if directives.activate_swarm && rt.swarm.is_none() {
-        let srt = SwarmRuntime::new(
-            rt.session_id.clone(),
-            std::path::PathBuf::from(&rt.cwd),
-            config.clone(),
-        );
-        ui.set_swarm_board(Some(Arc::clone(&srt.board)));
-        rt.swarm = Some(srt);
+    if directives.activate_swarm {
+        rt.ensure_swarm(&config, ui);
     }
 
     loop {
@@ -763,7 +782,7 @@ pub async fn run_agent_on_sink<S: SessionSink>(
                     Ok(Some(followup)) => {
                         session_log.log_event("followup", &followup);
                         let fd = rt.registry.parse_directives(&followup);
-                        let clean_f = fd.cleaned_prompt;
+                        let clean_f = fd.cleaned_prompt.clone();
                         let mut f_msg = clean_f.clone();
                         for pid in &fd.activate_plugins {
                             if let Some((lid, instr)) = rt.ensure_plugin_loaded(pid) {
@@ -775,14 +794,9 @@ pub async fn run_agent_on_sink<S: SessionSink>(
                                 }
                             }
                         }
-                        if fd.activate_swarm && rt.swarm.is_none() {
-                            let srt = SwarmRuntime::new(
-                                rt.session_id.clone(),
-                                std::path::PathBuf::from(&rt.cwd),
-                                config.clone(),
-                            );
-                            ui.set_swarm_board(Some(Arc::clone(&srt.board)));
-                            rt.swarm = Some(srt);
+                        apply_directive_notes(&fd, &mut f_msg);
+                        if fd.activate_swarm {
+                            rt.ensure_swarm(&config, ui);
                         }
                         let _ = memory_store.auto_extract_from_turn(&clean_f, &cwd);
                         let _ = memory_store.save();
@@ -802,7 +816,6 @@ pub async fn run_agent_on_sink<S: SessionSink>(
                         saved_session.interrupted = false;
                         ui.set_chat_history(chat_turns.clone(), false);
                         guard.begin_followup(clean_f);
-                        ui.set_todos(None, Vec::new());
                     }
                     Ok(None) | Err(UiError::Cancelled) => {
                         let done_steps = ui.done_step_count();
@@ -903,9 +916,9 @@ fn is_readonly_tool_call(call: &ToolCall) -> bool {
     )
 }
 
-fn tool_call_to_readonly_task(call: &ToolCall) -> ReadonlyTask {
+fn tool_call_to_readonly_task(call: &ToolCall) -> Option<ReadonlyTask> {
     let args = &call.arguments;
-    match call.name.as_str() {
+    Some(match call.name.as_str() {
         "check_system" => ReadonlyTask::Check {
             command: str_arg(args, "command"),
             label: str_arg_or(args, "label", "checking system"),
@@ -924,11 +937,12 @@ fn tool_call_to_readonly_task(call: &ToolCall) -> ReadonlyTask {
             query: str_arg(args, "query"),
             label: str_arg_or(args, "label", "searching output"),
         },
-        _ => ReadonlyTask::MemoryRead {
+        "memory_read" => ReadonlyTask::MemoryRead {
             query: str_arg(args, "query"),
             label: str_arg_or(args, "label", "reading memory"),
         },
-    }
+        _ => return None,
+    })
 }
 
 enum BatchOutcome {
@@ -1008,17 +1022,15 @@ async fn execute_parallel_readonly_batch<S: SessionSink>(
                 step_indices[i] = Some(step_idx);
                 active_kinds[i] = Some(StepKind::Search);
                 task_meta.push((label.clone(), format!("{sc} search")));
-                let s_clone = searcher.search_config_clone();
+                let s_clone = searcher.clone();
                 let lbl_clone = label.clone();
                 set.spawn(async move {
-                    let ws = WebSearcher::new(s_clone);
-                    match ws.search(&query, Some(&sc)).await {
-                        Ok(hits) => {
-                            let n = hits.len();
-                            let mut formatted = format_results_for_llm(&hits);
+                    match s_clone.search_recursive(&query, Some(&sc)).await {
+                        Ok((compact, _full, n)) => {
+                            let mut formatted = compact;
                             if n < 3 {
                                 formatted.push_str(&format!(
-                                    "\n\n[Tip: search returned only {n} result(s). Call deep_research(topic=\"{query}\", depth=2, background=true) for multi-round semantic research before answering.]"
+                                    "\n\n[Tip: search returned only {n} result(s). Call research(topic=\"{query}\", depth=2, background=true) for multi-round semantic research before answering.]"
                                 ));
                             }
                             let badge = format!("{sc} · {n}");
@@ -1182,7 +1194,7 @@ async fn run_loop<S: SessionSink>(
     let mut empty_reply_retried = false;
     let mut bg_research = BackgroundResearchPool::default();
 
-    let is_deep = rt.depth == AssistantDepth::Deep || rt.persistent_goal;
+    let is_deep = rt.depth == AssistantDepth::Deep || rt.persist_active;
     let deep_max_tokens = if is_deep || rt.agent_profile == AgentProfile::Coder {
         Some(4096)
     } else {
@@ -1208,12 +1220,22 @@ async fn run_loop<S: SessionSink>(
             }
         }
 
-        trim::compact_messages_if_needed(
-            messages,
-            user_prompt,
-            all_changes,
-            config.effective_context_window(),
-        );
+        let pinned_rules = memory_store.core_rules_block();
+        let compact_ctx = trim::CompactionContext {
+            goal: user_prompt,
+            pinned_rules: pinned_rules.as_deref(),
+            active_todos: &rt.last_todos,
+            changes: all_changes,
+            context_window_tokens: config.effective_context_window(),
+        };
+        trim::compact_messages_if_needed(messages, &compact_ctx);
+        let dcp_buf;
+        let outgoing_messages: &[Message] = if config.dynamic_context_pruning {
+            dcp_buf = trim::apply_dcp_view(messages);
+            &dcp_buf
+        } else {
+            messages.as_slice()
+        };
         let tools = rt.current_tools();
         let wait_label = if next_llm_mood == MascotMood::Planning {
             "planning..."
@@ -1228,7 +1250,7 @@ async fn run_loop<S: SessionSink>(
                 None,
                 llm.chat_with_options(
                     system_prompt,
-                    messages,
+                    outgoing_messages,
                     &tools,
                     deep_max_tokens,
                     deep_effort,
@@ -1347,11 +1369,10 @@ async fn run_loop<S: SessionSink>(
         let sibling_calls = tool_calls.clone();
         let readonly_count = tool_calls.iter().filter(|c| is_readonly_tool_call(c)).count();
         let all_parallel_safe = tool_calls.iter().all(|c| {
-            is_readonly_tool_call(c)
-                || c.name == "update_todo"
-                || (c.name == "deep_research" && bool_arg_or(&c.arguments, "background", false))
+            c.arguments.get("__parse_error").is_none()
+                && (is_readonly_tool_call(c) || c.name == "update_todo")
         });
-        if readonly_count >= 2 && all_parallel_safe {
+        if readonly_count >= 2 && all_parallel_safe && rt.sandbox.allow_network() {
             if !*title_set_by_llm {
                 for c in &tool_calls {
                     if c.name == "update_todo" {
@@ -1389,6 +1410,19 @@ async fn run_loop<S: SessionSink>(
                     }
                     let (items, notes) = parse_todo_items_with_notes(args.get("items"));
                     if !items.is_empty() {
+                        rt.last_todos = items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, it)| {
+                                let mk = match it.status {
+                                    TodoStatus::Done => "✓",
+                                    TodoStatus::InProgress => "●",
+                                    TodoStatus::Skipped => "-",
+                                    TodoStatus::Pending => "○",
+                                };
+                                format!("{mk} {}. {}", i + 1, it.text)
+                            })
+                            .collect();
                         ui.set_todos(title.clone(), items.clone());
                         let note = match title.as_deref().filter(|t| !t.trim().is_empty()) {
                             Some(t) => format!("{t} ({} steps)", items.len()),
@@ -1429,7 +1463,7 @@ async fn run_loop<S: SessionSink>(
                     ro_calls.push(call);
                 }
             }
-            let tasks: Vec<ReadonlyTask> = ro_calls.iter().map(|c| tool_call_to_readonly_task(c)).collect();
+            let tasks: Vec<ReadonlyTask> = ro_calls.iter().filter_map(|c| tool_call_to_readonly_task(c)).collect();
             let batch_out = execute_parallel_readonly_batch(
                 ui,
                 searcher,
@@ -1476,24 +1510,6 @@ async fn run_loop<S: SessionSink>(
                 }
             }
             match call.name.as_str() {
-                "start_planning" => {
-                    let reason = str_arg_or(args, "reason", "complex multi-step task");
-                    next_llm_mood = MascotMood::Planning;
-                    ui.set_mood(MascotMood::Planning);
-                    session_log.log_event("plan", &reason);
-                    ui.push_trace(
-                        StepKind::Todo,
-                        StepStatus::Done,
-                        "planning mode",
-                        Some(reason),
-                    );
-                    messages.push(Message::tool_result(
-                        call.id,
-                        call.name,
-                        "Planning mode active. Call update_todo with ordered short English step titles and start step 1.",
-                    ));
-                }
-
                 "update_todo" => {
                     let title = args
                         .get("title")
@@ -1512,6 +1528,19 @@ async fn run_loop<S: SessionSink>(
                     }
                     let (items, notes) = parse_todo_items_with_notes(args.get("items"));
                     if !items.is_empty() {
+                        rt.last_todos = items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, it)| {
+                                let mk = match it.status {
+                                    TodoStatus::Done => "✓",
+                                    TodoStatus::InProgress => "●",
+                                    TodoStatus::Skipped => "-",
+                                    TodoStatus::Pending => "○",
+                                };
+                                format!("{mk} {}. {}", i + 1, it.text)
+                            })
+                            .collect();
                         ui.set_todos(title.clone(), items.clone());
                         let note = match title.as_deref().filter(|t| !t.trim().is_empty()) {
                             Some(t) => format!("{t} ({} steps)", items.len()),
@@ -1626,6 +1655,10 @@ async fn run_loop<S: SessionSink>(
                 "check_system" => {
                     let cmd = str_arg(args, "command");
                     let label = str_arg_or(args, "label", "checking system");
+                    if let Err(sb_err) = rt.sandbox.check_shell(&cmd) {
+                        messages.push(Message::tool_result(call.id, call.name, format!("Error: {sb_err}")));
+                        continue;
+                    }
 
                     if let Err(reject_msg) = guard.validate_readonly(&cmd) {
                         session_log.log_event("guard", &format!("blocked readonly check: {cmd}"));
@@ -1695,7 +1728,7 @@ async fn run_loop<S: SessionSink>(
                             }
                             if count < 2 {
                                 payload.push_str(&format!(
-                                    "\n\n[Tip: only {count} hit(s). Call deep_research(topic=\"{query}\", depth=2, background=true) before answering.]"
+                                    "\n\n[Tip: only {count} hit(s). Call research(topic=\"{query}\", depth=2, background=true) before answering.]"
                                 ));
                             }
                             ui.update_step_with_output(
@@ -1724,22 +1757,32 @@ async fn run_loop<S: SessionSink>(
                     }
                 }
 
-                "deep_research" => {
+                "research" => {
+                    if !rt.sandbox.allow_network() {
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            "Error: network access is disabled by sandbox policy.",
+                        ));
+                        continue;
+                    }
                     let topic = str_arg(args, "topic");
                     let label = str_arg_or(args, "label", &format!("researching {topic}"));
                     let scope = ResearchScope::from_str_lossy(
                         args.get("scope").and_then(|v| v.as_str()).unwrap_or("auto"),
                     );
-                    let sub_queries: Vec<String> = args
-                        .get("sub_queries")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
-                                .take(4)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let mut sub_queries: Vec<String> = Vec::new();
+                    for key in ["questions", "sub_queries"] {
+                        if let Some(arr) = args.get(key).and_then(|v| v.as_array()) {
+                            for x in arr {
+                                if let Some(s) = x.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    if sub_queries.len() < 6 && !sub_queries.iter().any(|e| e == s) {
+                                        sub_queries.push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let depth = args
                         .get("depth")
                         .and_then(|v| v.as_u64())
@@ -1928,27 +1971,28 @@ async fn run_loop<S: SessionSink>(
                     let impact = str_arg_or(args, "impact", "normal");
                     let requires_sudo = bool_arg_or(args, "requires_sudo", false);
 
+                    let multi_edits: Vec<(String, String)> = args
+                        .get("edits")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    Some((
+                                        item.get("old_text")?.as_str()?.to_string(),
+                                        item.get("new_text")?.as_str()?.to_string(),
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let pair = if !multi_edits.is_empty() {
+                        multi_edits
+                    } else {
+                        vec![(old_text.clone(), new_text.clone())]
+                    };
+
                     match guard.validate_file_edit(&path_str, &impact) {
                         GuardDecision::AllowAuto => {
-                            let multi_edits: Vec<(String, String)> = args
-                                .get("edits")
-                                .and_then(|v| v.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|item| {
-                                            Some((
-                                                item.get("old_text")?.as_str()?.to_string(),
-                                                item.get("new_text")?.as_str()?.to_string(),
-                                            ))
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let pair = if !multi_edits.is_empty() {
-                                multi_edits
-                            } else {
-                                vec![(old_text.clone(), new_text.clone())]
-                            };
                             match coder_tools::edit_file_multi(&rt.cwd, &path_str, &pair, &label) {
                                 Ok((msg, add, rem)) => {
                                     rt.edits_since_verify = true;
@@ -1977,9 +2021,20 @@ async fn run_loop<S: SessionSink>(
                             continue;
                         }
                         GuardDecision::RequireConfirm { effective_impact, .. } => {
+                            if pair.len() > 1 {
+                                messages.push(Message::tool_result(
+                                    call.id,
+                                    call.name,
+                                    format!(
+                                        "edit_file error: `{path_str}` requires user confirmation and does not support multiple `edits` in one call. Submit a single `old_text`/`new_text` edit per call."
+                                    ),
+                                ));
+                                continue;
+                            }
+                            let (eff_old, eff_new) = &pair[0];
                             let target = Path::new(&path_str);
                             let (_old, _new, diff_lines, added, removed, _) =
-                                match undo::preview_file_edit(target, &old_text, &new_text) {
+                                match undo::preview_file_edit(target, eff_old, eff_new) {
                                     Ok(p) => p,
                                     Err(e) => {
                                         messages.push(Message::tool_result(
@@ -2016,7 +2071,7 @@ async fn run_loop<S: SessionSink>(
                                         ));
                                         continue;
                                     }
-                                    match undo::apply_file_edit(target, &old_text, &new_text, &label, needs_sudo) {
+                                    match undo::apply_file_edit(target, eff_old, eff_new, &label, needs_sudo) {
                                         Ok((entry, _)) => {
                                             session_log.log_event("edit", &format!("{path_str} (+{added} -{removed})"));
                                             let change_desc = format!("edited {path_str} (+{added} -{removed})");
@@ -2138,7 +2193,6 @@ async fn run_loop<S: SessionSink>(
 
                     match guard.validate_mutation(&cmd, &impact) {
                         GuardDecision::AllowAuto => {
-                            let idx = ui.push_active_step(StepKind::Run, label.clone(), Some(cmd.clone()));
                             let res = ui
                                 .run_with_spinner(
                                     MascotMood::Working,
@@ -2148,7 +2202,7 @@ async fn run_loop<S: SessionSink>(
                                     coder_tools::run_code_exec("bash", &cmd, &rt.cwd, 90),
                                 )
                                 .await?;
-                            ui.pop_last_step();
+                            let idx = ui.step_count().saturating_sub(1);
                             match res {
                                 Ok((out, code)) => {
                                     let lower_c = cmd.to_lowercase();
@@ -2252,7 +2306,7 @@ async fn run_loop<S: SessionSink>(
                                             ),
                                         ));
                                     } else {
-                                        if command_uses_sudo(&approved_cmd, requires_sudo)
+                                        if requires_sudo || command_uses_sudo(&approved_cmd)
                                             && !sudo_session.ensure_authenticated(ui).await?
                                         {
                                             session_log.log_event(
@@ -2393,23 +2447,42 @@ async fn run_loop<S: SessionSink>(
                         }
                         continue 'step;
                     }
-                    if rt.persistent_goal && rt.edits_since_verify && !rt.verify_nudged {
-                        rt.verify_nudged = true;
-                        messages.push(Message::tool_result(
-                            call.id,
-                            call.name,
-                            "PERSISTENT_GATE: Run a build, test, or verification check after your edits before calling `finish`.",
-                        ));
-                        for rem in &sibling_calls {
-                            if !messages.iter().any(|m| m.tool_call_id.as_deref() == Some(&rem.id)) {
-                                messages.push(Message::tool_result(
-                                    rem.id.clone(),
-                                    rem.name.clone(),
-                                    "Deferred until verification passes.",
-                                ));
-                            }
+                    if rt.persist_active {
+                        let unfinished: Vec<&String> = rt
+                            .last_todos
+                            .iter()
+                            .filter(|l| l.starts_with('○') || l.starts_with('●'))
+                            .collect();
+                        if !unfinished.is_empty() && !rt.persist_todo_nudged {
+                            rt.persist_todo_nudged = true;
+                            messages.push(Message::tool_result(
+                                call.id,
+                                call.name,
+                                format!(
+                                    "PERSIST_GATE (unfinished todos): {} item(s) remain open. Complete or mark them skipped before calling `finish`.",
+                                    unfinished.len()
+                                ),
+                            ));
+                            continue 'step;
                         }
-                        continue 'step;
+                        if rt.edits_since_verify && !rt.verify_nudged {
+                            rt.verify_nudged = true;
+                            messages.push(Message::tool_result(
+                                call.id,
+                                call.name,
+                                "PERSIST_GATE (verification): Run a real build, test, or check after your edits before calling `finish`.",
+                            ));
+                            continue 'step;
+                        }
+                        if all_changes.len() >= 2 && !rt.persist_reviewed {
+                            rt.persist_reviewed = true;
+                            messages.push(Message::tool_result(
+                                call.id,
+                                call.name,
+                                "PERSIST_GATE (audit): Multiple files changed. Run a focused diff/review check (or `review_work` if loaded) to catch edge cases before calling `finish`.",
+                            ));
+                            continue 'step;
+                        }
                     }
                     let summary = str_arg_or(args, "summary", "All done!");
                     let changes = args
@@ -2452,14 +2525,8 @@ async fn run_loop<S: SessionSink>(
                             } else {
                                 String::new()
                             };
-                            if lid == "swarm" && rt.swarm.is_none() {
-                                let srt = SwarmRuntime::new(
-                                    rt.session_id.clone(),
-                                    std::path::PathBuf::from(&rt.cwd),
-                                    config.clone(),
-                                );
-                                ui.set_swarm_board(Some(Arc::clone(&srt.board)));
-                                rt.swarm = Some(srt);
+                            if lid == "swarm" {
+                                rt.ensure_swarm(config, ui);
                             }
                             ui.push_trace(StepKind::Memory, StepStatus::Done, format!("loaded @{lid}"), None);
                             messages.push(Message::tool_result(call.id, call.name, format!("Activated @{lid}.\n\n{instr}{extra}")));
@@ -2518,6 +2585,24 @@ async fn run_loop<S: SessionSink>(
                 "apply_patch" => {
                     let patch = str_arg(args, "patch");
                     let lbl = str_arg_or(args, "label", "applying patch");
+                    let mut sandbox_err: Option<String> = None;
+                    for line in patch.lines() {
+                        if let Some(rest) = line.strip_prefix("+++ ") {
+                            let raw_path = rest.split('\t').next().unwrap_or("").trim();
+                            if raw_path.is_empty() || raw_path == "/dev/null" {
+                                continue;
+                            }
+                            let target = raw_path.strip_prefix("b/").unwrap_or(raw_path);
+                            if let Err(e) = rt.sandbox.resolve_path(Path::new(&rt.cwd), target, true) {
+                                sandbox_err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = sandbox_err {
+                        messages.push(Message::tool_result(call.id, call.name, format!("Error: {err}")));
+                        continue;
+                    }
                     match coder_tools::apply_unified_patch(&rt.cwd, &patch, &lbl) {
                         Ok(summary) => {
                             rt.edits_since_verify = true;
@@ -2532,7 +2617,11 @@ async fn run_loop<S: SessionSink>(
                 "list_dir" => {
                     let p = args.get("path").and_then(|v| v.as_str());
                     let depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
-                    match coder_tools::list_dir_tree(&rt.cwd, p, depth) {
+                    let safe_res = match p {
+                        Some(raw) => rt.sandbox.resolve_path(Path::new(&rt.cwd), raw, false).map(|s| Some(s.to_string_lossy().to_string())),
+                        None => Ok(None),
+                    };
+                    match safe_res.and_then(|sp| coder_tools::list_dir_tree(&rt.cwd, sp.as_deref(), depth)) {
                         Ok(tree) => {
                             ui.push_completed_step(StepKind::Check, StepStatus::Done, "list dir", p.map(String::from), None);
                             messages.push(Message::tool_result(call.id, call.name, tree));
@@ -2544,7 +2633,11 @@ async fn run_loop<S: SessionSink>(
                 "glob_files" => {
                     let pat = str_arg(args, "pattern");
                     let base = args.get("base_dir").and_then(|v| v.as_str());
-                    match coder_tools::glob_files(&rt.cwd, &pat, base, 120) {
+                    let safe_res = match base {
+                        Some(raw) => rt.sandbox.resolve_path(Path::new(&rt.cwd), raw, false).map(|s| Some(s.to_string_lossy().to_string())),
+                        None => Ok(None),
+                    };
+                    match safe_res.and_then(|sb| coder_tools::glob_files(&rt.cwd, &pat, sb.as_deref(), 120)) {
                         Ok(hits) => {
                             ui.push_completed_step(StepKind::Search, StepStatus::Done, "glob files", Some(pat), Some(format!("{}", hits.len())));
                             messages.push(Message::tool_result(call.id, call.name, if hits.is_empty() { "No files matched.".into() } else { hits.join("\n") }));
@@ -2557,7 +2650,11 @@ async fn run_loop<S: SessionSink>(
                     let pat = str_arg(args, "pattern");
                     let p = args.get("path").and_then(|v| v.as_str());
                     let g = args.get("glob").and_then(|v| v.as_str());
-                    match coder_tools::grep_search(&rt.cwd, &pat, p, g, 100) {
+                    let safe_res = match p {
+                        Some(raw) => rt.sandbox.resolve_path(Path::new(&rt.cwd), raw, false).map(|s| Some(s.to_string_lossy().to_string())),
+                        None => Ok(None),
+                    };
+                    match safe_res.and_then(|sp| coder_tools::grep_search(&rt.cwd, &pat, sp.as_deref(), g, 100)) {
                         Ok(out) => {
                             let handle = output_store.store(&format!("grep:{pat}"), out.clone());
                             let shown = if out.chars().count() > 4000 {
@@ -2610,18 +2707,82 @@ async fn run_loop<S: SessionSink>(
                     }
                 }
 
-                "swarm" => {
-                    if rt.swarm.is_none() {
-                        let srt = SwarmRuntime::new(
-                            rt.session_id.clone(),
-                            std::path::PathBuf::from(&rt.cwd),
-                            config.clone(),
-                        );
-                        ui.set_swarm_board(Some(Arc::clone(&srt.board)));
-                        rt.swarm = Some(srt);
+                "connect_mcp" => {
+                    let save_flag = bool_arg_or(args, "save", false);
+                    let parsed: Result<Vec<crate::config::McpServerConfig>> =
+                        if let Some(cfg_path) = args.get("config_path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                            rt.sandbox
+                                .resolve_path(Path::new(&rt.cwd), cfg_path, false)
+                                .and_then(|safe| std::fs::read_to_string(&safe).map_err(|e| anyhow!(e)))
+                                .and_then(|raw| crate::mcp::parse_mcp_servers_from_text(&raw))
+                        } else if let Some(raw) = args.get("json_config").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                            crate::mcp::parse_mcp_servers_from_text(raw)
+                        } else {
+                            let command = str_arg(args, "command");
+                            if command.is_empty() {
+                                Err(anyhow!("Provide `config_path`, `json_config`, or `command`."))
+                            } else {
+                                let name = str_arg_or(args, "name", "custom");
+                                let cmd_args = args
+                                    .get("args")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                                    .unwrap_or_default();
+                                let env = args
+                                    .get("env")
+                                    .and_then(|v| v.as_object())
+                                    .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+                                    .unwrap_or_default();
+                                Ok(vec![crate::config::McpServerConfig {
+                                    name,
+                                    command,
+                                    args: cmd_args,
+                                    env,
+                                }])
+                            }
+                        };
+                    match parsed {
+                        Ok(servers) => {
+                            let mut report = Vec::new();
+                            for sc in servers {
+                                let cmd_preview = format!("{} {}", sc.command, sc.args.join(" "));
+                                let decision = ui
+                                    .confirm_command(
+                                        cmd_preview.trim().to_string(),
+                                        ImpactLevel::Normal,
+                                        Some(format!("connect MCP server '{}'", sc.name)),
+                                        Some("Spawns an external stdio MCP process".to_string()),
+                                    )
+                                    .await?;
+                                if !matches!(decision, ConfirmAction::Run(_)) {
+                                    report.push(format!("{}: skipped by user", sc.name));
+                                    continue;
+                                }
+                                match rt.connect_single_mcp(&sc).await {
+                                    Ok(n) => {
+                                        if save_flag {
+                                            if let Ok(Some(mut cfg_disk)) = Config::load() {
+                                                cfg_disk.mcp_servers.retain(|m| m.name != sc.name);
+                                                cfg_disk.mcp_servers.push(sc.clone());
+                                                let _ = cfg_disk.save();
+                                            }
+                                        }
+                                        report.push(format!("{}: connected ({n} tools)", sc.name));
+                                    }
+                                    Err(e) => report.push(format!("{}: error ({e})", sc.name)),
+                                }
+                            }
+                            ui.push_completed_step(StepKind::Check, StepStatus::Done, "connect mcp", None, None);
+                            messages.push(Message::tool_result(call.id, call.name, report.join("\n")));
+                        }
+                        Err(e) => messages.push(Message::tool_result(call.id, call.name, format!("MCP config error: {e}"))),
                     }
+                }
+
+                "swarm" => {
+                    let srt = rt.ensure_swarm(config, ui);
                     ui.set_mood(MascotMood::Swarm);
-                    let msg = match rt.swarm.as_mut().unwrap().handle_tool(args, messages) {
+                    let msg = match srt.handle_tool(args, messages) {
                         Ok(s) => s,
                         Err(e) => format!("swarm error: {e}"),
                     };
@@ -2712,7 +2873,7 @@ async fn run_loop<S: SessionSink>(
                             StepKind::Think,
                             lbl.clone(),
                             None,
-                            run_readonly_subagent(config.clone(), rt.cwd.clone(), prompt_txt),
+                            run_readonly_subagent(config.clone(), rt.cwd.clone(), rt.sandbox.clone(), prompt_txt),
                         )
                         .await?;
                     let idx = ui.step_count().saturating_sub(1);
@@ -2764,7 +2925,12 @@ async fn run_loop<S: SessionSink>(
     })
 }
 
-async fn run_readonly_subagent(cfg: Config, cwd: String, task: String) -> String {
+async fn run_readonly_subagent(
+    cfg: Config,
+    cwd: String,
+    sandbox: SandboxEnforcer,
+    task: String,
+) -> String {
     let Ok(client) = LlmClient::new(cfg) else {
         return "Subagent failed to initialize LLM client.".to_string();
     };
@@ -2818,9 +2984,12 @@ async fn run_readonly_subagent(cfg: Config, cwd: String, task: String) -> String
                     let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
                     let s = tc.arguments.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
                     let e = tc.arguments.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
-                    coder_tools::read_file_lines(&cwd, p, s, e)
-                        .map(|(t, _)| t.chars().take(3200).collect())
-                        .unwrap_or_else(|e| format!("Error: {e}"))
+                    match sandbox.resolve_path(Path::new(&cwd), p, false) {
+                        Ok(safe_p) => coder_tools::read_file_lines(&cwd, &safe_p.to_string_lossy(), s, e)
+                            .map(|(t, _)| t.chars().take(3200).collect())
+                            .unwrap_or_else(|e| format!("Error: {e}")),
+                        Err(e) => format!("Error: {e}"),
+                    }
                 }
                 "grep_search" => {
                     let pat = tc.arguments.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
@@ -2830,7 +2999,14 @@ async fn run_readonly_subagent(cfg: Config, cwd: String, task: String) -> String
                 }
                 "list_dir" => {
                     let p = tc.arguments.get("path").and_then(|v| v.as_str());
-                    coder_tools::list_dir_tree(&cwd, p, 3)
+                    let safe_res = match p {
+                        Some(raw) => sandbox
+                            .resolve_path(Path::new(&cwd), raw, false)
+                            .map(|sp| Some(sp.to_string_lossy().to_string())),
+                        None => Ok(None),
+                    };
+                    safe_res
+                        .and_then(|sp| coder_tools::list_dir_tree(&cwd, sp.as_deref(), 3))
                         .unwrap_or_else(|e| format!("Error: {e}"))
                 }
                 _ => "Unknown subagent tool".into(),
@@ -2841,15 +3017,11 @@ async fn run_readonly_subagent(cfg: Config, cwd: String, task: String) -> String
     "Subagent reached step cap without final summary.".to_string()
 }
 
-/// Offline showcase supporting simple mode (no todo) and complex mode (planning -> 5-step sliding todo).
-/// Returns true when a command invokes `sudo` (or the LLM set `requires_sudo`).
-pub fn command_uses_sudo(cmd: &str, requires_sudo: bool) -> bool {
-    if requires_sudo {
-        return true;
-    }
+/// Returns true when a command invokes `sudo`.
+pub(crate) fn command_uses_sudo(cmd: &str) -> bool {
     let lower = cmd.to_lowercase();
     let padded = format!(" {lower} ");
-    for pat in [" sudo ", "|sudo ", "| sudo ", ";sudo ", "&&sudo "] {
+    for pat in [" sudo ", "\tsudo ", "|sudo ", "| sudo ", ";sudo ", "&&sudo ", "/sudo ", " pkexec "] {
         if padded.contains(pat) {
             return true;
         }
@@ -3202,13 +3374,7 @@ fn parse_todo_items_with_notes(val: Option<&Value>) -> (Vec<TodoItem>, Vec<Optio
 }
 
 fn first_sentence(raw: &str, max_chars: usize) -> String {
-    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-    let mut out: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    crate::agent::format::fit_single_line_plain(raw, max_chars)
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -3304,19 +3470,19 @@ mod tests {
         assert!(!needs_interactive_tty("rm -rf /tmp/kiko-sandbox/old", false));
         assert!(!needs_interactive_tty("flatpak install -y flathub org.telegram.desktop", false));
         assert!(!needs_interactive_tty("sudo_var=1 echo ok", false));
-        assert!(!command_uses_sudo("sudo_var=1 echo ok", false));
+        assert!(!command_uses_sudo("sudo_var=1 echo ok"));
         assert!(!needs_interactive_tty("sudo dnf install -y htop", false));
-        assert!(command_uses_sudo("sudo dnf install -y htop", false));
+        assert!(command_uses_sudo("sudo dnf install -y htop"));
         assert!(!needs_interactive_tty("sudo flatpak install -y flathub com.discordapp.Discord", true));
-        assert!(command_uses_sudo("sudo flatpak install -y flathub com.discordapp.Discord", true));
+        assert!(command_uses_sudo("sudo flatpak install -y flathub com.discordapp.Discord"));
         assert!(!needs_interactive_tty("echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo", false));
-        assert!(command_uses_sudo("echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo", false));
+        assert!(command_uses_sudo("echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo"));
         assert!(needs_interactive_tty("pacman -S telegram-desktop", false));
         assert!(!needs_interactive_tty("pacman -S --noconfirm telegram-desktop", false));
         assert!(needs_interactive_tty("ssh user@host", false));
         assert!(needs_interactive_tty("vim /etc/fstab", false));
         assert!(!needs_interactive_tty("unzip -o foo.zip", true));
-        assert!(command_uses_sudo("unzip -o foo.zip", true));
+        assert!(command_uses_sudo("pkexec apt update"));
     }
 
     #[test]

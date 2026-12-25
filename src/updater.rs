@@ -13,8 +13,6 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
-    #[allow(dead_code)]
-    pub tag: String,
     pub version: String,
     pub asset_name: String,
     pub tarball_url: String,
@@ -51,7 +49,6 @@ pub fn is_disabled() -> bool {
     )
 }
 
-#[allow(dead_code)]
 pub fn can_self_update() -> bool {
     let Ok(target) = std::env::current_exe() else {
         return false;
@@ -63,11 +60,31 @@ pub fn can_self_update() -> bool {
     resolved.parent().is_some_and(dir_is_writable)
 }
 
-/// Fast, zero-rate-limit check for a newer GitHub release.
-/// Primary method follows `https://github.com/maxy618/kiko/releases/latest` redirect `Location`
-/// header (no API quota!). Falls back to GitHub REST API if needed.
+fn resolve_writable_exe() -> Result<PathBuf> {
+    let raw_target = std::env::current_exe().context("Could not determine kiko binary path")?;
+    let target = fs::canonicalize(&raw_target).unwrap_or(raw_target);
+    if is_dev_build_path(&target) {
+        return Err(anyhow!(
+            "Running from a cargo target directory ({}).",
+            target.display()
+        ));
+    }
+    let exe_dir = target
+        .parent()
+        .ok_or_else(|| anyhow!("Invalid binary directory: {}", target.display()))?;
+    if !dir_is_writable(exe_dir) {
+        return Err(anyhow!(
+            "Directory {} is not writable; update kiko with your package manager or install.sh.",
+            exe_dir.display()
+        ));
+    }
+    Ok(target)
+}
+
+/// Checks for a newer GitHub release via `releases/latest` redirect header,
+/// falling back to the GitHub REST API if needed.
 pub async fn check_latest_release() -> Result<Option<ReleaseInfo>> {
-    // Allow deterministic UI verification via env var without swapping binaries.
+    #[cfg(debug_assertions)]
     if let Ok(fake) = std::env::var("KIKO_FAKE_UPDATE_VERSION") {
         let trimmed = fake.trim();
         if !trimmed.is_empty() && is_newer(trimmed, CURRENT_VERSION) {
@@ -76,7 +93,6 @@ pub async fn check_latest_release() -> Result<Option<ReleaseInfo>> {
                 .unwrap_or("kiko-x86_64-unknown-linux-musl.tar.gz")
                 .to_string();
             return Ok(Some(ReleaseInfo {
-                tag: format!("v{v}"),
                 version: v,
                 tarball_url: format!("https://github.com/{REPO}/releases/latest/download/{asset_name}"),
                 sha_url: Some(format!("https://github.com/{REPO}/releases/latest/download/{asset_name}.sha256")),
@@ -111,7 +127,6 @@ pub async fn check_latest_release() -> Result<Option<ReleaseInfo>> {
                         }
                         let v = tag.trim_start_matches(['v', 'V']).to_string();
                         return Ok(Some(ReleaseInfo {
-                            tag: tag.clone(),
                             version: v,
                             tarball_url: format!(
                                 "https://github.com/{REPO}/releases/download/{tag}/{asset_name}"
@@ -174,7 +189,6 @@ pub async fn check_latest_release() -> Result<Option<ReleaseInfo>> {
         .map(String::from);
 
     Ok(Some(ReleaseInfo {
-        tag: tag.to_string(),
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         asset_name: asset_name.to_string(),
         tarball_url,
@@ -187,23 +201,11 @@ pub async fn download_and_apply_update(
     release: &ReleaseInfo,
     progress: Arc<UpdateProgress>,
 ) -> Result<String> {
-    let raw_target = std::env::current_exe().context("Could not determine kiko binary path")?;
-    let target = fs::canonicalize(&raw_target).unwrap_or(raw_target);
-    if is_dev_build_path(&target) {
-        return Err(anyhow!(
-            "Running from a cargo target directory ({}).",
-            target.display()
-        ));
-    }
+    let target = resolve_writable_exe()?;
     let exe_dir = target
         .parent()
-        .ok_or_else(|| anyhow!("Invalid binary directory: {}", target.display()))?;
-    if !dir_is_writable(exe_dir) {
-        return Err(anyhow!(
-            "Directory {} is not writable; update kiko with your package manager or install.sh.",
-            exe_dir.display()
-        ));
-    }
+        .context("Executable has no parent directory")?
+        .to_path_buf();
 
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -353,23 +355,13 @@ async fn download_extract_verify(
 
 /// Manual `kiko update` command.
 pub async fn run_manual_update() -> Result<()> {
-    let raw_target = std::env::current_exe().context("Could not determine kiko binary path")?;
-    let target = fs::canonicalize(&raw_target).unwrap_or(raw_target);
-    if is_dev_build_path(&target) {
-        println!(
-            "Running from a cargo target directory ({}). Skipping self-update.",
-            target.display()
-        );
-        return Ok(());
-    }
-    let exe_dir = target
-        .parent()
-        .ok_or_else(|| anyhow!("Invalid binary directory: {}", target.display()))?;
-    if !dir_is_writable(exe_dir) {
-        return Err(anyhow!(
-            "Directory {} is not writable; update kiko with your package manager or install.sh.",
-            exe_dir.display()
-        ));
+    if let Err(err) = resolve_writable_exe() {
+        let msg = err.to_string();
+        if msg.contains("cargo target directory") {
+            println!("{msg} Skipping self-update.");
+            return Ok(());
+        }
+        return Err(err);
     }
 
     println!("Checking github.com/{REPO} for updates (current: v{CURRENT_VERSION})...");

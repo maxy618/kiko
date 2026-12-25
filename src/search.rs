@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const KIKO_UA: &str = "kiko-cli/1.1 (https://github.com/maxy618/kiko)";
+const KIKO_UA: &str = concat!("kiko-cli/", env!("CARGO_PKG_VERSION"), " (https://github.com/maxy618/kiko)");
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0";
 
 fn ddg_gate() -> &'static tokio::sync::Mutex<Option<Instant>> {
@@ -169,7 +169,7 @@ impl WebSearcher {
         let is_linux = [
             "linux", "fedora", "arch", "ubuntu", "debian", "systemd", "flatpak", "dnf", "pacman",
             "apt", "pipewire", "wayland", "gnome", "kde", "hyprland", "kernel", "nvidia", "amdgpu",
-            "grub", "btrfs", "wifi", "bluetooth", "audio", "driver", " линукс", "федора", "арч",
+            "grub", "btrfs", "wifi", "bluetooth", "audio", "driver", "линукс", "федора", "арч",
         ]
         .iter()
         .any(|k| lower.contains(k));
@@ -408,7 +408,7 @@ impl WebSearcher {
         let encoded = urlencoding::encode(query);
         let url = format!("https://api.github.com/search/repositories?q={encoded}&per_page=5&sort=stars");
         let resp = self
-            .client
+            .api_client
             .get(url)
             .header("Accept", "application/vnd.github+json")
             .send()
@@ -650,7 +650,7 @@ impl WebSearcher {
         let encoded = urlencoding::encode(query);
         let url = format!("https://html.duckduckgo.com/html/?q={encoded}");
         let resp = self
-            .client
+            .api_client
             .get(url)
             .send()
             .await
@@ -754,7 +754,7 @@ impl WebSearcher {
             format!("https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en")
         };
         let resp = self
-            .client
+            .api_client
             .get(url)
             .send()
             .await
@@ -875,6 +875,9 @@ impl WebSearcher {
             .send()
             .await
             .context("ArchWiki API request failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("ArchWiki HTTP {}", resp.status().as_u16()));
+        }
         let json: serde_json::Value = resp.json().await.context("Invalid ArchWiki JSON")?;
         let mut results = Vec::new();
         let titles = json.get(1).and_then(|v| v.as_array());
@@ -952,7 +955,7 @@ impl WebSearcher {
         let encoded = urlencoding::encode(query);
         let url = format!("https://api.search.brave.com/res/v1/web/search?q={encoded}&count=6");
         let resp = self
-            .client
+            .api_client
             .get(url)
             .header("X-Subscription-Token", api_key)
             .header("Accept", "application/json")
@@ -1000,7 +1003,7 @@ impl WebSearcher {
             base_url.trim_end_matches('/')
         );
         let resp = self
-            .client
+            .api_client
             .get(url)
             .send()
             .await
@@ -1046,7 +1049,7 @@ impl WebSearcher {
     /// Fetches readable text and outgoing HTTP links `(url, anchor_text)` for recursive research.
     pub async fn fetch_page_with_links(&self, url: &str) -> Result<(String, Vec<(String, String)>)> {
         let resp = self
-            .client
+            .api_client
             .get(url)
             .timeout(Duration::from_secs(8))
             .send()
@@ -1119,8 +1122,8 @@ fn parse_stackexchange_json(json: &serde_json::Value, site: &str) -> Vec<SearchR
             let qid = item.get("question_id").and_then(|v| v.as_u64()).unwrap_or(0);
             let title_raw = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
             let excerpt_raw = item.get("excerpt").and_then(|v| v.as_str()).unwrap_or("");
-            let title = decode_html_entities(&strip_tags(title_raw));
-            let snippet = decode_html_entities(&strip_tags(excerpt_raw));
+            let title = strip_tags(title_raw);
+            let snippet = strip_tags(excerpt_raw);
             if qid > 0 && !title.is_empty() {
                 out.push(SearchResult {
                     title,
@@ -1187,7 +1190,7 @@ fn extract_xml_tag(block: &str, tag: &str) -> String {
         .strip_prefix("<![CDATA[")
         .and_then(|s| s.strip_suffix("]]>"))
         .unwrap_or(raw);
-    decode_html_entities(&strip_tags(un_cdata))
+    strip_tags(un_cdata)
 }
 
 fn parse_rss_items(xml: &str, max: usize) -> Vec<SearchResult> {
@@ -1535,7 +1538,7 @@ fn find_class_element_text(html: &str, target_class: &str) -> Option<String> {
         let tag_end = name_start + tag_end_rel;
         let tag_inner = &html[name_start..tag_end];
         let tag_inner_lower = &lower[name_start..tag_end];
-        let mut split_idx = tag_inner
+        let split_idx = tag_inner
             .find(|c: char| c.is_ascii_whitespace())
             .unwrap_or(tag_inner.len());
         let tag_name = &tag_inner_lower[..split_idx];
@@ -1553,10 +1556,7 @@ fn find_class_element_text(html: &str, target_class: &str) -> Option<String> {
                     return Some(strip_tags(&html[content_start..content_end]));
                 }
             }
-        } else {
-            split_idx = tag_inner.len();
         }
-        let _ = split_idx;
         pos = tag_end + 1;
     }
     None
@@ -1691,7 +1691,7 @@ fn extract_clean_text(html: &str) -> String {
     let mut cleaned_lines = Vec::new();
     let mut prev_blank = false;
     for raw in decoded.lines() {
-        let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let collapsed = collapse_whitespace(raw);
         if collapsed.is_empty() {
             if !prev_blank {
                 cleaned_lines.push(String::new());

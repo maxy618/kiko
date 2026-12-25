@@ -1,13 +1,13 @@
 //! Platform-agnostic wire protocol shared by `kiko-server` and every client
 //! (terminal TUI, desktop, Android/Flutter, iOS, web).
 //!
-//! Deliberately depends only on `serde` and `serde_json` so it compiles cleanly
+//! Depends only on `serde` and `serde_json` so it compiles cleanly
 //! for Linux, macOS, Windows, Android, iOS, and WebAssembly targets.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const PROTOCOL_VERSION: &str = "2.1.0";
+pub const PROTOCOL_VERSION: &str = "2.2.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,9 +204,10 @@ pub struct ExitLogDto {
     pub done_steps: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SandboxPolicy {
+    #[default]
     Host,
     WorkspaceJail {
         root: String,
@@ -222,12 +223,6 @@ pub enum SandboxPolicy {
 
 fn default_true() -> bool {
     true
-}
-
-impl Default for SandboxPolicy {
-    fn default() -> Self {
-        Self::Host
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,6 +491,8 @@ impl SessionStateSnapshot {
                 if *index < self.steps.len() {
                     self.steps[*index] = entry;
                 } else {
+                    let mut entry = entry;
+                    entry.index = self.steps.len();
                     self.steps.push(entry);
                 }
             }
@@ -560,8 +557,8 @@ impl SessionStateSnapshot {
                     index: idx,
                     kind: *kind,
                     label: label.clone(),
-                    detail: None,
-                    invocation: detail.clone(),
+                    detail: detail.clone(),
+                    invocation: None,
                     status: *status,
                     output: output.clone(),
                 });
@@ -754,6 +751,7 @@ pub fn protocol_schema_json() -> Value {
             "session_started", "session_title_updated", "mood_changed",
             "step_pushed", "step_updated", "step_detail_set", "step_popped",
             "note_pushed", "trace_pushed", "todos_updated", "swarm_board_updated",
+            "chat_history_updated",
             "interaction_requested", "interaction_resolved",
             "session_finished", "session_cancelled"
         ],

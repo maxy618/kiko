@@ -5,16 +5,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const MAX_CORE_ENTRIES: usize = 20;
-pub const MAX_NOTE_ENTRIES: usize = 300;
-pub const MAX_EPISODIC_ENTRIES: usize = 150;
+pub const MAX_CORE_ENTRIES: usize = 12;
+pub const MAX_NOTE_ENTRIES: usize = 400;
+pub const MAX_EPISODIC_ENTRIES: usize = 200;
 pub const EMBED_DIM: usize = 128;
-const MAX_CORE_FACT_CHARS: usize = 160;
+const MAX_CORE_FACT_CHARS: usize = 180;
 const MAX_NOTE_FACT_CHARS: usize = 280;
 const MAX_EPISODE_CHARS: usize = 280;
 const COSINE_DEDUP_THRESHOLD: f32 = 0.88;
+const MIN_RECALL_SCORE: f32 = 0.32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,10 +109,7 @@ struct LegacyEntry {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::log::now_unix_secs()
 }
 
 fn normalize_fact_key(s: &str) -> String {
@@ -337,14 +334,7 @@ impl MemoryStore {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed creating {}", parent.display()))?;
         }
-        let is_toml = path.extension().and_then(|e| e.to_str()) == Some("toml");
-        let bytes = if is_toml {
-            toml::to_string_pretty(self)
-                .context("Failed serializing memory TOML")?
-                .into_bytes()
-        } else {
-            serde_json::to_vec(self).context("Failed serializing memory JSON")?
-        };
+        let bytes = serde_json::to_vec(self).context("Failed serializing memory JSON")?;
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         fs::write(&tmp, bytes)
             .with_context(|| format!("Failed writing memory temp {}", tmp.display()))?;
@@ -464,25 +454,11 @@ impl MemoryStore {
         self.save_fact_with_cwd(&text, MemoryTier::Episodic, Some("session"), Some(cwd));
     }
 
-    /// Automatically extracts durable user preferences, machine quirks, and local project stack facts.
-    pub fn auto_extract_from_turn(&mut self, user_prompt: &str, cwd: &str) -> usize {
+    /// Records only deterministic workspace stack facts automatically.
+    /// Behavioral preferences and corrections are distilled by the LLM via `memory_write`
+    /// so raw vague strings like "don't do that" never pollute memory.
+    pub fn auto_extract_from_turn(&mut self, _user_prompt: &str, cwd: &str) -> usize {
         let mut added = 0usize;
-        let trimmed = user_prompt.trim();
-        let lower = trimmed.to_lowercase();
-
-        // Explicit EN/RU preference & environment statements
-        let pref_triggers = [
-            "i prefer ", "always use ", "never use ", "remember that ", "remember: ",
-            "my default ", "i use ", "don't use ", "do not use ",
-            "я предпочитаю ", "всегда используй ", "никогда не ", "запомни ",
-            "не используй ", "у меня установлен ", "по умолчанию используй ",
-        ];
-        if pref_triggers.iter().any(|t| lower.contains(t)) && trimmed.chars().count() <= 220 {
-            self.save_fact_with_cwd(trimmed, MemoryTier::Note, Some("preference"), Some(cwd));
-            added += 1;
-        }
-
-        // Fingerprint active workspace stack (once per project via semantic dedup).
         let root = Path::new(cwd);
         let project_name = root.file_name().and_then(|s| s.to_str()).unwrap_or("project");
         let mut stack = Vec::new();
@@ -528,37 +504,26 @@ impl MemoryStore {
         ret
     }
 
+    fn pop_lru(list: &mut Vec<MemoryEntry>) -> MemoryEntry {
+        let lru_idx = list
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| (e.last_used_at, e.id))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        list.remove(lru_idx)
+    }
+
     fn enforce_caps(&mut self) {
         while self.core.len() > MAX_CORE_ENTRIES {
-            let lru_idx = self
-                .core
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| (e.last_used_at, e.id))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let demoted = self.core.remove(lru_idx);
+            let demoted = Self::pop_lru(&mut self.core);
             self.notes.push(demoted);
         }
         while self.notes.len() > MAX_NOTE_ENTRIES {
-            let lru_idx = self
-                .notes
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| (e.last_used_at, e.id))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            self.notes.remove(lru_idx);
+            Self::pop_lru(&mut self.notes);
         }
         while self.episodic.len() > MAX_EPISODIC_ENTRIES {
-            let lru_idx = self
-                .episodic
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| (e.last_used_at, e.id))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            self.episodic.remove(lru_idx);
+            Self::pop_lru(&mut self.episodic);
         }
     }
 
@@ -712,49 +677,61 @@ impl MemoryStore {
         self.episodic.clear();
     }
 
-    /// Formats core facts + optional query-recalled contextual matches for Turn-1 injection.
+    /// Returns pinned core rules formatted concisely for system/compaction injection.
+    pub fn core_rules_block(&self) -> Option<String> {
+        if self.core.is_empty() {
+            return None;
+        }
+        let lines: Vec<String> = self
+            .core
+            .iter()
+            .map(|e| format!("- [{}] {}", e.topic, e.fact))
+            .collect();
+        Some(lines.join("\n"))
+    }
+
+    /// Formats pinned core rules plus at most 3 high-confidence vector-recalled vault facts.
     pub fn to_recall_block(&mut self, query: &str, cwd: Option<&str>) -> Option<String> {
         if self.total_count() == 0 {
             return None;
         }
-        let mut lines = Vec::new();
+        let mut sections = Vec::new();
         let mut seen_ids = HashSet::new();
-        for e in &self.core {
-            seen_ids.insert(e.id);
-            lines.push(format!("- [{}] {}", e.topic, e.fact));
-        }
-        let recalled = self.query_hybrid(query, cwd, 6);
-        for e in recalled {
-            if seen_ids.insert(e.id) && lines.len() < 12 {
-                lines.push(format!("- [{}] {}", e.topic, e.fact));
+        if !self.core.is_empty() {
+            let mut core_lines = Vec::with_capacity(self.core.len());
+            for e in &self.core {
+                seen_ids.insert(e.id);
+                core_lines.push(format!("- [{}] {}", e.topic, e.fact));
             }
+            sections.push(format!("[Pinned rules]\n{}", core_lines.join("\n")));
         }
-        if lines.is_empty() {
-            return None;
-        }
-        Some(lines.join("\n"))
-    }
 
-    #[allow(dead_code)]
-    pub fn to_prompt_block(&self) -> Option<String> {
-        if self.core.is_empty() && self.notes.is_empty() && self.episodic.is_empty() {
-            return None;
-        }
-        let mut lines = Vec::new();
-        for e in &self.core {
-            if e.topic.is_empty() || e.topic == "general" {
-                lines.push(format!("- {}", e.fact));
-            } else {
-                lines.push(format!("- [{}] {}", e.topic, e.fact));
+        let q_vec = embed_text(query, "");
+        let recalled = self.query_hybrid(query, cwd, 6);
+        let mut rel_lines = Vec::new();
+        for e in recalled {
+            if seen_ids.contains(&e.id) || rel_lines.len() >= 3 {
+                continue;
+            }
+            let cos = cosine_sim(&q_vec, &e.vector);
+            let q_low = query.to_lowercase();
+            let f_low = e.fact.to_lowercase();
+            let lexical_hit = tokenize_vec(&q_low)
+                .iter()
+                .any(|t| t.chars().count() >= 3 && f_low.contains(t.as_str()));
+            if cos >= MIN_RECALL_SCORE || lexical_hit {
+                seen_ids.insert(e.id);
+                rel_lines.push(format!("- [{}] {}", e.topic, e.fact));
             }
         }
-        let ext = self.notes.len() + self.episodic.len();
-        if ext > 0 {
-            lines.push(format!(
-                "({ext} semantic/episodic note(s) indexed; call `memory_read` to search them.)"
-            ));
+        if !rel_lines.is_empty() {
+            sections.push(format!("[Relevant memory]\n{}", rel_lines.join("\n")));
         }
-        Some(lines.join("\n"))
+        if sections.is_empty() {
+            None
+        } else {
+            Some(sections.join("\n"))
+        }
     }
 }
 
@@ -797,8 +774,14 @@ mod tests {
         fs::write(dir.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
 
         let mut store = MemoryStore::default();
+        // Raw user preferences are NOT blindly auto-saved; only project stack is detected.
         let count = store.auto_extract_from_turn("I prefer flatpak user installs for desktop apps", dir.to_str().unwrap());
-        assert!(count >= 2);
+        assert_eq!(count, 1);
+        store.save_fact(
+            "RULE: Prefer flatpak --user installs for desktop apps | AVOID: system snap packages",
+            MemoryTier::Core,
+            Some("packages"),
+        );
         store.record_episode("setup rust", "Fixed Cargo.toml features", dir.to_str().unwrap(), &["Cargo.toml".into()]);
         assert_eq!(store.episodic.len(), 1);
         let block = store.to_recall_block("rust project flatpak", dir.to_str()).unwrap();

@@ -1,4 +1,4 @@
-use crate::config::{AgentMode, AgentProfile, AssistantDepth, CoderSubMode};
+use crate::config::{AgentProfile, AssistantDepth, CoderSubMode};
 use crate::llm::ToolDef;
 use crate::plugins::PluginRegistry;
 use crate::sysprobe::SystemProfile;
@@ -18,7 +18,7 @@ impl PromptBudget {
 pub fn measure_prompt_budget(profile: &SystemProfile) -> PromptBudget {
     let reg = PluginRegistry::new();
     let cat = reg.compact_catalog_for_profile(AgentProfile::Assistant);
-    let sys = build_system_prompt_v2(
+    let sys = build_system_prompt(
         profile,
         AgentProfile::Assistant,
         AssistantDepth::Auto,
@@ -26,7 +26,7 @@ pub fn measure_prompt_budget(profile: &SystemProfile) -> PromptBudget {
         true,
         &cat,
     );
-    let tools = build_tools_v2(AgentProfile::Assistant, CoderSubMode::Build, true, &[], &[], &reg);
+    let tools = build_tools(AgentProfile::Assistant, CoderSubMode::Build, true, &[], &[], &reg);
     let tools_str = serde_json::to_string(
         &tools
             .iter()
@@ -46,33 +46,17 @@ pub fn measure_prompt_budget(profile: &SystemProfile) -> PromptBudget {
     }
 }
 
-/// Legacy signature kept for existing callers/tests.
-#[allow(dead_code)]
-pub fn build_system_prompt(
-    profile: &SystemProfile,
-    mode: AgentMode,
-    always_search: bool,
-    memory_block: Option<&str>,
-) -> String {
-    let reg = PluginRegistry::new();
-    let cat = reg.compact_catalog_for_profile(AgentProfile::Assistant);
-    let mut base = build_system_prompt_v2(
-        profile,
-        AgentProfile::Assistant,
-        mode.to_depth(),
-        CoderSubMode::Build,
-        always_search,
-        &cat,
-    );
-    if let Some(m) = memory_block.filter(|s| !s.trim().is_empty()) {
-        base.push_str(&format!("\n\n## Host Memory\n{m}"));
-    }
-    base
-}
+pub const REMEMBER_TEMPLATE: &str = "\n\n[Directive: /remember active — Distill a concise, actionable rule from the user's message and the preceding turn. \
+Do NOT save vague raw text (like \"don't do that\"). \
+Analyze what went wrong or what preference matters, then call `memory_save` with:\n\
+- `fact`: `RULE: <exact behavior to follow> | AVOID: <exact mistake or pattern to avoid>` (single concise line, <=160 chars)\n\
+- `tier`: `\"core\"` for universal always-loaded rules (max 12), or `\"note\"` for project/topic-specific facts (vector vault)\n\
+- `topic`: short lowercase category (e.g. `packages`, `style`, `safety`, `workflow`, `project`)\n\
+After saving, reply in 1-2 lines quoting the exact rule you stored.]";
 
 /// Static, KV-cache-invariant system prompt for both Assistant and Coder profiles.
 /// Volatile context (recalled memories, loaded plugin guides) goes into user/tool turns.
-pub fn build_system_prompt_v2(
+pub fn build_system_prompt(
     profile: &SystemProfile,
     agent_profile: AgentProfile,
     depth: AssistantDepth,
@@ -84,30 +68,27 @@ pub fn build_system_prompt_v2(
     let backends = profile.install_backends().join(", ");
 
     let search_rule = if search_enabled {
-        "- **Search on any uncertainty:** Whenever you are even slightly unsure about a package, API, flag, version, config, or current fact, call `web_search` immediately. It runs recursive multi-engine search (web, DDG Lite, Context7 docs, GitHub, StackExchange, ArchWiki, package registries) and reads top pages in ONE call. Skip search only for greetings or pure local checks. For exhaustive multi-round web+local research, call `deep_research(background=true)`."
+        "- **Search on any uncertainty:** Whenever you are even slightly unsure about a package, API, flag, version, config, or current fact, call `web_search` immediately (web, Context7, GitHub, StackExchange, ArchWiki). For exhaustive multi-round web+local research, call `research(topic=..., questions=[...], depth=3, scope=\"both\", background=true)`."
     } else {
         "- **Web search disabled in Settings.** Use local inspection tools (`check_system`, `read_file`, `grep_search`) and tell the user if live web data is required."
     };
+
+    let memory_rule = "- **Autonomous distilled memory:** Whenever the user corrects a mistake or states a lasting preference, immediately distill a concrete rule (`RULE: <do> | AVOID: <don't>`) and call `memory_save` (`tier=\"core\"` for universal always-on rules, max 12; `tier=\"note\"` for topic/project facts in the vector vault). Never save raw vague quotes like \"don't do that\". Use `memory_forget` to remove stale facts.";
 
     match agent_profile {
         AgentProfile::Assistant => {
             let depth_block = match depth {
                 AssistantDepth::Auto => {
                     "## Depth: AUTO\n\
-                     Pick `fast`, `normal`, or `deep` on turn 1 from query complexity (`[depth: fast|normal|deep]` on your thought or first tool call). \
-                     Simple lookups/greetings: 1 turn. Multi-step changes: call `update_todo` first. Complex audits/bugs: full verification and `deep_research`."
+                     Match effort to task complexity: simple lookups take 1 turn; multi-step changes call `update_todo` first; complex bugs/audits run `research` and verify active state."
                 }
                 AssistantDepth::Fast => {
                     "## Depth: FAST\n\
-                     Minimize turns. Batch initial checks/searches into one `research_batch` call. Skip `update_todo` under 5 steps. Finish in 1-2 lines."
-                }
-                AssistantDepth::Normal => {
-                    "## Depth: NORMAL\n\
-                     For 2+ step tasks, call `update_todo` with 3-6 short English steps. Batch independent read-only checks. Verify state before and after edits."
+                     Direct everyday Linux help. Batch initial checks/searches into `research_batch`, skip `update_todo` for short tasks, verify mutations, and finish in 1-3 lines."
                 }
                 AssistantDepth::Deep => {
                     "## Depth: DEEP\n\
-                     Plan 4-8 ordered steps via `update_todo`. Cross-check official docs, wikis, issues, and local logs (`web_search`, `deep_research(background=true)`, `check_system`). Verify active persisted state after changes."
+                     Plan 4-8 ordered steps via `update_todo`. Cross-check official docs, wikis, issues, and local logs (`web_search`, `research(background=true)`, `check_system`). Verify active persisted state after changes."
                 }
             };
             format!(
@@ -123,7 +104,7 @@ pub fn build_system_prompt_v2(
 - **Reality check:** Inspect paths, archives, configs, and logs before acting. If disk state conflicts with the request, stop and call `ask_user`.\n\
 - **Installs:** Backends here: {backends}. For desktop apps with 2+ real backends, ask via `ask_user` first. Prefer `flatpak install -y --user flathub <id>`. Pass `requires_sudo: true` for root commands.\n\
 - **Large outputs:** Query `[full output in #N]` handles via `query_output` instead of re-running.\n\
-- **Memory:** Recall uses hybrid vector search automatically; use `memory_save` for durable quirks and `memory_forget` to remove stale facts.\n\
+{memory_rule}\n\
 - **Plugins:** {plugin_catalog}\n\
 - **Safety:** Set accurate `impact` (`normal`/`hardware`/`destructive`). Never retry a skipped action.\n\
 - **Final output:** Call `finish` with 1-4 direct lines in the user's language and list modified items in `changes`."
@@ -135,15 +116,13 @@ pub fn build_system_prompt_v2(
                     "## Mode: CODER (build)\n\
                      Inspect code first (`list_dir`, `glob_files`, `grep_search`, `read_file`), plan with `update_todo` for multi-file edits, apply minimal atomic changes (`edit_file`, `write_file`, `apply_patch`), then build and test."
                 }
-                CoderSubMode::Plan => {
-                    "## Mode: CODER (plan — read-only architect)\n\
-                     You are in read-only planning mode. Do NOT edit files or run mutating commands.\n\
-                     Inspect the repository (`list_dir`, `glob_files`, `grep_search`, `read_file`, `check_system`, `web_search` / Context7) thoroughly, map architecture and dependencies, and finish with a concrete, ordered file-and-line implementation plan (exact files, symbols, edge cases, verification commands)."
+                CoderSubMode::Architect => {
+                    "## Mode: CODER (architect, read-only design & review)\n\
+                     Do NOT modify source files. Inspect the repository thoroughly (`list_dir`, `glob_files`, `grep_search`, `read_file`, `check_system`, `web_search`, `research`). Depending on the request, either deliver a concrete ordered file-and-line implementation plan (symbols, edge cases, verification commands) or a severity-ranked code audit (`critical` / `warning` / `nit`) citing exact `file:line`."
                 }
-                CoderSubMode::Review => {
-                    "## Mode: CODER (review — auditor & tester)\n\
-                     You are in independent code review and verification mode. Do NOT modify source files.\n\
-                     Inspect diffs, code paths, edge cases, security boundaries, and run read-only checks/tests (`check_system`, `run_command` for test suites/linters, or `@playtest` for live web UIs). Finish with severity-ranked findings (`critical` / `warning` / `nit`) citing exact `file:line`."
+                CoderSubMode::Persist => {
+                    "## Mode: CODER (persist, autonomous 3-gate loop)\n\
+                     Stay on task until every requirement is implemented, built, tested, and independently verified. Maintain `update_todo` checklist, verify after every edit batch, and run a focused diff/review audit on multi-file changes before calling `finish`."
                 }
             };
             format!(
@@ -155,9 +134,10 @@ pub fn build_system_prompt_v2(
 - **Language:** Tool labels, `title`, todos, code, and commits in English. `finish.summary` in the user's language.\n\
 - **Title:** Set a 2-4 word English `title` on your first tool call.\n\
 {search_rule}\n\
-- **Workspace tools:** Prefer `read_file`, `edit_file` (single or multi-edit `edits`), `write_file`, `apply_patch`, `glob_files`, `grep_search`, `list_dir`, and `code_exec` (python/bash/node one-turn data/script execution).\n\
-- **Subagents & Swarm:** Use `task_subagent` for scoped parallel investigations. When `/teamwork` is active, coordinate workers on the shared board.\n\
+- **Workspace tools:** Prefer `read_file`, `edit_file` (single or multi-edit `edits`), `write_file`, `apply_patch`, `glob_files`, `grep_search`, `list_dir`, and `code_exec` (python/bash/node one-turn execution).\n\
+- **Subagents & Swarm:** Use `task_subagent` for scoped parallel investigations. When `/swarm` is active, coordinate workers on the shared board.\n\
 - **Large outputs:** Use `query_output` on `#N` (`stats`, `regex:<pat>`, `lines:A-B`, keywords).\n\
+{memory_rule}\n\
 - **Plugins:** {plugin_catalog}\n\
 - **Safety:** Workspace edits/builds/tests run directly with automatic `kiko undo` backups. Set `requires_sudo: true` or accurate `impact` for system changes.\n\
 - **Finish:** Call `finish` with concise factual summary (what changed, exact checks run, pass/fail counts)."
@@ -166,7 +146,7 @@ pub fn build_system_prompt_v2(
     }
 }
 
-pub fn build_tools_v2(
+pub fn build_tools(
     agent_profile: AgentProfile,
     coder_mode: CoderSubMode,
     search_enabled: bool,
@@ -174,6 +154,12 @@ pub fn build_tools_v2(
     mcp_tools: &[ToolDef],
     registry: &PluginRegistry,
 ) -> Vec<ToolDef> {
+    let plugin_names = registry
+        .for_profile(agent_profile)
+        .into_iter()
+        .map(|p| p.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut tools = vec![
         ToolDef {
             name: "update_todo".into(),
@@ -248,14 +234,15 @@ pub fn build_tools_v2(
             }),
         });
         tools.push(ToolDef {
-            name: "deep_research".into(),
-            description: "Multi-round web + local codebase/log investigation subagent.".into(),
+            name: "research".into(),
+            description: "Multi-round web + local codebase/log research subagent.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "topic": { "type": "string" },
                     "scope": { "type": "string", "enum": ["auto", "web", "local", "both"] },
+                    "questions": { "type": "array", "items": { "type": "string" } },
                     "sub_queries": { "type": "array", "items": { "type": "string" } },
                     "depth": { "type": "integer", "minimum": 1, "maximum": 3 },
                     "background": { "type": "boolean" },
@@ -267,7 +254,7 @@ pub fn build_tools_v2(
         });
         tools.push(ToolDef {
             name: "wait_research".into(),
-            description: "Wait for background deep_research job(s).".into(),
+            description: "Wait for background research job(s).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "id": { "type": "string" }, "label": { "type": "string" } },
@@ -309,7 +296,7 @@ pub fn build_tools_v2(
         },
         ToolDef {
             name: "memory_save".into(),
-            description: "Save a durable fact (`core` or `note`).".into(),
+            description: "Save a distilled, self-contained rule (`RULE: <do> | AVOID: <don't>`). Use `core` (max 12 always-loaded rules) or `note` (vector vault). Never save raw vague text.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "fact": { "type": "string" }, "tier": { "type": "string", "enum": ["core", "note"] }, "topic": { "type": "string" } },
@@ -379,7 +366,7 @@ pub fn build_tools_v2(
         },
         ToolDef {
             name: "load_plugin".into(),
-            description: "Lazy-load a plugin/skill (xlsx, docx, pptx, pdf, docs, playtest, reviewer, swarm, mcp).".into(),
+            description: format!("Lazy-load a plugin/skill ({plugin_names})."),
             parameters: json!({
                 "type": "object",
                 "properties": { "name": { "type": "string" } },
@@ -396,7 +383,7 @@ pub fn build_tools_v2(
                 description: "Read file with 1-indexed line numbers.".into(),
                 parameters: json!({
                     "type": "object",
-                    "properties": { "path": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" }, "label": { "type": "string" } },
+                    "properties": { "path": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" }, "label": { "type": "string" }, "title": { "type": "string" } },
                     "required": ["path"],
                     "additionalProperties": false
                 }),
@@ -426,7 +413,7 @@ pub fn build_tools_v2(
                 description: "Show directory tree (skips .git, target, node_modules).".into(),
                 parameters: json!({
                     "type": "object",
-                    "properties": { "path": { "type": "string" }, "max_depth": { "type": "integer" } },
+                    "properties": { "path": { "type": "string" }, "max_depth": { "type": "integer" }, "title": { "type": "string" } },
                     "additionalProperties": false
                 }),
             },
@@ -435,7 +422,7 @@ pub fn build_tools_v2(
                 description: "Find files matching a glob pattern (**/*.rs).".into(),
                 parameters: json!({
                     "type": "object",
-                    "properties": { "pattern": { "type": "string" }, "base_dir": { "type": "string" } },
+                    "properties": { "pattern": { "type": "string" }, "base_dir": { "type": "string" }, "title": { "type": "string" } },
                     "required": ["pattern"],
                     "additionalProperties": false
                 }),
@@ -445,7 +432,7 @@ pub fn build_tools_v2(
                 description: "Regex search file contents.".into(),
                 parameters: json!({
                     "type": "object",
-                    "properties": { "pattern": { "type": "string" }, "path": { "type": "string" }, "glob": { "type": "string" } },
+                    "properties": { "pattern": { "type": "string" }, "path": { "type": "string" }, "glob": { "type": "string" }, "title": { "type": "string" } },
                     "required": ["pattern"],
                     "additionalProperties": false
                 }),
@@ -507,13 +494,10 @@ pub fn build_tools_v2(
 
     if agent_profile == AgentProfile::Coder {
         match coder_mode {
-            CoderSubMode::Plan => {
+            CoderSubMode::Architect => {
                 tools.retain(|t| !matches!(t.name.as_str(), "edit_file" | "write_file" | "apply_patch" | "run_command" | "code_exec"));
             }
-            CoderSubMode::Review => {
-                tools.retain(|t| !matches!(t.name.as_str(), "edit_file" | "write_file" | "apply_patch"));
-            }
-            CoderSubMode::Build => {}
+            CoderSubMode::Build | CoderSubMode::Persist => {}
         }
     }
 
@@ -532,38 +516,38 @@ mod tests {
         assert!(b.total_tokens_est() <= 2650, "total too big: {} (sys {}, tools {})", b.total_tokens_est(), b.system_tokens_est, b.tools_tokens_est);
 
         let reg = PluginRegistry::new();
-        let a_tools = build_tools_v2(AgentProfile::Assistant, CoderSubMode::Build, true, &[], &[], &reg);
+        let a_tools = build_tools(AgentProfile::Assistant, CoderSubMode::Build, true, &[], &[], &reg);
         assert!(a_tools.iter().any(|t| t.name == "load_plugin"));
         assert!(!a_tools.iter().any(|t| t.name == "swarm"));
         assert!(!a_tools.iter().any(|t| t.name == "apply_patch"));
 
-        let c_tools = build_tools_v2(AgentProfile::Coder, CoderSubMode::Build, true, &["swarm".into(), "playtest".into()], &[], &reg);
+        let c_tools = build_tools(AgentProfile::Coder, CoderSubMode::Build, true, &["swarm".into(), "playtest".into()], &[], &reg);
         assert!(c_tools.iter().any(|t| t.name == "read_file"));
         assert!(c_tools.iter().any(|t| t.name == "apply_patch"));
         assert!(c_tools.iter().any(|t| t.name == "code_exec"));
         assert!(c_tools.iter().any(|t| t.name == "swarm"));
         assert!(c_tools.iter().any(|t| t.name == "browser_session"));
 
-        let plan_tools = build_tools_v2(AgentProfile::Coder, CoderSubMode::Plan, true, &[], &[], &reg);
-        assert!(plan_tools.iter().any(|t| t.name == "read_file"));
-        assert!(!plan_tools.iter().any(|t| t.name == "edit_file"));
-        assert!(!plan_tools.iter().any(|t| t.name == "write_file"));
-        assert!(!plan_tools.iter().any(|t| t.name == "run_command"));
+        let arch_tools = build_tools(AgentProfile::Coder, CoderSubMode::Architect, true, &[], &[], &reg);
+        assert!(arch_tools.iter().any(|t| t.name == "read_file"));
+        assert!(!arch_tools.iter().any(|t| t.name == "edit_file"));
+        assert!(!arch_tools.iter().any(|t| t.name == "write_file"));
+        assert!(!arch_tools.iter().any(|t| t.name == "run_command"));
 
-        let rev_tools = build_tools_v2(AgentProfile::Coder, CoderSubMode::Review, true, &[], &[], &reg);
-        assert!(rev_tools.iter().any(|t| t.name == "read_file"));
-        assert!(rev_tools.iter().any(|t| t.name == "run_command"));
-        assert!(!rev_tools.iter().any(|t| t.name == "edit_file"));
-        assert!(!rev_tools.iter().any(|t| t.name == "write_file"));
+        let persist_tools = build_tools(AgentProfile::Coder, CoderSubMode::Persist, true, &[], &[], &reg);
+        assert!(persist_tools.iter().any(|t| t.name == "read_file"));
+        assert!(persist_tools.iter().any(|t| t.name == "edit_file"));
+        assert!(persist_tools.iter().any(|t| t.name == "apply_patch"));
+        assert!(persist_tools.iter().any(|t| t.name == "run_command"));
 
-        let no_search = build_tools_v2(AgentProfile::Assistant, CoderSubMode::Build, false, &[], &[], &reg);
+        let no_search = build_tools(AgentProfile::Assistant, CoderSubMode::Build, false, &[], &[], &reg);
         assert!(!no_search.iter().any(|t| t.name == "web_search"));
     }
 
     #[test]
     fn aggressive_search_rule_and_auto_depth_present() {
         let profile = SystemProfile::probe();
-        let sys = build_system_prompt_v2(
+        let sys = build_system_prompt(
             &profile,
             AgentProfile::Assistant,
             AssistantDepth::Auto,

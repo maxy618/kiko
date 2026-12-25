@@ -7,9 +7,32 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
-const SKIP_DIRS: &[&str] = &[
+pub const SKIP_DIRS: &[&str] = &[
     ".git", "target", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next",
 ];
+
+pub fn walk_workspace_files<F>(root: &Path, mut visit: F)
+where
+    F: FnMut(&Path, &str) -> bool,
+{
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !SKIP_DIRS.contains(&name.as_str()) {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if !visit(&p, &name) {
+                return;
+            }
+        }
+    }
+}
 
 pub fn resolve_path(cwd: &str, path: &str) -> PathBuf {
     let p = Path::new(path);
@@ -58,27 +81,14 @@ pub fn read_file_lines(
     Ok((out, total))
 }
 
-/// Writes or creates a file, backing up any previous version into `kiko undo`.
+/// Writes or overwrites a file atomically, backing up any previous version into `kiko undo`.
 pub fn write_file_atomic(cwd: &str, path: &str, content: &str, desc: &str) -> Result<(String, usize, usize)> {
     let full = resolve_path(cwd, path);
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed creating {}", parent.display()))?;
-    }
-    let old = fs::read_to_string(&full).unwrap_or_default();
-    if full.is_file() {
-        let _ = undo::apply_file_edit(&full, &old, content, desc, false);
-    } else {
-        fs::write(&full, content)
-            .with_context(|| format!("Failed writing {}", full.display()))?;
-    }
-    let old_lines = old.lines().count();
+    let (_entry, added, removed) = undo::write_file_with_backup(&full, content, desc)?;
     let new_lines = content.lines().count();
-    let added = new_lines.saturating_sub(old_lines);
-    let removed = old_lines.saturating_sub(new_lines);
     Ok((
         format!("wrote {} ({new_lines} lines, {} bytes)", full.display(), content.len()),
-        added.max(usize::from(old != content)),
+        added,
         removed,
     ))
 }
@@ -205,6 +215,13 @@ pub fn apply_unified_patch(cwd: &str, patch: &str, desc: &str) -> Result<Vec<Str
         for (hi, (old_h, new_h)) in fp.hunks.iter().enumerate() {
             let needle = old_h.join("\n");
             let repl = new_h.join("\n");
+            if needle.is_empty() && !updated.is_empty() {
+                return Err(anyhow!(
+                    "Patch hunk {} in {} has no context lines; include surrounding lines",
+                    hi + 1,
+                    fp.path
+                ));
+            }
             if !updated.contains(&needle) {
                 return Err(anyhow!("Patch hunk {} failed to match in {}", hi + 1, fp.path));
             }
@@ -303,30 +320,13 @@ pub fn glob_files(cwd: &str, pattern: &str, base_dir: Option<&str>, max_hits: us
     let root = resolve_path(cwd, base_dir.unwrap_or("."));
     let re = glob_to_regex(pattern.trim_start_matches("./"))?;
     let mut out = Vec::new();
-    let mut stack = vec![root.clone()];
-    while let Some(dir) = stack.pop() {
-        if out.len() >= max_hits {
-            break;
+    walk_workspace_files(&root, |p, _name| {
+        let rel = p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+        if re.is_match(&rel) {
+            out.push(rel);
         }
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let name = ent.file_name().to_string_lossy().to_string();
-            if p.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push(p);
-                }
-                continue;
-            }
-            let rel = p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-            if re.is_match(&rel) {
-                out.push(rel);
-                if out.len() >= max_hits {
-                    break;
-                }
-            }
-        }
-    }
+        out.len() < max_hits
+    });
     out.sort();
     Ok(out)
 }
@@ -348,33 +348,16 @@ pub fn grep_search(
     if root.is_file() {
         scan_file_grep(&root, root.parent().unwrap_or(&root), &re, &mut matches, max_matches);
     } else {
-        let mut stack = vec![root.clone()];
-        while let Some(dir) = stack.pop() {
-            if matches.len() >= max_matches {
-                break;
-            }
-            let Ok(rd) = fs::read_dir(&dir) else { continue };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                let name = ent.file_name().to_string_lossy().to_string();
-                if p.is_dir() {
-                    if !SKIP_DIRS.contains(&name.as_str()) {
-                        stack.push(p);
-                    }
-                    continue;
-                }
-                if let Some(ref gr) = glob_re {
-                    let rel = p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-                    if !gr.is_match(&rel) && !gr.is_match(&name) {
-                        continue;
-                    }
-                }
-                scan_file_grep(&p, &root, &re, &mut matches, max_matches);
-                if matches.len() >= max_matches {
-                    break;
+        walk_workspace_files(&root, |p, name| {
+            if let Some(ref gr) = glob_re {
+                let rel = p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                if !gr.is_match(&rel) && !gr.is_match(name) {
+                    return true;
                 }
             }
-        }
+            scan_file_grep(p, &root, &re, &mut matches, max_matches);
+            matches.len() < max_matches
+        });
     }
     if matches.is_empty() {
         Ok("No matches found.".to_string())

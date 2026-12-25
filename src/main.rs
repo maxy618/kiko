@@ -1,8 +1,8 @@
-use kiko::{agent, client, config, log, memory, plugins, server, session, sysprobe, tui, undo, updater};
+use kiko::{agent, client, config, log, memory, server, session, sysprobe, tui, undo, updater};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use config::{AgentMode, AgentProfile, Config};
+use config::{AgentProfile, AssistantDepth, Config};
 use session::SessionStore;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
@@ -36,7 +36,7 @@ struct Cli {
     #[arg(long)]
     profile: Option<String>,
 
-    /// Override agent depth (auto, fast, normal, deep)
+    /// Override mode (auto, fast, deep, build, architect, persist)
     #[arg(long)]
     mode: Option<String>,
 
@@ -67,10 +67,6 @@ struct Cli {
     /// Run agent in-process instead of using the background kiko daemon
     #[arg(long)]
     local: bool,
-
-    /// Activate autonomous /goal persistent mode on coder tasks
-    #[arg(long)]
-    goal: bool,
 
     /// Optional query text (e.g. `cmd | kiko "explain this"`)
     #[arg(trailing_var_arg = true)]
@@ -233,30 +229,16 @@ async fn main() -> Result<()> {
             allow_shell,
             no_network,
         }) => {
-            let socket_path = match socket.as_deref() {
-                Some("none") | Some("") => None,
-                Some(p) => Some(PathBuf::from(p)),
-                None => Some(server::default_socket_path()),
-            };
-            let sandbox = match sandbox_root {
-                Some(root) if readonly => kiko_protocol::SandboxPolicy::ReadOnly {
-                    root: root.to_string_lossy().to_string(),
-                },
-                Some(root) => kiko_protocol::SandboxPolicy::WorkspaceJail {
-                    root: root.to_string_lossy().to_string(),
-                    allow_shell,
-                    allow_network: !no_network,
-                },
-                None => kiko_protocol::SandboxPolicy::Host,
-            };
-            server::run_server(server::ServerOptions {
-                socket_path,
-                bind_addr: Some(bind),
-                token: token.or_else(|| std::env::var("KIKO_SERVER_TOKEN").ok()),
-                sandbox,
-                idle_timeout_secs: None,
-                write_pid: false,
-            })
+            server::run_server(server::ServerOptions::from_cli_args(
+                socket.as_deref(),
+                Some(bind),
+                token,
+                sandbox_root,
+                readonly,
+                allow_shell,
+                no_network,
+                None,
+            ))
             .await
         }
         Some(Commands::Attach { session_id }) => {
@@ -450,11 +432,11 @@ async fn main() -> Result<()> {
                 cli.no_mascot,
             )?;
 
-            let mut resumed_session = match cli.session.as_deref() {
+            let resumed_session = match cli.session.as_deref() {
                 Some(id) => match SessionStore::load(id)? {
                     Some(s) => {
                         cfg.profile = s.profile;
-                        cfg.set_assistant_depth(s.assistant_depth);
+                        cfg.assistant_depth = s.assistant_depth;
                         cfg.coder_mode = s.coder_mode;
                         Some(s)
                     }
@@ -491,6 +473,7 @@ async fn main() -> Result<()> {
                         profile.short_distro(),
                         cfg.model.clone(),
                         cfg.ui.show_mascot,
+                        cfg.ui.theme,
                         None,
                         Some("update".to_string()),
                     ) {
@@ -555,48 +538,15 @@ async fn main() -> Result<()> {
                                 Err(UiError::Io(e)) => return Err(anyhow::anyhow!(e)),
                             }
                         }
-                        Ok(PromptBarAction::OpenUndo(oy)) => {
-                            bar_origin_y = Some(oy);
-                            let _ = run_undo_cli(&profile, false, false, Some(oy)).await;
-                            continue;
-                        }
-                        Ok(PromptBarAction::OpenSessions(oy)) => {
-                            bar_origin_y = Some(oy);
-                            if let Some(sess) = pick_session_interactive(&profile, &cfg).await {
-                                cfg.profile = sess.profile;
-                                cfg.set_assistant_depth(sess.assistant_depth);
-                                cfg.coder_mode = sess.coder_mode;
-                                if let Some(q) = open_resumed_session_lobby(&profile, &cfg, &sess).await {
-                                    resumed_session = Some(sess);
-                                    break (q, Some(oy));
-                                }
-                            }
-                            continue;
-                        }
-                        Ok(PromptBarAction::OpenPlugins(oy)) => {
-                            bar_origin_y = Some(oy);
-                            show_plugins_interactive(&profile, &cfg).await;
-                            continue;
-                        }
-                        Ok(PromptBarAction::RunUpdate) => {
-                            let _ = updater::run_manual_update().await;
-                            return Ok(());
-                        }
                         Err(UiError::Cancelled) => std::process::exit(130),
                         Err(UiError::Io(e)) => return Err(anyhow::anyhow!(e)),
                     }
                 }
             };
 
-            let final_prompt = if cli.goal && !prompt.trim_start().starts_with("/goal") {
-                format!("/goal {prompt}")
-            } else {
-                prompt
-            };
-
             if cli.local {
                 agent::runner::run_agent(
-                    final_prompt,
+                    prompt,
                     cfg,
                     profile,
                     anchor_origin_y,
@@ -619,7 +569,7 @@ async fn main() -> Result<()> {
                 let resp = c
                     .call(kiko_protocol::ClientMethod::StartSession(
                         kiko_protocol::StartSessionParams {
-                            query: final_prompt,
+                            query: prompt,
                             profile: Some(cfg.profile.display_name().to_string()),
                             depth: Some(cfg.assistant_depth.display_name().to_string()),
                             coder_sub_mode: Some(cfg.coder_mode.display_name().to_string()),
@@ -696,11 +646,11 @@ fn apply_cli_overrides(
         if let Some(cm) = config::CoderSubMode::from_cli_str(&md) {
             cfg.profile = AgentProfile::Coder;
             cfg.coder_mode = cm;
-        } else if let Some(parsed) = AgentMode::from_cli_str(&md) {
-            cfg.set_assistant_depth(parsed.to_depth());
+        } else if let Some(parsed) = AssistantDepth::from_cli_str(&md) {
+            cfg.assistant_depth = parsed;
         } else {
             return Err(anyhow::anyhow!(
-                "Invalid --mode value `{md}`. Use: auto, fast, normal, deep, build, plan, review."
+                "Invalid --mode value `{md}`. Use: auto, fast, deep, build, architect."
             ));
         }
     }
@@ -716,11 +666,9 @@ fn apply_cli_overrides(
     }
     if search {
         cfg.search.enabled = true;
-        cfg.always_search = true;
     }
     if no_search {
         cfg.search.enabled = false;
-        cfg.always_search = false;
     }
     if no_mascot {
         cfg.ui.show_mascot = false;
@@ -737,6 +685,7 @@ async fn open_resumed_session_lobby(
         profile.short_distro(),
         cfg.model.clone(),
         cfg.ui.show_mascot,
+        cfg.ui.theme,
         None,
         if sess.title.trim().is_empty() {
             None
@@ -766,71 +715,6 @@ async fn open_resumed_session_lobby(
     let ans = ui.ask_followup(last_summary, next_tip, false).await.ok().flatten();
     ui.cancel_and_restore();
     ans
-}
-
-async fn pick_session_interactive(
-    profile: &SystemProfile,
-    cfg: &Config,
-) -> Option<session::SavedSession> {
-    let list = SessionStore::list_recent(20);
-    if list.is_empty() {
-        return None;
-    }
-    let mut ui = KikoUi::new_anchored(
-        profile.short_distro(),
-        cfg.model.clone(),
-        cfg.ui.show_mascot,
-        None,
-        Some("sessions".to_string()),
-    )
-    .ok()?;
-    let opts: Vec<PollOption> = list
-        .iter()
-        .map(|s| PollOption {
-            label: format!("{} · {}", s.id, s.display_title().chars().take(42).collect::<String>()),
-            hint: Some(format!(
-                "{} · {} · {} msgs",
-                s.profile.display_name(),
-                SessionStore::format_relative_age(s.updated_at),
-                s.messages.len()
-            )),
-        })
-        .collect();
-    let res = ui.ask_menu_backable("Resume session".to_string(), opts, 0).await.ok().flatten();
-    ui.cancel_and_restore();
-    match res {
-        Some(PollAnswer::Selected(i, _)) => list.into_iter().nth(i),
-        _ => None,
-    }
-}
-
-async fn show_plugins_interactive(profile: &SystemProfile, cfg: &Config) {
-    let reg = plugins::PluginRegistry::new();
-    let Ok(mut ui) = KikoUi::new_anchored(
-        profile.short_distro(),
-        cfg.model.clone(),
-        cfg.ui.show_mascot,
-        None,
-        Some("plugins".to_string()),
-    ) else {
-        return;
-    };
-    let mut opts: Vec<PollOption> = reg
-        .all()
-        .iter()
-        .map(|p| PollOption {
-            label: format!("@{}", p.id),
-            hint: Some(p.description.clone()),
-        })
-        .collect();
-    opts.push(PollOption {
-        label: "Back".to_string(),
-        hint: None,
-    });
-    let _ = ui
-        .ask_menu_backable("Plugins (@) & Workflows (/teamwork, /deep_research, /goal)".to_string(), opts, 0)
-        .await;
-    ui.cancel_and_restore();
 }
 
 fn read_piped_stdin() -> Option<String> {
@@ -896,11 +780,16 @@ async fn run_undo_cli(
         return Ok(());
     }
 
-    let cfg_mascot = Config::load().ok().flatten().map(|c| c.ui.show_mascot).unwrap_or(true);
+    let (cfg_mascot, cfg_theme) = Config::load()
+        .ok()
+        .flatten()
+        .map(|c| (c.ui.show_mascot, c.ui.theme))
+        .unwrap_or((true, config::UiTheme::default()));
     let mut ui = KikoUi::new_anchored(
         profile.short_distro(),
         "undo".to_string(),
         cfg_mascot,
+        cfg_theme,
         anchor_origin_y,
         Some("undo".to_string()),
     )

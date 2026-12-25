@@ -27,19 +27,8 @@ pub fn display_path_tilde(path: &Path) -> String {
     raw
 }
 
-/// Howard Hinnant's civil-from-days algorithm: pure-Rust UTC timestamp with zero extra deps.
-/// Returns `(file_stamp "YYYY-MM-DD_HHMMSS", iso_stamp "YYYY-MM-DDTHH:MM:SSZ")`.
-pub fn format_utc_timestamp(now: SystemTime) -> (String, String) {
-    let secs = now
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let sod = secs % 86_400;
-    let hour = sod / 3600;
-    let min = (sod % 3600) / 60;
-    let sec = sod % 60;
-
+/// Howard Hinnant civil-from-days algorithm returning `(year, month, day)`.
+pub fn civil_from_days(days: i64) -> (i64, u64, u64) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -50,13 +39,47 @@ pub fn format_utc_timestamp(now: SystemTime) -> (String, String) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn format_relative_age(ts: u64) -> String {
+    let diff = now_unix_secs().saturating_sub(ts);
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
+/// Returns `(file_stamp "YYYYMMDD_HHMMSS", iso_stamp "YYYY-MM-DDTHH:MM:SSZ")`.
+pub fn format_utc_timestamp(now: SystemTime) -> (String, String) {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (year, m, d) = civil_from_days((secs / 86_400) as i64);
+    let sod = secs % 86_400;
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
 
     let file_stamp = format!("{year:04}{m:02}{d:02}_{hour:02}{min:02}{sec:02}");
     let iso_stamp = format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z");
     (file_stamp, iso_stamp)
 }
 
-fn short_hms(now: SystemTime) -> String {
+pub fn short_hms(now: SystemTime) -> String {
     let secs = now
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -134,7 +157,6 @@ pub fn prune_logs(dir: &Path) {
 pub struct SessionLog {
     path: PathBuf,
     display_path: String,
-    lines: Vec<String>,
     executed_commands: Vec<(String, i32)>,
 }
 
@@ -153,7 +175,6 @@ impl SessionLog {
         let mut log = Self {
             path,
             display_path,
-            lines: Vec::new(),
             executed_commands: Vec::new(),
         };
         log.append(&format!("=== kiko session {iso_stamp} ==="));
@@ -164,7 +185,6 @@ impl SessionLog {
     }
 
     fn append(&mut self, line: &str) {
-        self.lines.push(line.to_string());
         if let Ok(mut file) = OpenOptions::new()
             .create(true)
             .append(true)

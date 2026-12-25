@@ -84,9 +84,6 @@ impl LocalTuiSink {
 }
 
 impl SessionSink for LocalTuiSink {
-    fn show_mascot(&self) -> bool {
-        self.ui.show_mascot
-    }
     fn step_count(&self) -> usize {
         self.ui.steps.len()
     }
@@ -193,9 +190,6 @@ impl SessionSink for LocalTuiSink {
         if self.ui.steps.last().is_some_and(|s| s.label == label) {
             self.ui.steps.pop();
         }
-    }
-    fn pop_last_step(&mut self) {
-        self.ui.steps.pop();
     }
     fn push_note(&mut self, kind: StepKind, status: StepStatus, label: impl Into<String>) {
         self.ui.push_note(map_kind(kind), map_status(status), label);
@@ -366,9 +360,6 @@ impl SessionSink for LocalTuiSink {
             cancelled: data.cancelled,
             done_steps: data.done_steps,
         });
-    }
-    fn finish_cancelled(&mut self) {
-        self.ui.finish_cancelled();
     }
     fn cancel_and_restore(&mut self) {
         self.ui.cancel_and_restore();

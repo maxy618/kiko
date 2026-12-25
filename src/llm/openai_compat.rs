@@ -1,79 +1,71 @@
 use super::{
     format_http_error, is_cache_control_rejected, is_reasoning_param_rejected, send_with_backoff,
-    LlmResponse, Message, Role, ToolCall, ToolDef,
+    ChatRequest, LlmResponse, Message, Role, ToolCall, ToolDef, HTTP_REFERER, X_TITLE,
 };
-use crate::config::{Config, ProviderKind, ReasoningEffort};
+use crate::config::{ProviderKind, ReasoningEffort};
 use anyhow::{anyhow, Context, Result};
-use reqwest::Client;
 use serde_json::{json, Value};
 
-#[allow(clippy::too_many_arguments)]
-pub async fn call_with_options(
-    http: &Client,
-    config: &Config,
-    api_key: Option<&str>,
-    system_prompt: &str,
-    messages: &[Message],
-    tools: &[ToolDef],
-    max_tokens_override: Option<u32>,
-    effort: ReasoningEffort,
-) -> Result<LlmResponse> {
-    let base = config.effective_base_url();
+pub(crate) async fn call_with_options(req: ChatRequest<'_>) -> Result<LlmResponse> {
+    let base = req.config.effective_base_url();
     let url = format!("{base}/chat/completions");
 
-    let mut model = config.model.clone();
-    if config.provider == ProviderKind::OpenRouter
-        && config.search.use_provider_native_search
+    let mut model = req.config.model.clone();
+    if req.config.provider == ProviderKind::OpenRouter
+        && req.config.search.use_provider_native_search
         && !model.ends_with(":online")
     {
         model.push_str(":online");
     }
 
-    let max_tokens = max_tokens_override.unwrap_or(2048);
-    let enable_cache = should_enable_cache_control(config.provider, &model);
-    let mut payload = build_payload_cached(&model, system_prompt, messages, tools, max_tokens, enable_cache);
-    apply_reasoning_effort(&mut payload, config.provider, effort);
-    let provider_name = config.provider.preset().display_name;
+    let max_tokens = req.max_tokens_override.unwrap_or(2048);
+    let enable_cache = should_enable_cache_control(req.config.provider, &model);
+    let mut payload =
+        build_payload_cached(&model, req.system_prompt, req.messages, req.tools, max_tokens, enable_cache);
+    apply_reasoning_effort(&mut payload, req.config.provider, req.effort);
+    let provider_name = req.config.provider.preset().display_name;
 
-    let send_once = |body: &Value| {
-        let http = http.clone();
-        let url = url.clone();
-        let body = body.clone();
-        let api_key = api_key.map(str::to_string);
-        let is_openrouter = config.provider == ProviderKind::OpenRouter;
-        async move {
-            send_with_backoff(provider_name, &url, || {
-                let mut req = http.post(&url).json(&body);
-                if let Some(ref key) = api_key {
-                    if !key.trim().is_empty() {
-                        req = req.bearer_auth(key.trim());
-                    }
+    async fn send_once(
+        provider_name: &str,
+        http: &reqwest::Client,
+        url: &str,
+        api_key: Option<&str>,
+        is_openrouter: bool,
+        body: &Value,
+    ) -> Result<(reqwest::StatusCode, String)> {
+        send_with_backoff(provider_name, url, || {
+            let mut r = http.post(url).json(body);
+            if let Some(key) = api_key {
+                if !key.trim().is_empty() {
+                    r = r.bearer_auth(key.trim());
                 }
-                if is_openrouter {
-                    req = req
-                        .header("HTTP-Referer", "https://github.com/maxy618/kiko")
-                        .header("X-Title", "kiko");
-                }
-                req
-            })
-            .await
-        }
-    };
-
-    let (mut status, mut body) = send_once(&payload).await?;
-
-    if enable_cache && is_cache_control_rejected(status, &body) {
-        payload = build_payload_cached(&model, system_prompt, messages, tools, max_tokens, false);
-        apply_reasoning_effort(&mut payload, config.provider, effort);
-        (status, body) = send_once(&payload).await?;
+            }
+            if is_openrouter {
+                r = r
+                    .header("HTTP-Referer", HTTP_REFERER)
+                    .header("X-Title", X_TITLE);
+            }
+            r
+        })
+        .await
     }
 
-    if effort != ReasoningEffort::Default && is_reasoning_param_rejected(status, &body) {
+    let is_openrouter = req.config.provider == ProviderKind::OpenRouter;
+    let (mut status, mut body) = send_once(provider_name, req.http, &url, req.api_key, is_openrouter, &payload).await?;
+
+    if enable_cache && is_cache_control_rejected(status, &body) {
+        payload =
+            build_payload_cached(&model, req.system_prompt, req.messages, req.tools, max_tokens, false);
+        apply_reasoning_effort(&mut payload, req.config.provider, req.effort);
+        (status, body) = send_once(provider_name, req.http, &url, req.api_key, is_openrouter, &payload).await?;
+    }
+
+    if req.effort != ReasoningEffort::Default && is_reasoning_param_rejected(status, &body) {
         if let Some(obj) = payload.as_object_mut() {
             obj.remove("reasoning");
             obj.remove("reasoning_effort");
         }
-        (status, body) = send_once(&payload).await?;
+        (status, body) = send_once(provider_name, req.http, &url, req.api_key, is_openrouter, &payload).await?;
     }
 
     if !status.is_success() {
@@ -284,17 +276,11 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
         }
     }
 
-    let finish_reason = choice
-        .get("finish_reason")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
     Ok(LlmResponse {
         text,
         reasoning,
         tool_calls,
         thinking_signature: None,
-        finish_reason,
     })
 }
 
@@ -312,20 +298,20 @@ fn extract_reasoning(message: &Value) -> Option<String> {
         }
     }
     if let Some(details) = message.get("reasoning_details").and_then(|v| v.as_array()) {
-        for item in details {
-            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
+        let parts: Vec<&str> = details
+            .iter()
+            .filter_map(|item| item.get("text").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
         }
     }
     None
 }
 
-/// Resiliently parses tool arguments across providers:
-/// handles plain objects, raw JSON strings, fenced ```json``` blocks, and double-encoded JSON.
+/// Parses tool arguments from objects, JSON strings, fenced blocks, or double-encoded JSON.
 fn parse_tool_arguments(mut raw: Value) -> Value {
     for _ in 0..2 {
         match raw {
@@ -455,8 +441,10 @@ mod tests {
     }
 
     #[test]
-    fn enables_openrouter_anthropic_prompt_cache_only() {
+    fn enables_openrouter_prompt_cache_for_supported_prefixes() {
         assert!(should_enable_cache_control(ProviderKind::OpenRouter, "anthropic/claude-sonnet-4"));
+        assert!(should_enable_cache_control(ProviderKind::OpenRouter, "google/gemini-2.5-pro"));
+        assert!(should_enable_cache_control(ProviderKind::OpenRouter, "openai/gpt-4.1"));
         assert!(!should_enable_cache_control(ProviderKind::OpenRouter, "nvidia/nemotron-3.5-super-vl:free"));
         assert!(!should_enable_cache_control(ProviderKind::OpenAi, "gpt-4.1"));
 
@@ -504,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_tool_args_fallback_to_empty_object() {
+    fn malformed_tool_args_return_parse_error_marker() {
         let bad = json!({
             "choices": [{
                 "message": {
@@ -519,6 +507,6 @@ mod tests {
         });
         let parsed = parse_response(&bad).unwrap();
         assert_eq!(parsed.tool_calls.len(), 1);
-        assert!(parsed.tool_calls[0].arguments.is_object());
+        assert!(parsed.tool_calls[0].arguments.get("__parse_error").is_some());
     }
 }

@@ -1,6 +1,14 @@
 use crate::llm::{Message, Role};
 use std::collections::{HashSet, VecDeque};
 
+fn cap_line(line: &str, max_chars: usize) -> String {
+    if line.chars().count() <= max_chars {
+        line.to_string()
+    } else {
+        format!("{}…", line.chars().take(max_chars.saturating_sub(1)).collect::<String>())
+    }
+}
+
 const MAX_STORE_ENTRIES: usize = 32;
 const MAX_STORE_BYTES: usize = 2_000_000;
 
@@ -10,7 +18,6 @@ pub struct StoredOutput {
     pub source: String,
     pub content: String,
     pub line_count: usize,
-    #[allow(dead_code)]
     pub char_count: usize,
 }
 
@@ -89,7 +96,7 @@ impl OutputStore {
                 "[{normalized} stats] source={} lines={} chars={} bytes={bytes}",
                 entry.source,
                 lines.len(),
-                entry.content.chars().count()
+                entry.char_count
             ));
         }
         if let Some(pat) = q.strip_prefix("regex:").or_else(|| q.strip_prefix("REGEX:")) {
@@ -312,26 +319,6 @@ pub fn trim_and_store_web(
     let handle = store.store(source, raw.to_string());
     let trimmed = trim_web_text(raw, query_context, max_chars.saturating_sub(110));
     format!("{trimmed}\n[full page in {handle} ({orig_chars} chars) — call query_output(id=\"{handle}\", query=\"...\")]")
-}
-
-/// Threshold-based compaction: leaves conversation prefix byte-identical until total chars
-/// exceed `total_char_threshold`, keeping provider KV prompt caches warm across normal turns.
-#[allow(dead_code)]
-pub fn compact_old_tool_messages_if_needed(
-    messages: &mut [Message],
-    total_char_threshold: usize,
-    keep_recent: usize,
-    old_max_chars: usize,
-) -> bool {
-    let total_chars: usize = messages
-        .iter()
-        .map(|m| m.content.chars().count() + m.tool_calls.len() * 120)
-        .sum();
-    if total_chars <= total_char_threshold {
-        return false;
-    }
-    compact_old_tool_messages(messages, keep_recent, old_max_chars);
-    true
 }
 
 const STOPWORDS: &[&str] = &[
@@ -626,7 +613,7 @@ pub fn compact_old_tool_messages(
                 .content
                 .lines()
                 .rev()
-                .find(|l| l.contains("[full output in #") || l.contains("[full dossier in #"))
+                .find(|l| l.contains("[full ") && l.contains(" in #"))
                 .map(|l| format!("\n{l}"))
                 .unwrap_or_default();
             let suffix = format!("\n...[earlier output compacted]{handle_line}");
@@ -637,27 +624,48 @@ pub fn compact_old_tool_messages(
     }
 }
 
-/// Scales context compaction threshold dynamically from the model's real context window.
-/// Condenses older tool outputs into structured checkpoints when over budget while keeping
-/// the last 6 messages and `#N` output handles intact.
+/// Structured state preserved verbatim across automatic context compaction.
+#[derive(Debug, Default)]
+pub struct CompactionContext<'a> {
+    pub goal: &'a str,
+    pub pinned_rules: Option<&'a str>,
+    pub active_todos: &'a [String],
+    pub changes: &'a [String],
+    pub context_window_tokens: usize,
+}
+
+/// Two-stage context compaction scaled from the model's context window:
+/// - Stage 1 (>55%): observation masking on old tool results (preserves `#N` handles).
+/// - Stage 2 (>72%): structured state checkpoint pinning core rules, todos, and modified files
+///   while keeping recent `Assistant(tool_calls)` / `Role::Tool` pairs intact.
 pub fn compact_messages_if_needed(
     messages: &mut Vec<Message>,
-    goal: &str,
-    changes: &[String],
-    context_window_tokens: usize,
+    ctx: &CompactionContext<'_>,
 ) -> bool {
-    let budget_chars = (context_window_tokens.clamp(8_000, 1_000_000) * 4) / 2; // ~50% of window for history
-    let total_chars: usize = messages.iter().map(|m| m.content.len()).sum();
-    if total_chars <= budget_chars {
+    let window_chars = ctx.context_window_tokens.clamp(8_000, 1_000_000) * 4;
+    let stage1_threshold = (window_chars * 55) / 100;
+    let stage2_threshold = (window_chars * 72) / 100;
+    let total_chars: usize = messages.iter().map(|m| m.content.len() + m.tool_calls.len() * 80).sum();
+    if total_chars <= stage1_threshold {
         return false;
     }
+
     compact_old_tool_messages(messages, 6, 480);
-    let after_tool_chars: usize = messages.iter().map(|m| m.content.len()).sum();
-    if after_tool_chars <= budget_chars || messages.len() <= 10 {
-        return after_tool_chars < total_chars;
+    let after_stage1: usize = messages.iter().map(|m| m.content.len() + m.tool_calls.len() * 80).sum();
+    if after_stage1 <= stage2_threshold || messages.len() <= 10 {
+        return after_stage1 < total_chars;
     }
+
     let keep_tail = 6usize;
-    let cut = messages.len().saturating_sub(keep_tail);
+    let mut cut = messages.len().saturating_sub(keep_tail);
+    // Never split an Assistant(tool_calls) message from its Role::Tool results.
+    while cut > 1 && messages[cut].role == Role::Tool {
+        cut -= 1;
+    }
+    if cut <= 2 {
+        return after_stage1 < total_chars;
+    }
+
     let middle = &messages[1..cut];
     let mut notes = Vec::new();
     for m in middle {
@@ -665,26 +673,158 @@ pub fn compact_messages_if_needed(
             let names: Vec<&str> = m.tool_calls.iter().map(|t| t.name.as_str()).collect();
             notes.push(format!("called: {}", names.join(", ")));
         } else if m.role == Role::User && !m.content.trim().is_empty() {
-            notes.push(format!("user: {}", cap_line(m.content.trim(), 100)));
+            notes.push(format!(
+                "user: {}",
+                crate::agent::format::fit_single_line_plain(m.content.trim(), 100)
+            ));
         }
     }
-    notes.truncate(12);
-    let ch_txt = if changes.is_empty() {
+    if notes.len() > 12 {
+        let drop_n = notes.len() - 12;
+        notes.drain(0..drop_n);
+    }
+
+    let mut sections = vec![format!(
+        "[Context Checkpoint]\nObjective: {}",
+        crate::agent::format::fit_single_line_plain(ctx.goal, 200)
+    )];
+    if let Some(rules) = ctx.pinned_rules.filter(|s| !s.trim().is_empty()) {
+        sections.push(format!("Pinned Rules (keep verbatim):\n{rules}"));
+    }
+    if !ctx.active_todos.is_empty() {
+        sections.push(format!("Active Todo:\n{}", ctx.active_todos.join("\n")));
+    }
+    let ch_txt = if ctx.changes.is_empty() {
         "none".to_string()
     } else {
-        changes.join(", ")
+        ctx.changes.join(", ")
     };
-    let summary = format!(
-        "[Compacted Context Checkpoint]\nGoal: {}\nChanges so far: {ch_txt}\nEarlier steps:\n- {}",
-        cap_line(goal, 180),
-        notes.join("\n- ")
-    );
-    let mut next = Vec::with_capacity(keep_tail + 2);
+    sections.push(format!("Files Modified: {ch_txt}"));
+    if !notes.is_empty() {
+        sections.push(format!("Earlier Steps:\n- {}", notes.join("\n- ")));
+    }
+
+    let mut next = Vec::with_capacity(messages.len() - cut + 2);
     next.push(messages[0].clone());
-    next.push(Message::assistant(summary, Vec::new()));
+    next.push(Message::assistant(sections.join("\n\n"), Vec::new()));
     next.extend(messages[cut..].iter().cloned());
     *messages = next;
     true
+}
+
+fn canonicalize_json(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let items: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonicalize_json(&map[k])))
+                .collect();
+            format!("{{{}}}", items.join(","))
+        }
+        serde_json::Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(canonicalize_json).collect();
+            format!("[{}]", items.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn is_dcp_dedupable_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "list_dir" | "glob_files" | "grep_search" | "check_system" | "web_search" | "fetch_url" | "memory_read"
+    )
+}
+
+fn is_dcp_protected_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "update_todo" | "memory_write" | "finish" | "ask_user" | "swarm" | "connect_mcp"
+    )
+}
+
+/// Optional non-destructive Dynamic Context Pruning view built at request time.
+/// Never mutates stored session history:
+/// 1. Deduplicates identical read-only tool calls (keeps newest output only).
+/// 2. Purges bulky payloads from errored tool results older than 4 turns.
+pub fn apply_dcp_view(messages: &[Message]) -> Vec<Message> {
+    let mut out = messages.to_vec();
+    let mut call_sig_by_id: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut last_idx_by_sig: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for (idx, m) in out.iter().enumerate() {
+        if m.role == Role::Assistant {
+            for tc in &m.tool_calls {
+                if is_dcp_dedupable_tool(&tc.name) {
+                    let sig = format!("{}:{}", tc.name, canonicalize_json(&tc.arguments));
+                    call_sig_by_id.insert(tc.id.clone(), (tc.name.clone(), sig));
+                }
+            }
+        } else if m.role == Role::Tool {
+            if let Some(tid) = &m.tool_call_id {
+                if let Some((_name, sig)) = call_sig_by_id.get(tid) {
+                    last_idx_by_sig.insert(sig.clone(), idx);
+                }
+            }
+        }
+    }
+
+    let tool_positions: Vec<usize> = out
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m.role == Role::Tool).then_some(i))
+        .collect();
+    let stale_cutoff = tool_positions.len().saturating_sub(4);
+
+    for (pos_rank, &idx) in tool_positions.iter().enumerate() {
+        let name = out[idx].tool_name.clone().unwrap_or_default();
+        if is_dcp_protected_tool(&name) {
+            continue;
+        }
+        // Strategy 1: deduplicate identical idempotent tool calls.
+        if let Some(tid) = out[idx].tool_call_id.clone() {
+            if let Some((tname, sig)) = call_sig_by_id.get(&tid) {
+                if let Some(&latest_idx) = last_idx_by_sig.get(sig) {
+                    if idx < latest_idx && out[idx].content.len() > 80 {
+                        out[idx].content = format!(
+                            "[DCP: duplicate {tname} output pruned; see newer call result]"
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+        // Strategy 2: purge bulky stdout/tracebacks from old errored tool results.
+        if pos_rank < stale_cutoff && out[idx].content.chars().count() > 360 {
+            let txt = &out[idx].content;
+            let is_err = txt.starts_with("Error:")
+                || txt.contains("exit_code: ") && !txt.contains("exit_code: 0\n")
+                || txt.contains("FAILED")
+                || txt.contains("error[E");
+            if is_err {
+                let handle_line = txt
+                    .lines()
+                    .rev()
+                    .find(|l| l.contains("[full ") && l.contains(" in #"))
+                    .map(|l| format!("\n{l}"))
+                    .unwrap_or_default();
+                let summary: Vec<&str> = txt
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(2)
+                    .collect();
+                out[idx].content = format!(
+                    "[DCP: stale error payload pruned]\n{}{handle_line}",
+                    summary.join("\n")
+                );
+            }
+        }
+    }
+    out
 }
 
 fn split_chunks(text: &str, target: usize) -> Vec<String> {
@@ -708,16 +848,6 @@ fn split_chunks(text: &str, target: usize) -> Vec<String> {
         chunks.push(cur);
     }
     chunks
-}
-
-fn cap_line(line: &str, max_chars: usize) -> String {
-    if line.chars().count() <= max_chars {
-        line.to_string()
-    } else {
-        let mut s: String = line.chars().take(max_chars.saturating_sub(1)).collect();
-        s.push('…');
-        s
-    }
 }
 
 #[cfg(test)]
@@ -782,16 +912,32 @@ mod tests {
 
     #[test]
     fn threshold_compaction_preserves_prefix_until_limit() {
-        let big = "x".repeat(800);
-        let mut msgs = vec![
-            Message::user("hi"),
-            Message::tool_result("c1", "check_system", big.clone()),
-            Message::tool_result("c2", "check_system", big.clone()),
-            Message::tool_result("c3", "check_system", big.clone()),
-        ];
-        assert!(!compact_old_tool_messages_if_needed(&mut msgs, 10_000, 2, 450));
-        assert_eq!(msgs[1].content.len(), 800);
-        assert!(compact_old_tool_messages_if_needed(&mut msgs, 2_000, 2, 450));
+        let big = "x".repeat(3_500);
+        let mut msgs = vec![Message::user("hi")];
+        for i in 0..8 {
+            msgs.push(Message::tool_result(format!("c{i}"), "check_system", big.clone()));
+        }
+        assert!(!compact_messages_if_needed(
+            &mut msgs,
+            &CompactionContext {
+                goal: "test",
+                pinned_rules: None,
+                active_todos: &[],
+                changes: &[],
+                context_window_tokens: 40_000,
+            },
+        ));
+        assert_eq!(msgs[1].content.len(), 3_500);
+        assert!(compact_messages_if_needed(
+            &mut msgs,
+            &CompactionContext {
+                goal: "test",
+                pinned_rules: None,
+                active_todos: &[],
+                changes: &[],
+                context_window_tokens: 8_000,
+            },
+        ));
         assert!(msgs[1].content.contains("[earlier output compacted]"));
     }
 
@@ -853,15 +999,75 @@ mod tests {
     }
 
     #[test]
-    fn compact_old_tool_messages_keeps_recent_turns_intact() {
+    fn compact_old_tool_messages_keeps_recent_turns_and_pairs_intact() {
         let mut msgs = vec![Message::user("start")];
         for i in 0..8 {
             msgs.push(Message::tool_result(format!("c{i}"), "check_system", "z".repeat(700)));
         }
-        assert!(compact_old_tool_messages_if_needed(&mut msgs, 2000, 2, 200));
-        // Last 2 tool results stay full length!
+        compact_old_tool_messages(&mut msgs, 2, 200);
         assert_eq!(msgs[msgs.len() - 1].content.len(), 700);
         assert_eq!(msgs[msgs.len() - 2].content.len(), 700);
         assert!(msgs[1].content.contains("[earlier output compacted]"));
+
+        // Build a large history triggering Stage 2 structured checkpoint even after Stage 1 masking.
+        let mut big = vec![Message::user("fix audio")];
+        for i in 0..48 {
+            big.push(Message::assistant(
+                "",
+                vec![crate::llm::ToolCall {
+                    id: format!("t{i}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": format!("src/f{i}.rs")}),
+                    thought_signature: None,
+                }],
+            ));
+            big.push(Message::tool_result(format!("t{i}"), "read_file", "x".repeat(2500)));
+        }
+        let ctx = CompactionContext {
+            goal: "fix audio",
+            pinned_rules: Some("- [packages] Always prefer Flatpak user installs"),
+            active_todos: &["● 1. Inspect pipewire".to_string()],
+            changes: &["edited src/audio.rs".to_string()],
+            context_window_tokens: 8_000,
+        };
+        assert!(compact_messages_if_needed(&mut big, &ctx));
+        assert!(big[1].content.contains("Pinned Rules"));
+        assert!(big[1].content.contains("Flatpak user installs"));
+        assert!(big[1].content.contains("Inspect pipewire"));
+        assert_ne!(big[2].role, Role::Tool);
+    }
+
+    #[test]
+    fn dcp_deduplicates_reads_and_purges_stale_errors_without_mutating_source() {
+        let make_tc = |id: &str, name: &str, args: serde_json::Value| crate::llm::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args,
+            thought_signature: None,
+        };
+        let msgs = vec![
+            Message::user("debug"),
+            Message::assistant("", vec![make_tc("1", "read_file", serde_json::json!({"b": 2, "a": 1}))]),
+            Message::tool_result("1", "read_file", "old content ".repeat(20)),
+            Message::assistant("", vec![make_tc("2", "check_system", serde_json::json!({"command": "cargo test"}))]),
+            Message::tool_result("2", "check_system", format!("Error: boom\n{}\n[full output in #1]", "trace\n".repeat(120))),
+            Message::assistant("", vec![make_tc("3", "update_todo", serde_json::json!({"items": []}))]),
+            Message::tool_result("3", "update_todo", "Error: keep protected ".repeat(30)),
+            Message::assistant("", vec![make_tc("4", "read_file", serde_json::json!({"a": 1, "b": 2}))]),
+            Message::tool_result("4", "read_file", "latest content ".repeat(20)),
+            Message::assistant("", vec![make_tc("5", "check_system", serde_json::json!({"command": "a"}))]),
+            Message::tool_result("5", "check_system", "ok"),
+            Message::assistant("", vec![make_tc("6", "check_system", serde_json::json!({"command": "b"}))]),
+            Message::tool_result("6", "check_system", "ok"),
+            Message::assistant("", vec![make_tc("7", "check_system", serde_json::json!({"command": "c"}))]),
+            Message::tool_result("7", "check_system", "ok"),
+        ];
+        let view = apply_dcp_view(&msgs);
+        assert!(view[2].content.contains("[DCP: duplicate read_file"));
+        assert!(msgs[2].content.contains("old content"));
+        assert!(view[4].content.contains("[DCP: stale error payload pruned]"));
+        assert!(view[4].content.contains("[full output in #1]"));
+        assert!(view[6].content.contains("keep protected"));
+        assert!(view[8].content.contains("latest content"));
     }
 }

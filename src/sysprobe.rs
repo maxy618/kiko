@@ -175,9 +175,7 @@ impl SystemProfile {
             .filter(|pm| USER_INSTALL_BACKENDS.contains(&pm.as_str()))
             .cloned()
             .collect();
-        if !backends.iter().any(|b| b.eq_ignore_ascii_case("appimage")) {
-            backends.push("AppImage".to_string());
-        }
+        backends.push("AppImage".to_string());
         backends
     }
 
@@ -204,7 +202,7 @@ impl SystemProfile {
             "Distro: {} (id={}, version={}, like={})\n\
              Kernel: {} ({})\n\
              CPU: {} ({} cores)\n\
-             RAM: {:.1} GB total ({:.1} GB available)\n\
+             RAM: {:.1} GiB total ({:.1} GiB available)\n\
              GPU: {}\n\
              Desktop: {} ({})\n\
              Shell: {}\n\
@@ -239,7 +237,7 @@ impl SystemProfile {
         )
     }
 
-    /// Crisp formatted view for `kiko info`.
+    /// Formatted view for `kiko info`.
     pub fn pretty_summary(&self) -> String {
         let gpus = if self.gpus.is_empty() {
             "none detected".to_string()
@@ -329,8 +327,8 @@ fn bytes_to_gb(bytes: u64) -> f64 {
 fn probe_cpu_brand() -> String {
     if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
         for line in cpuinfo.lines() {
-            if let Some((_, val)) = line.split_once(':') {
-                let key = line.split(':').next().unwrap_or("").trim();
+            if let Some((raw_key, val)) = line.split_once(':') {
+                let key = raw_key.trim();
                 if key == "model name" || key == "Hardware" || key == "Processor" {
                     let brand = val.trim();
                     if !brand.is_empty() {

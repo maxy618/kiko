@@ -20,8 +20,6 @@ pub enum PluginScope {
 pub struct PluginDef {
     pub id: String,
     pub aliases: Vec<String>,
-    #[allow(dead_code)]
-    pub name: String,
     pub description: String,
     pub scope: PluginScope,
     pub instructions: String,
@@ -33,8 +31,6 @@ struct UserPluginManifest {
     id: String,
     #[serde(default)]
     aliases: Vec<String>,
-    #[serde(default)]
-    name: String,
     #[serde(default)]
     description: String,
     #[serde(default = "default_scope_all")]
@@ -52,8 +48,8 @@ pub struct ParsedInputDirectives {
     pub cleaned_prompt: String,
     pub activate_plugins: Vec<String>,
     pub activate_swarm: bool,
-    pub activate_deep_research: bool,
-    pub activate_persistent_goal: bool,
+    pub activate_research: bool,
+    pub activate_remember: bool,
     pub force_search: bool,
 }
 
@@ -104,7 +100,6 @@ impl PluginRegistry {
             self.plugins.push(PluginDef {
                 id: m.id.to_lowercase(),
                 aliases: m.aliases.into_iter().map(|a| a.to_lowercase()).collect(),
-                name: if m.name.is_empty() { m.id.clone() } else { m.name },
                 description: m.description,
                 scope: m.scope,
                 instructions,
@@ -145,7 +140,7 @@ impl PluginRegistry {
             .find(|p| p.id == key || p.aliases.iter().any(|a| a == &key))
     }
 
-    /// Tiny ~50-token catalog injected into the static system prompt.
+    /// Compact catalog injected into the static system prompt.
     pub fn compact_catalog_for_profile(&self, profile: AgentProfile) -> String {
         let names: Vec<String> = self
             .for_profile(profile)
@@ -153,69 +148,55 @@ impl PluginRegistry {
             .map(|p| format!("@{}", p.id))
             .collect();
         format!(
-            "Lazy plugins (load on demand via `load_plugin(name)`): {} | Workflows: /teamwork, /deep_research, /goal",
+            "Lazy plugins (@): {} | Commands: /swarm, /research, /remember",
             names.join(" ")
         )
     }
 
-    /// Parses strict `/` workflow commands and `@` lazy-loaded plugins from user input.
-    /// Gracefully maps `@swarm`/`@roy`/`@teamwork`/`@deep_research` aliases as well.
+    /// Parses `/` workflow commands and `@` lazy-loaded plugins from user input.
     pub fn parse_directives(&self, input: &str) -> ParsedInputDirectives {
         let mut out = ParsedInputDirectives::default();
         let mut seen = HashSet::new();
         let mut kept_words = Vec::new();
 
-        for (i, tok) in input.split_whitespace().enumerate() {
+        for tok in input.split_whitespace() {
             let lower = tok.to_lowercase();
             let clean = lower.trim_end_matches([',', '.', ';', ':']);
             if let Some(cmd) = clean.strip_prefix('/') {
-                match cmd {
-                    "teamwork" | "swarm" | "roy" => {
-                        out.activate_swarm = true;
-                        if seen.insert("swarm".to_string()) {
-                            out.activate_plugins.push("swarm".to_string());
-                        }
-                        continue;
+                if cmd == "remember" {
+                    out.activate_remember = true;
+                    continue;
+                }
+                if cmd == "swarm" {
+                    out.activate_swarm = true;
+                    if seen.insert("swarm".to_string()) {
+                        out.activate_plugins.push("swarm".to_string());
                     }
-                    "deep_research" | "deep-research" | "research" => {
-                        out.activate_deep_research = true;
-                        if seen.insert("deep_research".to_string()) {
-                            out.activate_plugins.push("deep_research".to_string());
-                        }
-                        continue;
+                    continue;
+                }
+                if cmd == "research" {
+                    out.activate_research = true;
+                    if seen.insert("research".to_string()) {
+                        out.activate_plugins.push("research".to_string());
                     }
-                    "goal" if i == 0 => {
-                        out.activate_persistent_goal = true;
-                        continue;
-                    }
-                    _ => {}
+                    continue;
                 }
             }
             if let Some(raw_tag) = clean.strip_prefix('@') {
                 if !raw_tag.is_empty() && raw_tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
                     if let Some(p) = self.find(raw_tag) {
-                        match p.id.as_str() {
-                            "search" => out.force_search = true,
-                            "swarm" => out.activate_swarm = true,
-                            "deep_research" => out.activate_deep_research = true,
-                            _ => {}
+                        if p.id == "search" {
+                            out.force_search = true;
+                        }
+                        if matches!(p.id.as_str(), "swarm" | "research") {
+                            if p.id == "swarm" {
+                                out.activate_swarm = true;
+                            } else {
+                                out.activate_research = true;
+                            }
                         }
                         if seen.insert(p.id.clone()) {
                             out.activate_plugins.push(p.id.clone());
-                        }
-                        continue;
-                    }
-                    if matches!(raw_tag, "swarm" | "roy" | "teamwork") {
-                        out.activate_swarm = true;
-                        if seen.insert("swarm".to_string()) {
-                            out.activate_plugins.push("swarm".to_string());
-                        }
-                        continue;
-                    }
-                    if matches!(raw_tag, "deep_research" | "deep-research" | "research") {
-                        out.activate_deep_research = true;
-                        if seen.insert("deep_research".to_string()) {
-                            out.activate_plugins.push("deep_research".to_string());
                         }
                         continue;
                     }
@@ -333,35 +314,31 @@ fn builtin_plugins() -> Vec<PluginDef> {
         PluginDef {
             id: "search".into(),
             aliases: vec!["web".into()],
-            name: "Recursive Web Search".into(),
             description: "Force deep recursive multi-engine + Context7 search for this request.".into(),
             scope: PluginScope::All,
-            instructions: "Force aggressive recursive `web_search` (and `/deep_research` if thin) across web, Context7, GitHub, StackExchange, and ArchWiki before answering.".into(),
+            instructions: "Force aggressive recursive `web_search` (and `research` if thin) across web, Context7, GitHub, StackExchange, and ArchWiki before answering.".into(),
             tools: Vec::new(),
         },
         PluginDef {
             id: "swarm".into(),
-            aliases: vec!["roy".into(), "teamwork".into()],
-            name: "Swarm / Teamwork".into(),
+            aliases: Vec::new(),
             description: "Coordinator + parallel named workers on a shared @mention board with git worktrees.".into(),
             scope: PluginScope::All,
-            instructions: "## Workflow: /teamwork (Swarm)\nUse `swarm(action=\"title\", title=..., goal=...)`, spawn focused named workers via `swarm(action=\"add\", name=..., workspace=\"share|branch|inherit\", brief=...)`, coordinate via `post_board(\"@worker ...\")`, and press `Ctrl+B` in the TUI to watch the live board. Kill workers once their work is landed.".into(),
+            instructions: "## Workflow: /swarm\nUse `swarm(action=\"title\", title=..., goal=...)`, spawn focused named workers via `swarm(action=\"add\", name=..., workspace=\"share|branch|inherit\", brief=...)`, coordinate via `post_board(\"@worker ...\")`, and press `Ctrl+B` in the TUI to watch the live board. Kill workers once their work is landed.".into(),
             tools: swarm_tool_defs(),
         },
         PluginDef {
-            id: "deep_research".into(),
-            aliases: vec!["research".into()],
-            name: "Deep Research".into(),
+            id: "research".into(),
+            aliases: Vec::new(),
             description: "Multi-round recursive investigation across the web, Context7, and local files/logs.".into(),
             scope: PluginScope::All,
-            instructions: "## Workflow: /deep_research\nRun `deep_research(topic=..., depth=3, scope=\"auto|web|local|both\", background=true)` to investigate both web sources (Context7, GitHub, StackExchange, ArchWiki) and local files/configs/logs recursively.".into(),
+            instructions: "## Workflow: /research\nCall `research(topic=..., questions=[...], depth=3, scope=\"auto|web|local|both\", background=true)` with full context and specific sub-questions to investigate both web sources (Context7, GitHub, StackExchange, ArchWiki) and local files/configs/logs thoroughly.".into(),
             tools: Vec::new(),
         },
         PluginDef {
             id: "playtest".into(),
             aliases: vec!["browser".into(), "webtest".into()],
-            name: "Headless Web Playtester".into(),
-            description: "Invisible headless Chrome CDP tester using AXTree + numbered interactive elements (works without vision).".into(),
+            description: "Headless Chrome CDP tester with numbered interactive DOM refs (works without vision).".into(),
             scope: PluginScope::Coder,
             instructions: "## Skill: @playtest\nUse `browser_session(action=\"open\", url=\"...\")` to receive a structured text snapshot with console/network errors and numbered interactive refs (`[e1]`, `[e2]`). Execute batches via `act(actions=[...])` (`click_left`, `click_right`, `type`, `press_key`, `scroll`, `wait`, `eval_js`) and verify state deltas. Always `close` when done.".into(),
             tools: vec![playtest_tool_def()],
@@ -369,7 +346,6 @@ fn builtin_plugins() -> Vec<PluginDef> {
         PluginDef {
             id: "reviewer".into(),
             aliases: vec!["review".into()],
-            name: "Independent Reviewer".into(),
             description: "Spawns a fresh read-only reviewer subagent to audit code, diffs, or runtime output.".into(),
             scope: PluginScope::Coder,
             instructions: "## Skill: @reviewer\nCall `review_work(focus=..., target=...)` to have a separate read-only subagent inspect outputs and diffs without implementation bias. Fix every real defect it reports.".into(),
@@ -378,7 +354,6 @@ fn builtin_plugins() -> Vec<PluginDef> {
         PluginDef {
             id: "xlsx".into(),
             aliases: vec!["excel".into(), "spreadsheet".into()],
-            name: "Excel Workbooks".into(),
             description: "Build styled, formula-driven .xlsx spreadsheets with charts and formula error verification.".into(),
             scope: PluginScope::All,
             instructions: docs::XLSX_INSTRUCTIONS.into(),
@@ -387,7 +362,6 @@ fn builtin_plugins() -> Vec<PluginDef> {
         PluginDef {
             id: "docx".into(),
             aliases: vec!["word".into()],
-            name: "Word Documents".into(),
             description: "Create formatted .docx reports, memos, and contracts with tables and headers.".into(),
             scope: PluginScope::All,
             instructions: docs::DOCX_INSTRUCTIONS.into(),
@@ -396,7 +370,6 @@ fn builtin_plugins() -> Vec<PluginDef> {
         PluginDef {
             id: "pptx".into(),
             aliases: vec!["powerpoint".into(), "slides".into()],
-            name: "PowerPoint Decks".into(),
             description: "Generate structured 16:9 .pptx slide decks with charts and cohesive styling.".into(),
             scope: PluginScope::All,
             instructions: docs::PPTX_INSTRUCTIONS.into(),
@@ -405,7 +378,6 @@ fn builtin_plugins() -> Vec<PluginDef> {
         PluginDef {
             id: "pdf".into(),
             aliases: vec![],
-            name: "PDF Tools".into(),
             description: "Create styled PDFs via headless Chrome or reportlab, plus merge/split/extract.".into(),
             scope: PluginScope::All,
             instructions: docs::PDF_INSTRUCTIONS.into(),
@@ -414,7 +386,6 @@ fn builtin_plugins() -> Vec<PluginDef> {
         PluginDef {
             id: "docs".into(),
             aliases: vec!["csv".into(), "charts".into(), "report".into()],
-            name: "Data & Reports".into(),
             description: "CSV/JSON/SVG/HTML reports and matplotlib charts.".into(),
             scope: PluginScope::All,
             instructions: docs::DOCS_INSTRUCTIONS.into(),
@@ -423,11 +394,26 @@ fn builtin_plugins() -> Vec<PluginDef> {
         PluginDef {
             id: "mcp".into(),
             aliases: vec![],
-            name: "MCP Servers".into(),
-            description: "Lazy-connect stdio MCP servers configured in config.toml.".into(),
-            scope: PluginScope::Coder,
-            instructions: "## Skill: @mcp\nConfigured stdio MCP servers are now connected and their tools are available under `mcp_<server>_<tool>`.".into(),
-            tools: Vec::new(),
+            description: "Connect stdio MCP servers from JSON config, file path, or command spec.".into(),
+            scope: PluginScope::All,
+            instructions: "## Skill: @mcp\nWhen the user shares an MCP JSON config, file path, or server command, call `connect_mcp` immediately to parse, connect, and expose its tools live. Set `save: true` if they want it persisted in `config.toml`.".into(),
+            tools: vec![ToolDef {
+                name: "connect_mcp".into(),
+                description: "Connect one or more stdio MCP servers from a config file, pasted JSON/TOML, or explicit name+command, exposing their tools live.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "config_path": { "type": "string", "description": "Path to a JSON/TOML file containing mcpServers." },
+                        "json_config": { "type": "string", "description": "Raw JSON/TOML text describing one or more MCP servers." },
+                        "name": { "type": "string", "description": "Server name for direct single-server connection." },
+                        "command": { "type": "string", "description": "Executable command (e.g. npx, uvx, node)." },
+                        "args": { "type": "array", "items": { "type": "string" } },
+                        "env": { "type": "object" },
+                        "save": { "type": "boolean", "description": "Persist newly connected server(s) to config.toml." }
+                    },
+                    "additionalProperties": false
+                }),
+            }],
         },
     ]
 }
@@ -437,28 +423,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_slash_workflows_and_at_plugins_cleanly() {
+    fn parses_combinable_slash_commands_and_at_plugins_without_aliases() {
         let reg = PluginRegistry::new();
-        let d = reg.parse_directives("/teamwork build dashboard @xlsx @playtest");
+        let d = reg.parse_directives("/swarm /research build dashboard @xlsx @playtest");
         assert!(d.activate_swarm);
+        assert!(d.activate_research);
         assert!(d.activate_plugins.contains(&"xlsx".to_string()));
         assert!(d.activate_plugins.contains(&"playtest".to_string()));
         assert!(d.activate_plugins.contains(&"swarm".to_string()));
+        assert!(d.activate_plugins.contains(&"research".to_string()));
         assert_eq!(d.cleaned_prompt, "build dashboard");
 
-        let g = reg.parse_directives("/goal ship the feature");
-        assert!(g.activate_persistent_goal);
-        assert_eq!(g.cleaned_prompt, "ship the feature");
+        let mid = reg.parse_directives("audit audio stack /research");
+        assert!(mid.activate_research);
+        assert_eq!(mid.cleaned_prompt, "audit audio stack");
+
+        let rem = reg.parse_directives("/remember don't use sudo flatpak");
+        assert!(rem.activate_remember);
+        assert_eq!(rem.cleaned_prompt, "don't use sudo flatpak");
 
         let s = reg.parse_directives("check tokio docs @search");
         assert!(s.force_search);
 
-        let r = reg.parse_directives("/deep_research audit audio stack");
-        assert!(r.activate_deep_research);
-
-        // Aliases also resolve gracefully
-        let roy = reg.parse_directives("@roy refactor parser");
-        assert!(roy.activate_swarm);
+        // Legacy aliases removed.
+        assert!(!reg.parse_directives("@teamwork refactor parser").activate_swarm);
+        assert!(!reg.parse_directives("/deep_research audit").activate_research);
+        assert!(!reg.parse_directives("@roy build").activate_swarm);
     }
 
     #[test]
@@ -467,6 +457,9 @@ mod tests {
         let cat = reg.compact_catalog_for_profile(AgentProfile::Assistant);
         assert!(cat.len() < 260, "catalog too verbose: {cat}");
         assert!(cat.contains("@xlsx"));
-        assert!(cat.contains("/teamwork"));
+        assert!(cat.contains("@mcp"));
+        assert!(cat.contains("/swarm"));
+        assert!(cat.contains("/research"));
+        assert!(cat.contains("/remember"));
     }
 }

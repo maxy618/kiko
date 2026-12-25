@@ -78,6 +78,12 @@ impl SavedSession {
         for m in &self.messages {
             match m.role {
                 crate::llm::Role::User => {
+                    let trimmed = m.content.trim();
+                    if trimmed.starts_with("[Background research")
+                        || trimmed.starts_with("You returned an empty response.")
+                    {
+                        continue;
+                    }
                     let clean = strip_injected_directives(&m.content);
                     if clean.is_empty() {
                         continue;
@@ -120,14 +126,26 @@ impl SavedSession {
         out
     }
 
-    pub fn display_title(&self) -> &str {
+    pub fn display_title(&self) -> String {
         if !self.title.trim().is_empty() {
-            self.title.trim()
-        } else if let Some(first_user) = self.messages.iter().find(|m| !m.content.trim().is_empty()) {
-            first_user.content.trim()
-        } else {
-            "untitled"
+            return self.title.trim().to_string();
         }
+        for m in &self.messages {
+            if m.role != crate::llm::Role::User {
+                continue;
+            }
+            let trimmed = m.content.trim();
+            if trimmed.starts_with("[Background research")
+                || trimmed.starts_with("You returned an empty response.")
+            {
+                continue;
+            }
+            let clean = strip_injected_directives(trimmed);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+        "untitled".to_string()
     }
 }
 
@@ -140,10 +158,7 @@ pub fn sessions_dir() -> PathBuf {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::log::now_unix_secs()
 }
 
 pub fn generate_session_id() -> String {
@@ -227,7 +242,14 @@ impl SessionStore {
             return Ok(Self::list_recent_in(dir, 1).into_iter().next());
         }
 
-        let exact = dir.join(format!("{q}.json"));
+        let safe_q: String = q
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe_q.is_empty() || safe_q != q {
+            return Ok(None);
+        }
+        let exact = dir.join(format!("{safe_q}.json"));
         if exact.is_file() {
             let raw = fs::read_to_string(&exact)?;
             let sess: SavedSession = serde_json::from_str(&raw)?;
@@ -319,17 +341,7 @@ impl SessionStore {
     }
 
     pub fn format_relative_age(ts: u64) -> String {
-        let now = now_secs();
-        let diff = now.saturating_sub(ts);
-        if diff < 60 {
-            format!("{diff}s ago")
-        } else if diff < 3600 {
-            format!("{}m ago", diff / 60)
-        } else if diff < 86_400 {
-            format!("{}h ago", diff / 3600)
-        } else {
-            format!("{}d ago", diff / 86_400)
-        }
+        crate::log::format_relative_age(ts)
     }
 }
 
@@ -351,7 +363,7 @@ mod tests {
             "/tmp/proj".into(),
             AgentProfile::Coder,
             AssistantDepth::Auto,
-            CoderSubMode::Plan,
+            CoderSubMode::Architect,
             "test-model".into(),
         );
         s1.id = "k1111111".into();
@@ -374,7 +386,7 @@ mod tests {
         let by_exact = SessionStore::load_from(&dir, "k1111111").unwrap().unwrap();
         assert_eq!(by_exact.title, "fix parser");
         assert_eq!(by_exact.profile, AgentProfile::Coder);
-        assert_eq!(by_exact.coder_mode, CoderSubMode::Plan);
+        assert_eq!(by_exact.coder_mode, CoderSubMode::Architect);
 
         let by_prefix = SessionStore::load_from(&dir, "k22").unwrap().unwrap();
         assert_eq!(by_prefix.id, "k2222222");

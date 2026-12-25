@@ -8,8 +8,11 @@ pub mod setup;
 
 use crate::agent::guard::ImpactLevel;
 use crate::config::{
-    cyrillic_to_latin_qwerty, format_captured_key, hotkey_badge, matches_hotkey, AgentMode,
-    AgentProfile, VoiceConfig, VoiceModelSize,
+    cyrillic_to_latin_qwerty, format_captured_key, hotkey_badge, matches_hotkey, AgentProfile,
+    UiTheme, VoiceConfig, VoiceModelSize,
+};
+pub use crate::agent::format::{
+    clean_step_label, compact_fallback_title, format_friendly_error, strip_markdown_plain,
 };
 use crate::llm::models::ModelOption;
 use crate::swarm::{SwarmBoard, WorkerState};
@@ -50,9 +53,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::interval;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub const INLINE_HEIGHT: u16 = 19;
-#[allow(dead_code)]
-pub const MAX_CARD_WIDTH: u16 = 10_000;
+const DEFAULT_HEIGHT: u16 = 19;
 pub const MIN_MASCOT_TERMINAL_WIDTH: u16 = 62;
 pub const WIDE_MASCOT_TERMINAL_WIDTH: u16 = 92;
 const MODEL_PILL_INNER_W: usize = 16;
@@ -76,7 +77,6 @@ fn step_spinner_glyph(kind: StepKind, tick: usize) -> &'static str {
 
 // Signature pill-chip palette over calm rounded dark card
 const INK_DARK: Color = Color::Rgb(15, 23, 42);
-const KIKO_BG: Color = Color::Rgb(192, 132, 252);
 const DISTRO_BG: Color = Color::Rgb(56, 189, 248);
 const FRAME_BORDER: Color = Color::Rgb(58, 62, 86);
 
@@ -535,7 +535,6 @@ enum ActivePanel {
         input: PromptLineState,
         masked: bool,
         hint: String,
-        allow_back: bool,
     },
     VoiceDictation {
         stage: VoiceUiStage,
@@ -576,11 +575,7 @@ pub enum VoiceUiStage {
 pub struct KikoUi {
     terminal: Option<Terminal<CrosstermBackend<io::Stdout>>>,
     height: u16,
-    anchor_y: u16,
     last_term_size: (u16, u16),
-    last_area: Option<Rect>,
-    #[allow(dead_code)]
-    anchor_origin_y: Option<u16>,
     distro_tag: String,
     model_tag: String,
     profile_tag: Option<String>,
@@ -589,6 +584,7 @@ pub struct KikoUi {
     session_title: Option<String>,
     scramble_title: bool,
     show_mascot: bool,
+    theme: UiTheme,
     mascot_profile: MascotProfile,
     mood: MascotMood,
     swarm_board: Option<Arc<Mutex<SwarmBoard>>>,
@@ -611,7 +607,6 @@ pub struct KikoUi {
     followup_max_scroll: usize,
     anim_seed: usize,
     pub steps: Vec<StepEntry>,
-    pub todo_title: Option<String>,
     pub todos: Vec<TodoItem>,
     pub expanded_thinking: bool,
     voice_cfg: VoiceConfig,
@@ -653,18 +648,15 @@ impl KikoUi {
         distro_tag: String,
         model_tag: String,
         show_mascot: bool,
-        #[allow(dead_code)]
-    anchor_origin_y: Option<u16>,
+        theme: UiTheme,
+        _anchor_origin_y: Option<u16>,
         query_text: Option<String>,
     ) -> UiResult<Self> {
         ensure_panic_hook();
         let mut ui = Self {
             terminal: None,
-            height: INLINE_HEIGHT,
-            anchor_y: anchor_origin_y.unwrap_or(0),
+            height: DEFAULT_HEIGHT,
             last_term_size: term_size().unwrap_or((80, 24)),
-            last_area: None,
-            anchor_origin_y,
             distro_tag,
             model_tag,
             profile_tag: None,
@@ -675,6 +667,7 @@ impl KikoUi {
                 .map(|q| compact_fallback_title(&q, 28)),
             scramble_title: false,
             show_mascot,
+            theme,
             mascot_profile: MascotProfile::Assistant,
             mood: MascotMood::Idle,
             swarm_board: None,
@@ -697,7 +690,6 @@ impl KikoUi {
             followup_max_scroll: 0,
             anim_seed: initial_seed(),
             steps: Vec::new(),
-            todo_title: None,
             todos: Vec::new(),
             expanded_thinking: false,
             voice_cfg: VoiceConfig::default(),
@@ -712,18 +704,18 @@ impl KikoUi {
         self.voice_cfg = cfg;
     }
 
-    #[allow(dead_code)]
-    pub fn set_mode_badge(&mut self, mode: AgentMode) {
-        self.mode_tag = Some(mode.short_badge().to_string());
+    pub fn set_theme(&mut self, theme: UiTheme) {
+        self.theme = theme;
+        let _ = self.render();
     }
 
     pub fn set_profile_badge(&mut self, profile: AgentProfile, sub_mode: &str) {
         self.profile_tag = Some(profile.display_name().to_string());
         self.mode_tag = Some(sub_mode.to_string());
         self.mascot_profile = match (profile, sub_mode) {
-            (AgentProfile::Coder, "plan") => MascotProfile::CoderPlan,
-            (AgentProfile::Coder, "review") => MascotProfile::CoderReview,
+            (AgentProfile::Coder, "architect") => MascotProfile::CoderArchitect,
             (AgentProfile::Coder, _) => MascotProfile::CoderBuild,
+            (AgentProfile::Assistant, "research") => MascotProfile::Research,
             _ => MascotProfile::Assistant,
         };
     }
@@ -731,11 +723,6 @@ impl KikoUi {
     pub fn set_chat_history(&mut self, turns: Vec<kiko_protocol::ChatTurnDto>, interrupted: bool) {
         self.chat_turns = turns;
         self.session_interrupted = interrupted;
-    }
-
-    #[allow(dead_code)]
-    pub fn set_mascot_profile(&mut self, profile: MascotProfile) {
-        self.mascot_profile = profile;
     }
 
     pub fn set_swarm_board(&mut self, board: Option<Arc<Mutex<SwarmBoard>>>) {
@@ -786,8 +773,7 @@ impl KikoUi {
         let _ = self.render();
     }
 
-    pub fn set_todos(&mut self, title: Option<String>, items: Vec<TodoItem>) {
-        self.todo_title = title.filter(|s| !s.trim().is_empty());
+    pub fn set_todos(&mut self, _title: Option<String>, items: Vec<TodoItem>) {
         self.todos = items;
         let _ = self.render();
     }
@@ -795,7 +781,6 @@ impl KikoUi {
     fn attach(&mut self) -> UiResult<()> {
         let (cols, rows) = term_size().unwrap_or((80, 24));
         self.height = rows;
-        self.anchor_y = 0;
         enable_raw_mode().map_err(|e| UiError::Io(e.to_string()))?;
         RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
         let mut stdout = io::stdout();
@@ -815,21 +800,18 @@ impl KikoUi {
 
         self.terminal = Some(term);
         self.last_term_size = (cols, rows);
-        self.last_area = Some(Rect::new(0, 0, cols, rows));
         self.restored = false;
         self.render()?;
         Ok(())
     }
 
     fn handle_resize(&mut self, new_w: u16, new_h: u16) -> UiResult<()> {
-        self.anchor_y = 0;
         self.height = new_h;
         self.last_term_size = (new_w, new_h);
         if let Some(ref mut term) = self.terminal {
             let _ = term.autoresize();
             let _ = term.clear();
         }
-        self.last_area = Some(Rect::new(0, 0, new_w, new_h));
         Ok(())
     }
 
@@ -1264,27 +1246,8 @@ impl KikoUi {
             tokio::select! {
                 res = &mut fut => break res,
                 _ = ticker.tick() => {
-                    while let Some(ev) = poll_event_immediate() {
-                        if let Event::Key(key) = ev {
-                            if key.kind == KeyEventKind::Release {
-                                continue;
-                            }
-                            if is_ctrl(&key, 'c') {
-                                self.cancel_and_restore();
-                                return Err(UiError::Cancelled);
-                            }
-                            if is_toggle_trace(&key) {
-                                self.toggle_trace();
-                            } else if self.expanded_thinking {
-                                let _ = self.handle_trace_scroll_key(&key);
-                            }
-                        }
-                    }
-                    self.tick = self.tick.wrapping_add(1);
-                    self.scroll_glow = self.scroll_glow.saturating_sub(1);
-                    if self.expanded_thinking {
-                        self.trace_age = self.trace_age.saturating_add(1);
-                    }
+                    self.poll_trace_events()?;
+                    self.advance_tick();
                     let _ = self.render();
                 }
             }
@@ -1293,73 +1256,12 @@ impl KikoUi {
         // Prevent ultra-fast shell commands from flashing an active blue status for 1ms
         while started.elapsed() < min_visible {
             ticker.tick().await;
-            while let Some(ev) = poll_event_immediate() {
-                if let Event::Key(key) = ev {
-                    if key.kind == KeyEventKind::Release {
-                        continue;
-                    }
-                    if is_ctrl(&key, 'c') {
-                        self.cancel_and_restore();
-                        return Err(UiError::Cancelled);
-                    }
-                    if is_toggle_trace(&key) {
-                        self.toggle_trace();
-                    } else if self.expanded_thinking {
-                        let _ = self.handle_trace_scroll_key(&key);
-                    }
-                }
-            }
-            self.tick = self.tick.wrapping_add(1);
-            self.scroll_glow = self.scroll_glow.saturating_sub(1);
-            if self.expanded_thinking {
-                self.trace_age = self.trace_age.saturating_add(1);
-            }
+            self.poll_trace_events()?;
+            self.advance_tick();
             let _ = self.render();
         }
 
         Ok(result)
-    }
-
-    /// Animates the TUI at 75 ms ticks while `poll_fn(self)` returns `false`,
-    /// handling `Ctrl+C` cancel and `Ctrl+O` trace browsing cleanly.
-    pub async fn wait_while_polling<F>(&mut self, mood: MascotMood, mut poll_fn: F) -> UiResult<()>
-    where
-        F: FnMut(&mut Self) -> bool,
-    {
-        self.mood = mood;
-        if poll_fn(self) {
-            return Ok(());
-        }
-        let mut ticker = interval(Duration::from_millis(TICK_MS));
-        loop {
-            ticker.tick().await;
-            while let Some(ev) = poll_event_immediate() {
-                if let Event::Key(key) = ev {
-                    if key.kind == KeyEventKind::Release {
-                        continue;
-                    }
-                    if is_ctrl(&key, 'c') {
-                        self.cancel_and_restore();
-                        return Err(UiError::Cancelled);
-                    }
-                    if is_toggle_trace(&key) {
-                        self.toggle_trace();
-                    } else if self.expanded_thinking {
-                        let _ = self.handle_trace_scroll_key(&key);
-                    }
-                }
-            }
-            if poll_fn(self) {
-                let _ = self.render();
-                return Ok(());
-            }
-            self.tick = self.tick.wrapping_add(1);
-            self.scroll_glow = self.scroll_glow.saturating_sub(1);
-            if self.expanded_thinking {
-                self.trace_age = self.trace_age.saturating_add(1);
-            }
-            let _ = self.render();
-        }
     }
 
     pub async fn ask_menu_backable(
@@ -2428,7 +2330,6 @@ impl KikoUi {
             }),
             masked,
             hint,
-            allow_back: true,
         };
         self.render()?;
 
@@ -2845,6 +2746,7 @@ impl KikoUi {
             session_title: self.session_title.clone(),
             scramble_title: self.scramble_title,
             show_mascot: self.show_mascot,
+            theme: self.theme,
             mascot_profile: self.mascot_profile,
             mood: self.mood,
             swarm_snapshot: self.swarm_board.as_ref().and_then(|b| b.lock().ok().map(|g| g.clone())),
@@ -2871,9 +2773,6 @@ impl KikoUi {
     }
 
     fn apply_draw_metrics(&mut self, metrics: DrawMetrics, poll_scroll_out: usize) {
-        if let Some(a) = metrics.area {
-            self.last_area = Some(a);
-        }
         self.followup_max_scroll = metrics.followup_max_scroll;
         self.trace_max_scroll = metrics.trace_max_scroll;
         self.trace_body_h = metrics.trace_body_h.max(1);
@@ -2892,7 +2791,6 @@ impl KikoUi {
 
 #[derive(Default)]
 struct DrawMetrics {
-    area: Option<Rect>,
     followup_max_scroll: usize,
     trace_max_scroll: usize,
     trace_body_h: usize,
@@ -2909,6 +2807,7 @@ struct DrawState {
     session_title: Option<String>,
     scramble_title: bool,
     show_mascot: bool,
+    theme: UiTheme,
     mascot_profile: MascotProfile,
     mood: MascotMood,
     swarm_snapshot: Option<SwarmBoard>,
@@ -2942,6 +2841,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
     let session_title = &state.session_title;
     let scramble_title = state.scramble_title;
     let show_mascot = state.show_mascot;
+    let theme = state.theme;
     let mood = state.mood;
     let tick = state.tick;
     let sel_age = state.sel_age;
@@ -2957,7 +2857,6 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
     let expanded = state.expanded;
     let voice_badge = &state.voice_badge;
     let panel = &state.panel;
-    let captured_area: Option<Rect>;
     let mut captured_max_scroll: usize = 0;
     let mut captured_trace_max_scroll: usize = 0;
     let captured_trace_body_h: usize;
@@ -2966,7 +2865,6 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
     let mut updated_poll_scroll: usize = state.poll_scroll_out;
     {
             let full = frame.area();
-            captured_area = Some(full);
 
             if full.width < 34 || full.height < 9 {
                 let line1 = fit_single_line("terminal too small", full.width as usize);
@@ -2993,10 +2891,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         r2,
                     );
                 }
-                return DrawMetrics {
-                    area: Some(full),
-                    ..Default::default()
-                };
+                return DrawMetrics::default();
             }
 
             // Full-screen rounded frame stretched across full terminal width and height.
@@ -3087,13 +2982,17 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 && middle_chunk.height >= MASCOT_HEIGHT + 2;
             let show_inline_buddy = show_mascot && !has_side_buddy && !state.swarm_view_open && !(expanded && trace_detail_open);
 
+            let ((br, bg, bb), (er, eg, eb), (fr, fg, fb)) = theme.palette();
+            let theme_body = Color::Rgb(br, bg, bb);
+            let theme_eye = Color::Rgb(er, eg, eb);
+            let theme_feet = Color::Rgb(fr, fg, fb);
             let header_w = header_chunk.width as usize;
             let mut h_spans = vec![
                 Span::styled(
                     " kiko ",
                     Style::default()
                         .fg(INK_DARK)
-                        .bg(KIKO_BG)
+                        .bg(theme_body)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" "),
@@ -3124,9 +3023,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             if let Some(ref ptag) = state.profile_tag {
                 let p_txt = format!(" {ptag} ");
                 let (pfg, pbg) = if ptag == "coder" {
-                    (INK_DARK, Color::Rgb(56, 189, 248))
+                    (INK_DARK, theme_eye)
                 } else {
-                    (INK_DARK, Color::Rgb(167, 139, 250))
+                    (INK_DARK, theme_body)
                 };
                 if header_w >= h_used + p_txt.width() + 12 {
                     h_spans.push(Span::raw(" "));
@@ -3140,10 +3039,10 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             if let Some(ref mtag) = mode_tag {
                 let m_txt = format!(" {mtag} ");
                 let (mfg, mbg) = match mtag.as_str() {
-                    "auto" => (Color::Rgb(196, 181, 253), Color::Rgb(45, 43, 72)),
+                    "auto" | "build" => (theme_eye, Color::Rgb(34, 37, 54)),
                     "fast" => (Color::Rgb(103, 232, 249), Color::Rgb(24, 54, 66)),
-                    "deep" => (Color::Rgb(196, 181, 253), Color::Rgb(45, 43, 72)),
-                    "persistent" => (AMBER, Color::Rgb(58, 43, 22)),
+                    "deep" | "architect" => (theme_feet, Color::Rgb(38, 42, 62)),
+                    "persist" => (AMBER, Color::Rgb(58, 43, 22)),
                     _ => (TEXT_MUTED, SURFACE_KEYCAP),
                 };
                 if header_w >= h_used + m_txt.width() + 10 {
@@ -3169,7 +3068,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             }
 
             if show_inline_buddy {
-                let face = render_inline_face_for_profile(mood, mascot_profile, tick);
+                let face = render_inline_face_for_profile(mood, mascot_profile, theme, tick);
                 let face_w = face.content.width();
                 h_spans.push(Span::raw(" "));
                 h_spans.push(face);
@@ -4299,7 +4198,6 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     input,
                     masked,
                     hint,
-                    allow_back,
                 } => {
                     if lines.len() < body_h {
                         lines.push(Line::from(Span::styled(
@@ -4314,8 +4212,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     }
                     if lines.len() < body_h {
                         let shown_input = if *masked {
-                            let dots = "•".repeat(input.text().chars().count());
-                            PromptLineState::new(Some(&dots))
+                            input.masked_clone()
                         } else {
                             input.clone()
                         };
@@ -4341,11 +4238,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             Style::default().fg(TEXT_DIM),
                         )));
                     }
-                    if *allow_back {
-                        render_keycap_footer(&[("⏎", "ok"), ("esc", "back"), ("ctrl+c", "exit")], footer_w)
-                    } else {
-                        render_keycap_footer(&[("⏎", "ok"), ("ctrl+c", "exit")], footer_w)
-                    }
+                    render_keycap_footer(&[("⏎", "ok"), ("esc", "back"), ("ctrl+c", "exit")], footer_w)
                 }
                 ActivePanel::VoiceDictation { stage } => {
                     let rose = Color::Rgb(244, 114, 182);
@@ -4519,7 +4412,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 for r in 0..top_pad as usize {
                     m_lines.push(render_buddy_margin_stars(r, m_area.width as usize, tick, seed, mood));
                 }
-                m_lines.extend(render_mascot_lines_for_profile(mood, mascot_profile, tick, mascot_seed, wide_buddy));
+                m_lines.extend(render_mascot_lines_for_profile(mood, mascot_profile, theme, tick, mascot_seed, wide_buddy));
                 let mut r_idx = (top_pad + sprite_h) as usize;
                 while m_lines.len() < m_area.height as usize {
                     m_lines.push(render_buddy_margin_stars(r_idx, m_area.width as usize, tick, seed, mood));
@@ -4529,7 +4422,6 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             }
     }
     state.poll_scroll_out = updated_poll_scroll;
-    metrics.area = captured_area;
     metrics.followup_max_scroll = captured_max_scroll;
     metrics.trace_max_scroll = captured_trace_max_scroll;
     metrics.trace_body_h = captured_trace_body_h;
@@ -4790,75 +4682,6 @@ fn push_display_segments(spans: &mut Vec<Span<'static>>, segs: &[DisplaySegment]
             )),
         }
     }
-}
-
-/// Strips trailing colons and surrounding whitespace so step labels stay uniform.
-pub fn clean_step_label(raw: &str) -> String {
-    raw.trim().trim_end_matches(':').trim_end().to_string()
-}
-
-/// Parses raw provider/network error strings into `(pill_label, headline, optional_hint)` for the styled error card.
-pub fn format_friendly_error(raw: &str) -> (String, String, Option<String>) {
-    let clean = strip_markdown_plain(raw).replace('\n', " ");
-    let lower = clean.to_lowercase();
-    if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") {
-        let reason = clean
-            .split_once(':')
-            .map(|(_, r)| r.trim())
-            .filter(|s| !s.is_empty() && s.len() <= 110)
-            .unwrap_or("Provider rate limit hit after automatic retries.");
-        return (
-            "rate limit".to_string(),
-            reason.to_string(),
-            Some("wait a moment, or switch model in kiko settings".to_string()),
-        );
-    }
-    if lower.contains("401") || lower.contains("403") || lower.contains("missing api key") || lower.contains("unauthorized") {
-        return (
-            "auth error".to_string(),
-            "API key rejected or missing.".to_string(),
-            Some("update your key in kiko settings".to_string()),
-        );
-    }
-    if lower.contains("failed connecting")
-        || lower.contains("timed out")
-        || lower.contains("connection refused")
-        || lower.contains("dns")
-    {
-        return (
-            "offline".to_string(),
-            "Could not reach provider after 4 attempts.".to_string(),
-            Some("check your internet or base URL in kiko settings".to_string()),
-        );
-    }
-    if lower.contains("404") || lower.contains("model not found") {
-        return (
-            "not found".to_string(),
-            "Selected model or endpoint was not found.".to_string(),
-            Some("pick another model with kiko model".to_string()),
-        );
-    }
-    let short = fit_single_line(&clean, 140);
-    (
-        "error".to_string(),
-        if short.is_empty() {
-            "Request failed.".to_string()
-        } else {
-            short
-        },
-        Some("try again or check kiko settings".to_string()),
-    )
-}
-
-pub fn compact_fallback_title(query: &str, max_cols: usize) -> String {
-    let words: Vec<&str> = query.split_whitespace().take(4).collect();
-    let joined = words.join(" ").to_lowercase();
-    fit_single_line(&joined, max_cols)
-}
-
-/// Strips inline Markdown markers (`**`, `` ` ``) cleanly so plain logs never show raw syntax.
-pub fn strip_markdown_plain(raw: &str) -> String {
-    raw.replace("**", "").replace('`', "")
 }
 
 /// Word-wraps text cleanly to `max_cols` display columns without breaking words in the middle.
@@ -5638,13 +5461,6 @@ pub fn fit_single_line(text: &str, max_cols: usize) -> String {
     out
 }
 
-#[allow(dead_code)]
-pub fn compute_resize_anchor(current_anchor_y: u16, new_rows: u16) -> (u16, u16) {
-    let card_h = INLINE_HEIGHT.min(new_rows.saturating_sub(2).max(8)).min(new_rows);
-    let max_anchor = new_rows.saturating_sub(card_h);
-    (current_anchor_y.min(max_anchor), card_h)
-}
-
 fn poll_event_wait(ms: u64) -> Option<Event> {
     if matches!(poll(Duration::from_millis(ms)), Ok(true)) {
         read().ok()
@@ -5700,7 +5516,6 @@ fn render_swarm_board_into(
         let (dot, col) = match m.state {
             WorkerState::Working => ("●", Color::Rgb(56, 189, 248)),
             WorkerState::Waiting => ("○", Color::Rgb(148, 163, 184)),
-            WorkerState::Stopped => ("◌", AMBER),
             WorkerState::Killed => ("×", RED),
         };
         roster_spans.push(Span::styled(format!(" {dot} {} ", m.name), Style::default().fg(col).bg(SURFACE_KEYCAP)));
@@ -5950,31 +5765,6 @@ mod tests {
     }
 
     #[test]
-    fn compute_resize_anchor_stays_monotonic_and_in_bounds() {
-        let (a1, h1) = compute_resize_anchor(8, 24);
-        assert_eq!((a1, h1), (5, 19));
-        assert!(a1 + h1 <= 24);
-
-        // Zooming in (fewer rows) clamps anchor cleanly so card stays fully visible
-        let (a2, h2) = compute_resize_anchor(a1, 16);
-        assert_eq!(h2, 14);
-        assert_eq!(a2, 2);
-        assert!(a2 + h2 <= 16);
-
-        // Shrinking further
-        let (a3, h3) = compute_resize_anchor(a2, 12);
-        assert_eq!(h3, 10);
-        assert_eq!(a3, 2);
-        assert!(a3 + h3 <= 12);
-
-        // Zooming back out preserves the smaller anchor (never smears downward over stale lines)
-        let (a4, h4) = compute_resize_anchor(a3, 30);
-        assert_eq!(h4, 19);
-        assert_eq!(a4, 2);
-        assert!(a4 + h4 <= 30);
-    }
-
-    #[test]
     fn scramble_title_has_exact_width_and_animates() {
         let s0: String = render_scramble_title(0, 42, 10)
             .iter()
@@ -6060,6 +5850,7 @@ mod tests {
             session_title: Some("system audit".to_string()),
             scramble_title: false,
             show_mascot: true,
+            theme: UiTheme::Violet,
             mascot_profile: MascotProfile::Assistant,
             mood: MascotMood::Idle,
             swarm_snapshot: None,
@@ -6110,7 +5901,7 @@ mod tests {
     }
 
     fn assert_rounded_border(buf: &ratatui::buffer::Buffer, term_w: u16, term_h: u16) {
-        let cw = term_w.min(MAX_CARD_WIDTH);
+        let cw = term_w;
         assert_eq!(buf[(0, 0)].symbol(), "╭", "missing top-left border at {term_w}x{term_h}");
         assert_eq!(buf[(cw - 1, 0)].symbol(), "╮", "missing top-right border at {term_w}x{term_h}");
         assert_eq!(buf[(0, term_h - 1)].symbol(), "╰", "missing bottom-left border at {term_w}x{term_h}");
@@ -6494,7 +6285,6 @@ mod tests {
             input: PromptLineState::new(Some("secret123")),
             masked: true,
             hint: "never saved".into(),
-            allow_back: true,
         });
         let (tbuf, _) = render_buf(&mut ti_st, 80, 19);
         assert_rounded_border(&tbuf, 80, 19);
@@ -6646,10 +6436,7 @@ mod tests {
         let mut ui = KikoUi {
             terminal: None,
             height: 16,
-            anchor_y: 0,
             last_term_size: (80, 16),
-            last_area: None,
-            anchor_origin_y: None,
             distro_tag: "fedora 45".into(),
             model_tag: "test".into(),
             profile_tag: Some("assistant".into()),
@@ -6658,6 +6445,7 @@ mod tests {
             session_title: None,
             scramble_title: false,
             show_mascot: true,
+            theme: UiTheme::Violet,
             mascot_profile: MascotProfile::Assistant,
             mood: MascotMood::Idle,
             swarm_board: None,
@@ -6680,7 +6468,6 @@ mod tests {
             followup_max_scroll: 0,
             anim_seed: 1,
             steps: Vec::new(),
-            todo_title: None,
             todos: Vec::new(),
             expanded_thinking: true,
             voice_cfg: VoiceConfig::default(),
@@ -6813,15 +6600,15 @@ mod tests {
         // Ultrawide stretches full 180x45 (no 86-col cap!)
         let mut st = make_draw_state(ActivePanel::None);
         st.profile_tag = Some("coder".into());
-        st.mode_tag = Some("plan".into());
-        st.mascot_profile = MascotProfile::CoderPlan;
+        st.mode_tag = Some("architect".into());
+        st.mascot_profile = MascotProfile::CoderArchitect;
         let (buf, _) = render_buf(&mut st, 180, 45);
         assert_eq!(buf[(0, 0)].symbol(), "╭");
         assert_eq!(buf[(179, 0)].symbol(), "╮");
         assert_eq!(buf[(179, 44)].symbol(), "╯");
         let txt = buf_text(&buf);
         assert!(txt.contains("coder"));
-        assert!(txt.contains("plan"));
+        assert!(txt.contains("architect"));
 
         // Trace detail wraps long multi-paragraph think entries and scrolls cleanly.
         let mut t_st = make_draw_state(ActivePanel::None);
@@ -6857,9 +6644,7 @@ mod tests {
             workspace: crate::swarm::SwarmWorkspace::Inherit,
             workdir: std::path::PathBuf::from("."),
             branch: None,
-            parent: "user".into(),
             is_worktree: false,
-            last_seen_post: 0,
         });
         board.members.push(crate::swarm::SwarmMember {
             name: "backend".into(),
@@ -6868,9 +6653,7 @@ mod tests {
             workspace: crate::swarm::SwarmWorkspace::Branch,
             workdir: std::path::PathBuf::from("."),
             branch: Some("kiko-swarm/backend".into()),
-            parent: "coordinator".into(),
             is_worktree: true,
-            last_seen_post: 0,
         });
         board.post("coordinator", "@backend split src/api.rs");
         board.post("backend", "@coordinator done");

@@ -94,14 +94,27 @@ pub struct ToolDef {
     pub parameters: Value,
 }
 
+pub(crate) const HTTP_REFERER: &str = "https://github.com/maxy618/kiko";
+pub(crate) const X_TITLE: &str = "kiko";
+pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+pub(crate) struct ChatRequest<'a> {
+    pub http: &'a Client,
+    pub config: &'a Config,
+    pub api_key: Option<&'a str>,
+    pub system_prompt: &'a str,
+    pub messages: &'a [Message],
+    pub tools: &'a [ToolDef],
+    pub max_tokens_override: Option<u32>,
+    pub effort: ReasoningEffort,
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmResponse {
     pub text: String,
     pub reasoning: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub thinking_signature: Option<String>,
-    #[allow(dead_code)]
-    pub finish_reason: Option<String>,
 }
 
 pub struct LlmClient {
@@ -115,17 +128,6 @@ impl LlmClient {
             .timeout(Duration::from_secs(150))
             .build()?;
         Ok(Self { http, config })
-    }
-
-    #[allow(dead_code)]
-    pub async fn chat(
-        &self,
-        system_prompt: &str,
-        messages: &[Message],
-        tools: &[ToolDef],
-    ) -> Result<LlmResponse> {
-        self.chat_with_options(system_prompt, messages, tools, None, None)
-            .await
     }
 
     pub async fn chat_with_options(
@@ -147,48 +149,21 @@ impl LlmClient {
             ));
         }
 
-        let effective_effort = effort_override.unwrap_or(self.config.reasoning_effort);
+        let req = ChatRequest {
+            http: &self.http,
+            config: &self.config,
+            api_key: api_key.as_deref(),
+            system_prompt,
+            messages,
+            tools,
+            max_tokens_override,
+            effort: effort_override.unwrap_or(self.config.reasoning_effort),
+        };
 
         match preset.api_style {
-            ApiStyle::OpenAiCompat => {
-                openai_compat::call_with_options(
-                    &self.http,
-                    &self.config,
-                    api_key.as_deref(),
-                    system_prompt,
-                    messages,
-                    tools,
-                    max_tokens_override,
-                    effective_effort,
-                )
-                .await
-            }
-            ApiStyle::GeminiNative => {
-                gemini::call_with_options(
-                    &self.http,
-                    &self.config,
-                    api_key.as_deref().unwrap_or(""),
-                    system_prompt,
-                    messages,
-                    tools,
-                    max_tokens_override,
-                    effective_effort,
-                )
-                .await
-            }
-            ApiStyle::AnthropicNative => {
-                anthropic::call_with_options(
-                    &self.http,
-                    &self.config,
-                    api_key.as_deref().unwrap_or(""),
-                    system_prompt,
-                    messages,
-                    tools,
-                    max_tokens_override,
-                    effective_effort,
-                )
-                .await
-            }
+            ApiStyle::OpenAiCompat => openai_compat::call_with_options(req).await,
+            ApiStyle::GeminiNative => gemini::call_with_options(req).await,
+            ApiStyle::AnthropicNative => anthropic::call_with_options(req).await,
         }
     }
 }
@@ -238,42 +213,31 @@ where
     let mut attempt = 0u32;
 
     loop {
-        match make_req().send().await {
+        let retry_ms = match make_req().send().await {
             Ok(resp) => {
                 let status = resp.status();
                 let retry_after = parse_retry_after_ms(resp.headers());
                 match resp.text().await {
                     Ok(body) => {
                         if is_retryable_status(status) && attempt < MAX_RETRIES {
-                            let backoff_ms = retry_after.unwrap_or(1000u64 << attempt);
-                            attempt += 1;
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                            continue;
+                            Ok(retry_after.unwrap_or(1000u64 << attempt))
+                        } else {
+                            return Ok((status, body));
                         }
-                        return Ok((status, body));
                     }
-                    Err(err) => {
-                        if attempt < MAX_RETRIES {
-                            let backoff_ms = 1000u64 << attempt;
-                            attempt += 1;
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                            continue;
-                        }
-                        return Err(anyhow!("Failed reading {provider_name} response: {err}"));
-                    }
+                    Err(_err) if attempt < MAX_RETRIES => Ok(1000u64 << attempt),
+                    Err(err) => Err(anyhow!("Failed reading {provider_name} response: {err}")),
                 }
             }
-            Err(err) => {
-                if attempt < MAX_RETRIES {
-                    let backoff_ms = 1000u64 << attempt;
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    continue;
-                }
-                return Err(anyhow!(
-                    "Failed connecting to {provider_name} ({url}): {err}"
-                ));
+            Err(_) if attempt < MAX_RETRIES => Ok(1000u64 << attempt),
+            Err(err) => Err(anyhow!("Failed connecting to {provider_name} ({url}): {err}")),
+        };
+        match retry_ms {
+            Ok(backoff_ms) => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -304,7 +268,7 @@ pub fn format_http_error(provider: &str, status: reqwest::StatusCode, body: &str
     let hint = match status.as_u16() {
         401 | 403 => " (check your API key via `kiko setup`)",
         404 => " (check model name or base URL via `kiko setup`)",
-        429 => " (rate limit hit — retry in a moment or switch provider)",
+        429 => " (rate limit hit; retry in a moment or switch provider)",
         _ => "",
     };
 

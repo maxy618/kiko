@@ -1,13 +1,13 @@
 use crate::coder_tools;
 use crate::config::Config;
 use crate::llm::{LlmClient, Message, ToolDef};
+use crate::sandbox::SandboxEnforcer;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
@@ -15,8 +15,6 @@ use tokio::task::JoinHandle;
 pub enum WorkerState {
     Waiting,
     Working,
-    #[allow(dead_code)]
-    Stopped,
     Killed,
 }
 
@@ -25,7 +23,6 @@ impl WorkerState {
         match self {
             WorkerState::Waiting => "waiting",
             WorkerState::Working => "working",
-            WorkerState::Stopped => "stopped",
             WorkerState::Killed => "killed",
         }
     }
@@ -64,11 +61,7 @@ pub struct SwarmMember {
     pub workspace: SwarmWorkspace,
     pub workdir: PathBuf,
     pub branch: Option<String>,
-    #[allow(dead_code)]
-    pub parent: String,
     pub is_worktree: bool,
-    #[allow(dead_code)]
-    pub last_seen_post: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -164,14 +157,7 @@ pub fn parse_mentions(content: &str) -> Vec<String> {
 }
 
 fn now_hms() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+    crate::log::short_hms(std::time::SystemTime::now())
 }
 
 fn sanitize_worker_name(raw: &str) -> Result<String> {
@@ -262,7 +248,7 @@ fn copy_dir_skip_heavy(src: &Path, dst: &Path, depth: usize) {
     let Ok(rd) = std::fs::read_dir(src) else { return };
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().to_string();
-        if matches!(name.as_str(), ".git" | "target" | "node_modules" | ".venv" | "dist") {
+        if coder_tools::SKIP_DIRS.contains(&name.as_str()) {
             continue;
         }
         let sp = ent.path();
@@ -276,7 +262,7 @@ fn copy_dir_skip_heavy(src: &Path, dst: &Path, depth: usize) {
     }
 }
 
-fn cleanup_workspace(repo_root: &Path, workdir: &Path, is_worktree: bool, branch: Option<&str>) {
+fn cleanup_workspace(repo_root: &Path, workdir: &Path, is_worktree: bool, branch: Option<&str>, delete_branch: bool) {
     if workdir == repo_root {
         return;
     }
@@ -286,13 +272,16 @@ fn cleanup_workspace(repo_root: &Path, workdir: &Path, is_worktree: bool, branch
             .current_dir(repo_root)
             .output();
         if let Some(br) = branch {
+            // Only remove unmerged branches on explicit worker kill; Drop preserves branch commits.
+            let flag = if delete_branch { "-D" } else { "-d" };
             let _ = Command::new("git")
-                .args(["branch", "-D", br])
+                .args(["branch", flag, br])
                 .current_dir(repo_root)
                 .output();
         }
+    } else if delete_branch {
+        let _ = std::fs::remove_dir_all(workdir);
     }
-    let _ = std::fs::remove_dir_all(workdir);
 }
 
 pub struct SwarmRuntime {
@@ -301,6 +290,7 @@ pub struct SwarmRuntime {
     session_id: String,
     repo_root: PathBuf,
     base_cfg: Config,
+    sandbox: SandboxEnforcer,
     workers: HashMap<String, JoinHandle<()>>,
     histories: Arc<Mutex<HashMap<String, Vec<Message>>>>,
 }
@@ -317,14 +307,14 @@ impl Drop for SwarmRuntime {
             .unwrap_or_default();
         for m in members {
             if m.workspace != SwarmWorkspace::Inherit {
-                cleanup_workspace(&self.repo_root, &m.workdir, m.is_worktree, m.branch.as_deref());
+                cleanup_workspace(&self.repo_root, &m.workdir, m.is_worktree, m.branch.as_deref(), false);
             }
         }
     }
 }
 
 impl SwarmRuntime {
-    pub fn new(session_id: String, repo_root: PathBuf, base_cfg: Config) -> Self {
+    pub fn new(session_id: String, repo_root: PathBuf, base_cfg: Config, sandbox: SandboxEnforcer) -> Self {
         let (tx, _) = broadcast::channel(64);
         let mut board = SwarmBoard::default();
         board.members.push(SwarmMember {
@@ -334,9 +324,7 @@ impl SwarmRuntime {
             workspace: SwarmWorkspace::Inherit,
             workdir: repo_root.clone(),
             branch: None,
-            parent: "user".into(),
             is_worktree: false,
-            last_seen_post: 0,
         });
         Self {
             board: Arc::new(Mutex::new(board)),
@@ -344,6 +332,7 @@ impl SwarmRuntime {
             session_id,
             repo_root,
             base_cfg,
+            sandbox,
             workers: HashMap::new(),
             histories: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -402,7 +391,7 @@ impl SwarmRuntime {
                 let mut switched = Vec::new();
                 if let Ok(mut b) = self.board.lock() {
                     for m in &mut b.members {
-                        if m.state == WorkerState::Killed {
+                        if m.state == WorkerState::Killed || m.name == "coordinator" {
                             continue;
                         }
                         if target == "all"
@@ -425,17 +414,22 @@ impl SwarmRuntime {
                 if let Some(h) = self.workers.remove(&target) {
                     h.abort();
                 }
+                let mut found = false;
                 let mut cleaned = None;
                 if let Ok(mut b) = self.board.lock() {
-                    if let Some(m) = b.members.iter_mut().find(|m| m.name == target) {
+                    if let Some(m) = b.members.iter_mut().find(|m| m.name == target && m.name != "coordinator") {
+                        found = true;
                         m.state = WorkerState::Killed;
                         if m.workspace != SwarmWorkspace::Inherit {
                             cleaned = Some((m.workdir.clone(), m.is_worktree, m.branch.clone()));
                         }
                     }
                 }
+                if !found {
+                    return Err(anyhow!("Worker `{target}` not found"));
+                }
                 if let Some((wd, is_wt, br)) = cleaned {
-                    cleanup_workspace(&self.repo_root, &wd, is_wt, br.as_deref());
+                    cleanup_workspace(&self.repo_root, &wd, is_wt, br.as_deref(), true);
                 }
                 Ok(format!("Killed worker `{target}`."))
             }
@@ -517,9 +511,7 @@ impl SwarmRuntime {
                     workspace: ws,
                     workdir: workdir.clone(),
                     branch,
-                    parent: "coordinator".into(),
                     is_worktree: is_wt,
-                    last_seen_post: last_id,
                 });
                 let post = b.post("coordinator", &format!("@{name} {worker_brief}"));
                 let _ = self.tx.send(post.id);
@@ -533,8 +525,9 @@ impl SwarmRuntime {
             let mut w_cfg = self.base_cfg.clone();
             w_cfg.model = model.clone();
             let w_name = name.clone();
+            let w_sb = self.sandbox.clone();
             let handle = tokio::spawn(async move {
-                run_worker_loop(w_name, w_cfg, workdir, board, histories, rx, tx, start_post).await;
+                run_worker_loop(w_name, w_cfg, workdir, w_sb, board, histories, rx, tx, start_post).await;
             });
             self.workers.insert(name.clone(), handle);
             spawned.push(name);
@@ -618,6 +611,7 @@ async fn run_worker_loop(
     name: String,
     mut cfg: Config,
     workdir: PathBuf,
+    sandbox: SandboxEnforcer,
     board: Arc<Mutex<SwarmBoard>>,
     histories: Arc<Mutex<HashMap<String, Vec<Message>>>>,
     mut rx: broadcast::Receiver<usize>,
@@ -636,10 +630,7 @@ async fn run_worker_loop(
     loop {
         let unread = board
             .lock()
-            .map(|b| {
-                let items = b.unread_for(&name, last_seen);
-                items
-            })
+            .map(|b| b.unread_for(&name, last_seen))
             .unwrap_or_default();
 
         if unread.is_empty() {
@@ -737,8 +728,10 @@ async fn run_worker_loop(
                     }
                     "run_shell" => {
                         let cmd = tc.arguments.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                        if cmd.to_lowercase().contains("sudo ") {
-                            "Blocked: workers cannot run sudo".to_string()
+                        if let Err(e) = sandbox.check_shell(cmd) {
+                            format!("Blocked: {e}")
+                        } else if crate::agent::runner::command_uses_sudo(cmd) {
+                            "Blocked: workers cannot run privileged commands".to_string()
                         } else {
                             coder_tools::run_code_exec("bash", cmd, &cwd, 30)
                                 .await
@@ -818,7 +811,7 @@ mod tests {
         assert!(wt_dir.is_dir());
         assert!(wt_dir.join("README.md").is_file());
         assert!(br.is_some());
-        cleanup_workspace(&dir, &wt_dir, is_wt, br.as_deref());
+        cleanup_workspace(&dir, &wt_dir, is_wt, br.as_deref(), true);
         assert!(!wt_dir.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

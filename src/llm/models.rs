@@ -130,7 +130,9 @@ pub async fn fetch_provider_models_detailed(
     (merged, fetched_live, if fetched_live { None } else { last_err })
 }
 
-/// Fetches the live reasoning-effort specification for `model_id`, falling back cleanly per provider.
+use super::{ANTHROPIC_VERSION, HTTP_REFERER, X_TITLE};
+
+/// Fetches the live reasoning-effort specification for `model_id`, falling back to provider defaults.
 pub async fn fetch_model_effort_spec(
     provider: ProviderKind,
     base_url: &str,
@@ -140,19 +142,45 @@ pub async fn fetch_model_effort_spec(
     let Ok(http) = build_models_client() else {
         return fallback_effort_spec(provider);
     };
-    let live = match fetch_live_raw(&http, provider, base_url, api_key).await {
-        Ok(list) if !list.is_empty() => list,
-        _ if provider == ProviderKind::OpenRouter && api_key.is_some() => {
-            fetch_live_raw(&http, provider, base_url, None)
-                .await
-                .unwrap_or_default()
-        }
-        _ => Vec::new(),
-    };
-    live.into_iter()
+    let (live, _) = fetch_live_with_openrouter_fallback(&http, provider, base_url, api_key).await;
+    live.unwrap_or_default()
+        .into_iter()
         .find(|m| m.id == model_id)
         .and_then(|m| m.effort_spec)
         .unwrap_or_else(|| fallback_effort_spec(provider))
+}
+
+async fn fetch_live_with_openrouter_fallback(
+    http: &Client,
+    provider: ProviderKind,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> (Option<Vec<ModelOption>>, Option<String>) {
+    let mut live_opt = None;
+    let mut last_err = None;
+    match fetch_live_raw(http, provider, base_url, api_key).await {
+        Ok(list) if !list.is_empty() => live_opt = Some(list),
+        Ok(_) => last_err = Some("empty model list".to_string()),
+        Err(e) => last_err = Some(e),
+    }
+    // OpenRouter's /models endpoint responds without authentication if the key header failed.
+    if live_opt.is_none() && provider == ProviderKind::OpenRouter && api_key.is_some() {
+        if let Ok(list) = fetch_live_raw(http, provider, base_url, None).await {
+            if !list.is_empty() {
+                live_opt = Some(list);
+                last_err = None;
+            }
+        }
+    }
+    (live_opt, last_err)
+}
+
+async fn get_json(req: reqwest::RequestBuilder) -> Result<Value, String> {
+    let resp = req.send().await.map_err(format_reqwest_err)?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    resp.json().await.map_err(|_| "invalid json".to_string())
 }
 
 fn format_reqwest_err(e: reqwest::Error) -> String {
@@ -175,12 +203,7 @@ async fn fetch_live_raw(
 
     if provider == ProviderKind::Ollama {
         let root = base.strip_suffix("/v1").unwrap_or(base);
-        let url = format!("{root}/api/tags");
-        let resp = http.get(url).send().await.map_err(format_reqwest_err)?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
-        }
-        let json: Value = resp.json().await.map_err(|_| "invalid json".to_string())?;
+        let json = get_json(http.get(format!("{root}/api/tags"))).await?;
         return Ok(parse_ollama_models(&json));
     }
 
@@ -190,12 +213,11 @@ async fn fetch_live_raw(
             if key.is_empty() {
                 return Err("missing api key".to_string());
             }
-            let url = format!("{base}/models?key={key}&pageSize=200");
-            let resp = http.get(url).send().await.map_err(format_reqwest_err)?;
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}", resp.status().as_u16()));
-            }
-            let json: Value = resp.json().await.map_err(|_| "invalid json".to_string())?;
+            let json = get_json(
+                http.get(format!("{base}/models?pageSize=200"))
+                    .header("x-goog-api-key", key),
+            )
+            .await?;
             Ok(parse_gemini_models(&json))
         }
         ApiStyle::AnthropicNative => {
@@ -203,42 +225,31 @@ async fn fetch_live_raw(
             if key.is_empty() {
                 return Err("missing api key".to_string());
             }
-            let url = format!("{base}/models?limit=100");
-            let resp = http
-                .get(url)
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01")
-                .send()
-                .await
-                .map_err(format_reqwest_err)?;
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}", resp.status().as_u16()));
-            }
-            let json: Value = resp.json().await.map_err(|_| "invalid json".to_string())?;
+            let json = get_json(
+                http.get(format!("{base}/models?limit=100"))
+                    .header("x-api-key", key)
+                    .header("anthropic-version", ANTHROPIC_VERSION),
+            )
+            .await?;
             Ok(parse_anthropic_models(&json))
         }
         ApiStyle::OpenAiCompat => {
-            let url = format!("{base}/models");
-            let mut req = http.get(url);
+            let mut req = http.get(format!("{base}/models"));
             if let Some(key) = api_key.map(sanitize_api_key).filter(|s| !s.is_empty()) {
                 req = req.bearer_auth(key);
             }
             if provider == ProviderKind::OpenRouter {
                 req = req
-                    .header("HTTP-Referer", "https://github.com/maxy618/kiko")
-                    .header("X-Title", "kiko");
+                    .header("HTTP-Referer", HTTP_REFERER)
+                    .header("X-Title", X_TITLE);
             }
-            let resp = req.send().await.map_err(format_reqwest_err)?;
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}", resp.status().as_u16()));
-            }
-            let json: Value = resp.json().await.map_err(|_| "invalid json".to_string())?;
+            let json = get_json(req).await?;
             Ok(parse_openai_models(&json))
         }
     }
 }
 
-pub fn merge_model_lists(
+fn merge_model_lists(
     provider: ProviderKind,
     custom_models: &[CustomModel],
     live: Vec<ModelOption>,

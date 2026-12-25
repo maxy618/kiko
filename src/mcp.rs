@@ -102,7 +102,8 @@ impl McpClient {
         }
     }
 
-    pub async fn list_tools(&mut self) -> Result<Vec<ToolDef>> {
+    /// Returns `(raw_mcp_tool_name, sanitized_tool_def)` so callers invoke the server with the exact original name.
+    pub async fn list_tools(&mut self) -> Result<Vec<(String, ToolDef)>> {
         let res = self.rpc_call("tools/list", json!({})).await?;
         let mut out = Vec::new();
         if let Some(arr) = res.get("tools").and_then(|v| v.as_array()) {
@@ -116,11 +117,14 @@ impl McpClient {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                out.push(ToolDef {
-                    name: format!("mcp_{}_{}", sanitize_ident(&self.server_name), sanitize_ident(raw_name)),
-                    description: format!("[mcp:{}] {desc}", self.server_name),
-                    parameters: schema,
-                });
+                out.push((
+                    raw_name.to_string(),
+                    ToolDef {
+                        name: format!("mcp_{}_{}", sanitize_ident(&self.server_name), sanitize_ident(raw_name)),
+                        description: format!("[mcp:{}] {desc}", self.server_name),
+                        parameters: schema,
+                    },
+                ));
             }
         }
         Ok(out)
@@ -141,17 +145,99 @@ impl McpClient {
         }
         Ok(serde_json::to_string_pretty(&res).unwrap_or_default())
     }
-
-    #[allow(dead_code)]
-    pub fn server_name(&self) -> &str {
-        &self.server_name
-    }
 }
 
 fn sanitize_ident(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
         .collect()
+}
+
+/// Parses MCP server definitions from Claude/Cursor `mcpServers` JSON, single-server JSON,
+/// or TOML (`[[mcp_servers]]` or single table).
+pub fn parse_mcp_servers_from_text(raw: &str) -> Result<Vec<McpServerConfig>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Empty MCP configuration"));
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let mut out = Vec::new();
+        if let Some(servers) = val.get("mcpServers").or_else(|| val.get("servers")).and_then(|v| v.as_object()) {
+            for (name, spec) in servers {
+                let command = spec
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("MCP server `{name}` missing `command`"))?
+                    .to_string();
+                let args = spec
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let env = spec
+                    .get("env")
+                    .and_then(|v| v.as_object())
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(McpServerConfig {
+                    name: name.clone(),
+                    command,
+                    args,
+                    env,
+                });
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+        if let Some(command) = val.get("command").and_then(|v| v.as_str()) {
+            let name = val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("custom")
+                .to_string();
+            let args = val
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let env = val
+                .get("env")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(vec![McpServerConfig {
+                name,
+                command: command.to_string(),
+                args,
+                env,
+            }]);
+        }
+        return Err(anyhow!("JSON did not contain `mcpServers` or `command`"));
+    }
+
+    #[derive(serde::Deserialize)]
+    struct TomlWrap {
+        #[serde(default)]
+        mcp_servers: Vec<McpServerConfig>,
+    }
+    if let Ok(w) = toml::from_str::<TomlWrap>(trimmed) {
+        if !w.mcp_servers.is_empty() {
+            return Ok(w.mcp_servers);
+        }
+    }
+    if let Ok(single) = toml::from_str::<McpServerConfig>(trimmed) {
+        return Ok(vec![single]);
+    }
+    Err(anyhow!("Could not parse MCP config as JSON or TOML"))
 }
 
 #[cfg(test)]
@@ -183,8 +269,29 @@ for line in sys.stdin:
         let mut client = McpClient::connect(&cfg).await.unwrap();
         let tools = client.list_tools().await.unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "mcp_mock_echo");
+        assert_eq!(tools[0].0, "echo");
+        assert_eq!(tools[0].1.name, "mcp_mock_echo");
         let res = client.call_tool("echo", json!({ "text": "hello" })).await.unwrap();
         assert_eq!(res, "ECHO:hello");
+    }
+
+    #[test]
+    fn parses_claude_and_single_mcp_json_configs() {
+        let desktop = r#"{
+            "mcpServers": {
+                "context7": { "command": "npx", "args": ["-y", "@upstash/context7-mcp"], "env": {"API_KEY": "abc"} }
+            }
+        }"#;
+        let list = parse_mcp_servers_from_text(desktop).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "context7");
+        assert_eq!(list[0].command, "npx");
+        assert_eq!(list[0].env.get("API_KEY").map(String::as_str), Some("abc"));
+
+        let single = r#"{"name": "fs", "command": "uvx", "args": ["mcp-fs"]}"#;
+        let one = parse_mcp_servers_from_text(single).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].name, "fs");
+        assert_eq!(one[0].args, vec!["mcp-fs"]);
     }
 }
