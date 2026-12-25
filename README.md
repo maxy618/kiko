@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/kiko-hero.gif" alt="kiko v2.3.0" width="760" />
+  <img src="assets/kiko-hero.gif" alt="kiko v2.4.0" width="760" />
 
   <p>Linux terminal assistant, coding agent, and local client-server daemon in Rust.</p>
 
@@ -43,9 +43,9 @@
       <sub>Recursive web and local research with scrollable <code>Ctrl+O</code> trace</sub>
     </td>
     <td align="center" width="33%">
-      <img src="assets/coder-demo.gif" alt="coder build, architect, and persist" width="100%" /><br />
-      <b>Coder + persist</b><br />
-      <sub>Read-only <code>architect</code>, diff confirm, tests, and review check</sub>
+      <img src="assets/coder-demo.gif" alt="coder build, architect, and /persistent" width="100%" /><br />
+      <b>Coder + /persistent</b><br />
+      <sub>Read-only <code>architect</code>, diff confirm, self-check Q&amp;A, and blind verifier</sub>
     </td>
     <td align="center" width="33%">
       <img src="assets/swarm-demo.gif" alt="swarm multi-agent board" width="100%" /><br />
@@ -93,7 +93,7 @@ Switch profiles with <kbd>Tab</kbd> and cycle modes with <kbd>Ctrl</kbd>+<kbd>G<
 | Profile | Modes | Purpose |
 | --- | --- | --- |
 | `assistant` | `auto` (default), `fast`, `deep` | Inspect Linux hosts, install packages, read logs, and run web research. In `auto`, the model picks depth on Turn 1. |
-| `coder` | `build`, `architect`, `persist` | `build` edits, builds, and tests code. `architect` stays read-only for design plans and code audits. `persist` checks open tasks, runs builds and tests, and audits multi-file changes before finishing. |
+| `coder` | `build`, `architect` | `build` edits, builds, and tests code. `architect` stays read-only for design plans and code audits. Add `/persistent` to run autonomous self-check and blind verification gates. |
 
 ## Commands and plugins
 
@@ -105,6 +105,7 @@ Manage plugins, MCP servers, color schemes, context pruning, and auto-update ins
 
 | Command | Action |
 | --- | --- |
+| `/persistent <task>` | Runs completion gates before stopping: open-task check, real build/test verification, ephemeral self-check Q&A (kept out of main context), and a read-only blind verifier subagent. Full transcripts appear in `Ctrl+O`. |
 | `/remember <text>` | Distills a rule from your note and the prior turn, saves it to memory, and prints what it stored. |
 | `/research <topic>` | Runs multi-round search across the web, Context7, GitHub, StackExchange, ArchWiki, and local files or logs. |
 | `/swarm <task>` | Spawns a coordinator and parallel workers on a shared `@mention` board with git worktree isolation (`Ctrl+B` opens the board). |
@@ -166,7 +167,7 @@ REST routes (`/v1/health`, `/v1/info`, `/v1/sessions`, `/v1/sessions/{id}`, `/v1
 kiko                         # open full-screen prompt
 cmd | kiko "explain this"    # pipe command output into context
 kiko --profile coder         # override profile (assistant, coder)
-kiko --mode persist          # override mode (auto, fast, deep, build, architect, persist)
+kiko --mode build            # override mode (auto, fast, deep, build, architect)
 kiko --session last          # resume a saved session by ID, prefix, or `last`
 kiko -m provider/model       # override model for one run
 kiko --effort xhigh          # default, none, minimal, low, medium, high, xhigh, max
@@ -193,7 +194,7 @@ kiko demo                    # offline TUI preview
 | Key | Action |
 | --- | --- |
 | <kbd>Tab</kbd> | Switch between `assistant` and `coder`. |
-| <kbd>Ctrl</kbd>+<kbd>G</kbd> | Cycle mode (`auto`/`fast`/`deep` or `build`/`architect`/`persist`). |
+| <kbd>Ctrl</kbd>+<kbd>G</kbd> | Cycle mode (`auto`/`fast`/`deep` or `build`/`architect`). |
 | <kbd>Ctrl</kbd>+<kbd>K</kbd> | Open searchable model picker (EN and RU layouts). |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> | Cycle reasoning efforts supported by the active model. |
 | <kbd>Ctrl</kbd>+<kbd>U</kbd> | Start local voice dictation (`Enter` transcribes, `Esc` or `Ctrl+U` cancels). |
@@ -217,6 +218,7 @@ kiko demo                    # offline TUI preview
 | --- | --- |
 | Protocol and daemon | `kiko-protocol` defines versioned requests, events, interactions, and sandbox policies without UI dependencies. `SessionManager` replays `SessionStateSnapshot` on attach and broadcasts live events with sequence deduplication. |
 | Sandbox | `SandboxEnforcer` jails path reads, writes, `apply_patch` targets, subagents, and shell commands inside `--sandbox-root`, blocking `..` traversal, symlink escapes (including dangling symlinks), and privileged commands. |
+| Persistent loop | `/persistent` enforces open-todo and build/test gates, then runs up to 2 ephemeral Q&A self-check rounds (separate LLM calls outside main context) and up to 2 blind read-only verifier subagent rounds with zero access to the main conversation history. |
 | Compaction and pruning | Two-stage compaction runs on long sessions (>55% observation masking keeping `#N` handles, >72% structured `[Context Checkpoint]` pinning rules, todos, and modified files without splitting tool pairs). Optional context pruning (`Settings -> Context pruning`, off by default) trims duplicate reads and old errors per request. |
 | Memory | Pure-Rust 128-dim vector index with BM25, recency decay, secret redaction, and cosine deduplication. Stores concise `RULE: <do> | AVOID: <don't>` entries in `core` (max 12 pinned), `notes`, and `history` tiers. |
 | Local sessions | Saves structured turns, `interrupted` state, and full transcripts in `~/.local/state/kiko/sessions/<id>.json` (`0600`, pruned to 200). |

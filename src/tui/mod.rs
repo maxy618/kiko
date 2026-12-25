@@ -3109,7 +3109,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     "auto" | "build" => (theme_eye, Color::Rgb(34, 37, 54)),
                     "fast" => (Color::Rgb(103, 232, 249), Color::Rgb(24, 54, 66)),
                     "deep" | "architect" => (theme_feet, Color::Rgb(38, 42, 62)),
-                    "persist" => (pal().amber, Color::Rgb(58, 43, 22)),
+                    "persistent" | "persist" => (pal().amber, tint_bg(pal().amber)),
                     _ => (pal().text_muted, pal().surface_keycap),
                 };
                 if header_w >= h_used + m_txt.width() + 10 {

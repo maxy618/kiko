@@ -47,6 +47,7 @@ struct AutocompleteItem {
 }
 
 const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/persistent", "self-check Q&A + blind verifier"),
     ("/remember", "distill a rule into memory"),
     ("/research", "deep web + local research"),
     ("/swarm", "multi-agent workers & board"),
@@ -1523,7 +1524,7 @@ fn draw_fullscreen_prompt(
 
     let mascot_prof = match (profile, coder_mode) {
         (AgentProfile::Assistant, _) => crate::tui::mascot::MascotProfile::Assistant,
-        (AgentProfile::Coder, CoderSubMode::Build | CoderSubMode::Persist) => crate::tui::mascot::MascotProfile::CoderBuild,
+        (AgentProfile::Coder, CoderSubMode::Build) => crate::tui::mascot::MascotProfile::CoderBuild,
         (AgentProfile::Coder, CoderSubMode::Architect) => crate::tui::mascot::MascotProfile::CoderArchitect,
     };
     let cap_glyph = mascot_prof.walker_top_glyph();
@@ -1560,7 +1561,6 @@ fn draw_fullscreen_prompt(
     let sub_fg = match (profile, coder_mode, depth) {
         (AgentProfile::Coder, CoderSubMode::Build, _) => eye_rgb.as_str(),
         (AgentProfile::Coder, CoderSubMode::Architect, _) => body_rgb.as_str(),
-        (AgentProfile::Coder, CoderSubMode::Persist, _) => amber_rgb.as_str(),
         (AgentProfile::Assistant, _, AssistantDepth::Fast) => secondary_rgb.as_str(),
         (AgentProfile::Assistant, _, AssistantDepth::Deep | AssistantDepth::Auto) => eye_rgb.as_str(),
     };
@@ -1800,9 +1800,9 @@ fn draw_fullscreen_prompt(
         }
         BarVoiceState::Idle => {
             let placeholder = if profile == AgentProfile::Coder {
-                "ask anything, /swarm, @reviewer, or @playtest..."
+                "ask anything, /persistent, /swarm, or @playtest..."
             } else {
-                "ask anything, /research, /remember, or @mcp..."
+                "ask anything, /persistent, /research, or @mcp..."
             };
             let p_avail = inner_w.saturating_sub(12);
             if let Some(n) = notice {
@@ -2306,7 +2306,13 @@ mod tests {
     fn autocomplete_is_sorted_filtered_and_replaces_mid_prompt_token() {
         let all_slash = autocomplete_candidates("/", AgentProfile::Coder);
         let slash_names: Vec<&str> = all_slash.iter().map(|i| i.insert.as_str()).collect();
-        assert_eq!(slash_names, vec!["/remember", "/research", "/swarm"]);
+        assert_eq!(slash_names, vec!["/persistent", "/remember", "/research", "/swarm"]);
+
+        let p_hits = autocomplete_candidates("/p", AgentProfile::Coder);
+        assert_eq!(
+            p_hits.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(),
+            vec!["/persistent"]
+        );
 
         let plugins = autocomplete_candidates("@", AgentProfile::Coder);
         let names: Vec<&str> = plugins.iter().map(|i| i.insert.as_str()).collect();

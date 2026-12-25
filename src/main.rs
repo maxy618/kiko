@@ -36,7 +36,7 @@ struct Cli {
     #[arg(long)]
     profile: Option<String>,
 
-    /// Override mode (auto, fast, deep, build, architect, persist)
+    /// Override mode (auto, fast, deep, build, architect)
     #[arg(long)]
     mode: Option<String>,
 
@@ -653,7 +653,7 @@ fn apply_cli_overrides(
             cfg.assistant_depth = parsed;
         } else {
             return Err(anyhow::anyhow!(
-                "Invalid --mode value `{md}`. Use: auto, fast, deep, build, architect, persist."
+                "Invalid --mode value `{md}`. Use: auto, fast, deep, build, architect."
             ));
         }
     }

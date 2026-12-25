@@ -727,7 +727,7 @@ impl AgentProfile {
     pub fn hint(self) -> &'static str {
         match self {
             AgentProfile::Assistant => "compact Linux system assistant",
-            AgentProfile::Coder => "coding agent · build, architect, persist",
+            AgentProfile::Coder => "coding agent · build, architect",
         }
     }
 
@@ -797,34 +797,29 @@ impl AssistantDepth {
 #[serde(rename_all = "snake_case")]
 pub enum CoderSubMode {
     #[default]
-    #[serde(alias = "normal", alias = "code")]
+    #[serde(alias = "normal", alias = "code", alias = "persist", alias = "persistent", alias = "goal")]
     Build,
     #[serde(alias = "plan", alias = "review", alias = "audit", alias = "reviewer", alias = "readonly")]
     Architect,
-    #[serde(alias = "persistent", alias = "goal")]
-    Persist,
 }
 
 impl CoderSubMode {
     pub const ALL: &'static [CoderSubMode] = &[
         CoderSubMode::Build,
         CoderSubMode::Architect,
-        CoderSubMode::Persist,
     ];
 
     pub fn display_name(self) -> &'static str {
         match self {
             CoderSubMode::Build => "build",
             CoderSubMode::Architect => "architect",
-            CoderSubMode::Persist => "persist",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
             CoderSubMode::Build => CoderSubMode::Architect,
-            CoderSubMode::Architect => CoderSubMode::Persist,
-            CoderSubMode::Persist => CoderSubMode::Build,
+            CoderSubMode::Architect => CoderSubMode::Build,
         }
     }
 
@@ -832,15 +827,13 @@ impl CoderSubMode {
         match self {
             CoderSubMode::Build => "edit code, run builds, tests & verify",
             CoderSubMode::Architect => "read-only design, planning & code audit",
-            CoderSubMode::Persist => "autonomous coding until tasks, tests, and checks pass",
         }
     }
 
     pub fn from_cli_str(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
-            "build" | "normal" | "code" => Some(CoderSubMode::Build),
+            "build" | "normal" | "code" | "persist" | "persistent" => Some(CoderSubMode::Build),
             "architect" | "plan" | "review" | "audit" | "readonly" => Some(CoderSubMode::Architect),
-            "persist" | "persistent" => Some(CoderSubMode::Persist),
             _ => None,
         }
     }
@@ -1393,8 +1386,7 @@ mod tests {
         assert_eq!(AssistantDepth::Fast.next(), AssistantDepth::Deep);
         assert_eq!(AssistantDepth::Deep.next(), AssistantDepth::Auto);
         assert_eq!(CoderSubMode::Build.next(), CoderSubMode::Architect);
-        assert_eq!(CoderSubMode::Architect.next(), CoderSubMode::Persist);
-        assert_eq!(CoderSubMode::Persist.next(), CoderSubMode::Build);
+        assert_eq!(CoderSubMode::Architect.next(), CoderSubMode::Build);
         assert_eq!(AssistantDepth::from_cli_str("safe"), Some(AssistantDepth::Fast));
         assert_eq!(AssistantDepth::from_cli_str("normal"), Some(AssistantDepth::Fast));
         assert_eq!(AssistantDepth::from_cli_str("read-only"), Some(AssistantDepth::Fast));
@@ -1498,8 +1490,13 @@ mod tests {
         assert_eq!(AgentProfile::from_cli_str("coder"), Some(AgentProfile::Coder));
         assert_eq!(AgentProfile::from_cli_str("assistant"), Some(AgentProfile::Assistant));
         assert_eq!(CoderSubMode::from_cli_str("architect"), Some(CoderSubMode::Architect));
-        assert_eq!(CoderSubMode::from_cli_str("persist"), Some(CoderSubMode::Persist));
-        assert_eq!(CoderSubMode::from_cli_str("persistent"), Some(CoderSubMode::Persist));
+        assert_eq!(CoderSubMode::from_cli_str("persist"), Some(CoderSubMode::Build));
+        assert_eq!(CoderSubMode::from_cli_str("persistent"), Some(CoderSubMode::Build));
+        let legacy_persist: Config = toml::from_str(
+            "provider = \"open_router\"\nmodel = \"test/model\"\ncoder_mode = \"persist\"\n",
+        )
+        .unwrap();
+        assert_eq!(legacy_persist.coder_mode, CoderSubMode::Build);
         assert_eq!(UiTheme::TokyoNight.next(), UiTheme::Catppuccin);
         assert_eq!(UiTheme::from_cli_str("violet"), Some(UiTheme::TokyoNight));
         assert_eq!(UiTheme::from_cli_str("cyan"), Some(UiTheme::Nord));

@@ -47,6 +47,7 @@ fn default_scope_all() -> PluginScope {
 pub struct ParsedInputDirectives {
     pub cleaned_prompt: String,
     pub activate_plugins: Vec<String>,
+    pub activate_persistent: bool,
     pub activate_swarm: bool,
     pub activate_research: bool,
     pub activate_remember: bool,
@@ -148,7 +149,7 @@ impl PluginRegistry {
             .map(|p| format!("@{}", p.id))
             .collect();
         format!(
-            "Lazy plugins (@): {} | Commands: /swarm, /research, /remember",
+            "Lazy plugins (@): {} | Commands: /persistent, /swarm, /research, /remember",
             names.join(" ")
         )
     }
@@ -163,6 +164,10 @@ impl PluginRegistry {
             let lower = tok.to_lowercase();
             let clean = lower.trim_end_matches([',', '.', ';', ':']);
             if let Some(cmd) = clean.strip_prefix('/') {
+                if cmd == "persistent" {
+                    out.activate_persistent = true;
+                    continue;
+                }
                 if cmd == "remember" {
                     out.activate_remember = true;
                     continue;
@@ -445,6 +450,12 @@ mod tests {
         let s = reg.parse_directives("check tokio docs @search");
         assert!(s.force_search);
 
+        let p = reg.parse_directives("/persistent /swarm @reviewer fix auth");
+        assert!(p.activate_persistent);
+        assert!(p.activate_swarm);
+        assert!(p.activate_plugins.contains(&"reviewer".to_string()));
+        assert_eq!(p.cleaned_prompt, "fix auth");
+
         // Legacy aliases removed.
         assert!(!reg.parse_directives("@teamwork refactor parser").activate_swarm);
         assert!(!reg.parse_directives("/deep_research audit").activate_research);
@@ -458,6 +469,7 @@ mod tests {
         assert!(cat.len() < 260, "catalog too verbose: {cat}");
         assert!(cat.contains("@xlsx"));
         assert!(cat.contains("@mcp"));
+        assert!(cat.contains("/persistent"));
         assert!(cat.contains("/swarm"));
         assert!(cat.contains("/research"));
         assert!(cat.contains("/remember"));

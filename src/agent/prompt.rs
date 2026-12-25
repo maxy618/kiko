@@ -122,10 +122,6 @@ pub fn build_system_prompt(
                     "## Mode: CODER (architect, read-only design & review)\n\
                      Do NOT modify source files. Inspect the repository thoroughly (`list_dir`, `glob_files`, `grep_search`, `read_file`, `check_system`, `web_search`, `research`). Depending on the request, either deliver a concrete ordered file-and-line implementation plan (symbols, edge cases, verification commands) or a severity-ranked code audit (`critical` / `warning` / `nit`) citing exact `file:line`."
                 }
-                CoderSubMode::Persist => {
-                    "## Mode: CODER (persist, autonomous loop)\n\
-                     Stay on task until every requirement is implemented, built, tested, and verified. Maintain `update_todo` checklist, run builds/tests after edits, and run a focused diff/review audit (or `review_work` directly) on multi-file changes before calling `finish`."
-                }
             };
             let tools_rule = if coder_mode == CoderSubMode::Architect {
                 "- **Read-only workspace tools:** Use `read_file`, `glob_files`, `grep_search`, `list_dir`, `check_system`, and `task_subagent`. Editing tools, mutating shell commands, and `swarm` are blocked in architect mode."
@@ -519,7 +515,7 @@ pub fn build_tools(
             CoderSubMode::Architect => {
                 tools.retain(|t| !matches!(t.name.as_str(), "edit_file" | "write_file" | "apply_patch" | "run_command" | "code_exec"));
             }
-            CoderSubMode::Build | CoderSubMode::Persist => {}
+            CoderSubMode::Build => {}
         }
     }
 
@@ -555,12 +551,6 @@ mod tests {
         assert!(!arch_tools.iter().any(|t| t.name == "edit_file"));
         assert!(!arch_tools.iter().any(|t| t.name == "write_file"));
         assert!(!arch_tools.iter().any(|t| t.name == "run_command"));
-
-        let persist_tools = build_tools(AgentProfile::Coder, CoderSubMode::Persist, true, &[], &[], &reg);
-        assert!(persist_tools.iter().any(|t| t.name == "read_file"));
-        assert!(persist_tools.iter().any(|t| t.name == "edit_file"));
-        assert!(persist_tools.iter().any(|t| t.name == "apply_patch"));
-        assert!(persist_tools.iter().any(|t| t.name == "run_command"));
 
         let no_search = build_tools(AgentProfile::Assistant, CoderSubMode::Build, false, &[], &[], &reg);
         assert!(!no_search.iter().any(|t| t.name == "web_search"));

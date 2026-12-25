@@ -33,6 +33,7 @@ pub enum GuardDecision {
     },
 }
 
+#[derive(Clone)]
 pub struct PolicyGuard {
     original_prompt: String,
     install_backends: Vec<String>,
@@ -87,6 +88,10 @@ impl PolicyGuard {
         }
         self.original_prompt = new_prompt;
         self.rejections = 0;
+    }
+
+    pub fn clone_readonly(&self) -> Self {
+        self.clone()
     }
 
     /// Strict allow/deny check for `check_system` read-only tool calls.

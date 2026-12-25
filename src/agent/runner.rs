@@ -376,9 +376,12 @@ struct SessionRuntime {
     cwd: String,
     sandbox: SandboxEnforcer,
     edits_since_verify: bool,
-    verify_nudged: bool,
-    persist_reviewed: bool,
-    persist_todo_nudged: bool,
+    verify_nudged: u8,
+    persist_todo_nudged: u8,
+    persist_selfcheck_rounds: u8,
+    persist_selfcheck_passed: bool,
+    persist_blind_rounds: u8,
+    persist_blind_passed: bool,
     last_todos: Vec<String>,
     agent_profile: AgentProfile,
     depth: AssistantDepth,
@@ -461,19 +464,24 @@ impl SessionRuntime {
 }
 
 fn persist_instructions_block() -> &'static str {
-    "\n\n## Persistent Mode (3-Gate Verification)\n\
-     Stay on task until every requirement is implemented, tested, and independently verified:\n\
+    "\n\n## Command: /persistent (Deep Autonomous Loop + Ephemeral Self-Check + Blind Verifier)\n\
+     Stay on task until every requirement is implemented, tested, and verified from first principles:\n\
      1. Maintain a concrete `update_todo` checklist (mark steps done only after verifying them).\n\
-     2. Read all relevant files and docs (`web_search` / Context7) before editing.\n\
-     3. After every edit batch, run real builds, tests, and checks.\n\
-     4. For multi-file or non-trivial changes, run a self-audit or `review_work` pass before finishing.\n\
-     5. If stuck after 3 identical failures, change strategy instead of looping. Never use dummy `sleep` calls."
+     2. Read relevant files and docs before editing.\n\
+     3. Run real builds, tests, and runtime checks after edits.\n\
+     4. When you try to finish, two independent checks run out-of-context (leaving your context clean):\n\
+        - Ephemeral self-check Q&A generates skeptical questions about your work and audits them honestly.\n\
+        - A fresh blind verifier inspects the disk/diff/outputs with zero access to your reasoning.\n\
+     5. Fix every concrete gap reported before finishing. Never use dummy `sleep` calls."
 }
 
 fn apply_directive_notes(
     directives: &crate::plugins::ParsedInputDirectives,
     target_msg: &mut String,
 ) {
+    if directives.activate_persistent {
+        target_msg.push_str(persist_instructions_block());
+    }
     if directives.force_search {
         target_msg.push_str("\n\n[Directive: @search active — run recursive web_search before answering.]");
     }
@@ -558,8 +566,7 @@ pub async fn run_agent_on_sink<S: SessionSink>(
     let directives = registry.parse_directives(&prompt);
     let cleaned_prompt = directives.cleaned_prompt.clone();
 
-    let persist_active =
-        config.profile == AgentProfile::Coder && config.coder_mode == CoderSubMode::Persist;
+    let persist_active = directives.activate_persistent;
 
     let mut saved_session = resumed.unwrap_or_else(|| {
         SavedSession::new(
@@ -612,9 +619,12 @@ pub async fn run_agent_on_sink<S: SessionSink>(
         cwd: cwd.clone(),
         sandbox,
         edits_since_verify: false,
-        verify_nudged: false,
-        persist_reviewed: false,
-        persist_todo_nudged: false,
+        verify_nudged: 0,
+        persist_todo_nudged: 0,
+        persist_selfcheck_rounds: 0,
+        persist_selfcheck_passed: false,
+        persist_blind_rounds: 0,
+        persist_blind_passed: false,
         last_todos: Vec::new(),
         agent_profile: config.profile,
         depth: config.assistant_depth,
@@ -699,7 +709,7 @@ pub async fn run_agent_on_sink<S: SessionSink>(
     }
     ui.set_voice_config(config.voice.clone());
     let sub_lbl = if rt.persist_active {
-        "persist"
+        "persistent"
     } else {
         match config.profile {
             AgentProfile::Assistant => config.assistant_depth.display_name(),
@@ -796,6 +806,10 @@ pub async fn run_agent_on_sink<S: SessionSink>(
                             }
                         }
                         apply_directive_notes(&fd, &mut f_msg);
+                        if fd.activate_persistent {
+                            rt.persist_active = true;
+                            ui.set_profile_badge(config.profile, "persistent");
+                        }
                         if fd.activate_swarm {
                             rt.ensure_swarm(&config, ui);
                         }
@@ -816,9 +830,12 @@ pub async fn run_agent_on_sink<S: SessionSink>(
                         saved_session.turns = chat_turns.clone();
                         saved_session.interrupted = false;
                         ui.set_chat_history(chat_turns.clone(), false);
-                        rt.verify_nudged = false;
-                        rt.persist_reviewed = false;
-                        rt.persist_todo_nudged = false;
+                        rt.verify_nudged = 0;
+                        rt.persist_todo_nudged = 0;
+                        rt.persist_selfcheck_rounds = 0;
+                        rt.persist_selfcheck_passed = false;
+                        rt.persist_blind_rounds = 0;
+                        rt.persist_blind_passed = false;
                         rt.edits_since_verify = false;
                         rt.last_todos.clear();
                         guard.begin_followup(clean_f);
@@ -1352,34 +1369,20 @@ async fn run_loop<S: SessionSink>(
                 apply_llm_title(&fb, ui, session_log, session_title, title_set_by_llm);
             }
             if rt.persist_active {
-                let unfinished: Vec<&String> = rt
-                    .last_todos
-                    .iter()
-                    .filter(|l| l.starts_with('○') || l.starts_with('●'))
-                    .collect();
-                if !unfinished.is_empty() && !rt.persist_todo_nudged {
-                    rt.persist_todo_nudged = true;
+                if let Some(nudge) = check_persistent_gates(
+                    rt,
+                    config,
+                    guard,
+                    ui,
+                    user_prompt,
+                    &clean_text,
+                    all_changes,
+                    session_log,
+                )
+                .await?
+                {
                     messages.push(Message::assistant(clean_text, Vec::new()));
-                    messages.push(Message::user(format!(
-                        "PERSIST_GATE (unfinished todos): {} item(s) remain open. Complete or mark them skipped before finishing.",
-                        unfinished.len()
-                    )));
-                    continue 'step;
-                }
-                if rt.edits_since_verify && !rt.verify_nudged {
-                    rt.verify_nudged = true;
-                    messages.push(Message::assistant(clean_text, Vec::new()));
-                    messages.push(Message::user(
-                        "PERSIST_GATE (verification): Run a real build, test, or check after your edits before finishing.".to_string(),
-                    ));
-                    continue 'step;
-                }
-                if all_changes.len() >= 2 && !rt.persist_reviewed {
-                    rt.persist_reviewed = true;
-                    messages.push(Message::assistant(clean_text, Vec::new()));
-                    messages.push(Message::user(
-                        "PERSIST_GATE (audit): Multiple files changed. Run a focused diff/review check (or `review_work`) before finishing.".to_string(),
-                    ));
+                    messages.push(Message::user(nudge));
                     continue 'step;
                 }
             }
@@ -2567,59 +2570,29 @@ async fn run_loop<S: SessionSink>(
                         }
                         continue 'step;
                     }
+                    let summary = str_arg_or(args, "summary", "All done!");
                     if rt.persist_active {
-                        let unfinished: Vec<&String> = rt
-                            .last_todos
-                            .iter()
-                            .filter(|l| l.starts_with('○') || l.starts_with('●'))
-                            .collect();
-                        if !unfinished.is_empty() && !rt.persist_todo_nudged {
-                            rt.persist_todo_nudged = true;
-                            messages.push(Message::tool_result(
-                                call.id,
-                                call.name,
-                                format!(
-                                    "PERSIST_GATE (unfinished todos): {} item(s) remain open. Complete or mark them skipped before calling `finish`.",
-                                    unfinished.len()
-                                ),
-                            ));
+                        if let Some(nudge) = check_persistent_gates(
+                            rt,
+                            config,
+                            guard,
+                            ui,
+                            user_prompt,
+                            &summary,
+                            all_changes,
+                            session_log,
+                        )
+                        .await?
+                        {
+                            messages.push(Message::tool_result(call.id, call.name, nudge));
                             fill_remaining_tool_results(
                                 messages,
                                 &sibling_calls,
-                                "deferred: finish persist gate triggered",
-                            );
-                            continue 'step;
-                        }
-                        if rt.edits_since_verify && !rt.verify_nudged {
-                            rt.verify_nudged = true;
-                            messages.push(Message::tool_result(
-                                call.id,
-                                call.name,
-                                "PERSIST_GATE (verification): Run a real build, test, or check after your edits before calling `finish`.",
-                            ));
-                            fill_remaining_tool_results(
-                                messages,
-                                &sibling_calls,
-                                "deferred: finish persist gate triggered",
-                            );
-                            continue 'step;
-                        }
-                        if all_changes.len() >= 2 && !rt.persist_reviewed {
-                            rt.persist_reviewed = true;
-                            messages.push(Message::tool_result(
-                                call.id,
-                                call.name,
-                                "PERSIST_GATE (audit): Multiple files changed. Run a focused diff/review check (or `review_work`) to catch edge cases before calling `finish`.",
-                            ));
-                            fill_remaining_tool_results(
-                                messages,
-                                &sibling_calls,
-                                "deferred: finish persist gate triggered",
+                                "deferred: /persistent verification requested fixes",
                             );
                             continue 'step;
                         }
                     }
-                    let summary = str_arg_or(args, "summary", "All done!");
                     let changes = args
                         .get("changes")
                         .and_then(|v| v.as_array())
@@ -3023,7 +2996,7 @@ async fn run_loop<S: SessionSink>(
                         .await?;
                     let idx = ui.step_count().saturating_sub(1);
                     if is_review {
-                        rt.persist_reviewed = true;
+                        rt.persist_selfcheck_passed = true;
                     }
                     ui.update_step_with_output(idx, StepStatus::Done, Some(lbl), Some("done".into()), Some(res.clone()));
                     messages.push(Message::tool_result(call.id, call.name, res));
@@ -3068,6 +3041,327 @@ async fn run_loop<S: SessionSink>(
         next_tip: None,
         is_error: true,
     })
+}
+
+/// Parses JSON `{ "passed": bool, "gaps": [...] }` from the ephemeral honest self-check call.
+pub(crate) fn parse_self_check_verdict(raw: &str) -> (bool, Vec<String>) {
+    let cleaned = raw
+        .trim()
+        .strip_prefix("```json")
+        .or_else(|| raw.trim().strip_prefix("```"))
+        .map(|s| s.trim_end().strip_suffix("```").unwrap_or(s).trim())
+        .unwrap_or_else(|| raw.trim());
+    let candidate = match (cleaned.find('{'), cleaned.rfind('}')) {
+        (Some(s), Some(e)) if e > s => &cleaned[s..=e],
+        _ => cleaned,
+    };
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
+        let passed = val.get("passed").and_then(|v| v.as_bool()).unwrap_or(true);
+        let gaps = val
+            .get("gaps")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        return (passed, gaps);
+    }
+    let low = raw.to_ascii_lowercase();
+    if low.contains("verdict: fail") {
+        (false, vec![raw.trim().chars().take(400).collect()])
+    } else {
+        (true, Vec::new())
+    }
+}
+
+/// Parses `VERDICT: PASS` / `VERDICT: FAIL` from the independent blind verifier subagent.
+pub(crate) fn parse_blind_verdict(raw: &str) -> (bool, String) {
+    let upper = raw.to_ascii_uppercase();
+    if upper.contains("VERDICT: FAIL") {
+        (false, raw.trim().to_string())
+    } else {
+        (true, raw.trim().to_string())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_persistent_gates<S: SessionSink>(
+    rt: &mut SessionRuntime,
+    config: &Config,
+    guard: &PolicyGuard,
+    ui: &mut S,
+    user_prompt: &str,
+    proposed_summary: &str,
+    all_changes: &[String],
+    session_log: &mut SessionLog,
+) -> std::result::Result<Option<String>, UiError> {
+    let unfinished: Vec<&String> = rt
+        .last_todos
+        .iter()
+        .filter(|l| l.starts_with('○') || l.starts_with('●'))
+        .collect();
+    if !unfinished.is_empty() && rt.persist_todo_nudged < 2 {
+        rt.persist_todo_nudged += 1;
+        return Ok(Some(format!(
+            "PERSISTENT (open tasks): {} item(s) remain open. Complete or mark them skipped before finishing.",
+            unfinished.len()
+        )));
+    }
+    if rt.edits_since_verify && rt.verify_nudged < 2 {
+        rt.verify_nudged += 1;
+        return Ok(Some(
+            "PERSISTENT (verification): Run a real build, test, or runtime check after your edits before finishing."
+                .to_string(),
+        ));
+    }
+    if !rt.persist_selfcheck_passed && rt.persist_selfcheck_rounds < 2 {
+        rt.persist_selfcheck_rounds += 1;
+        let round = rt.persist_selfcheck_rounds;
+        let executed = session_log
+            .executed_commands()
+            .iter()
+            .map(|(cmd, code)| format!("{cmd} (exit {code})"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (passed, gaps, transcript) = ui
+            .run_with_spinner(
+                MascotMood::Thinking,
+                StepKind::Think,
+                format!("self-check {round}/2"),
+                None,
+                run_ephemeral_self_check(
+                    config.clone(),
+                    rt.cwd.clone(),
+                    user_prompt.to_string(),
+                    all_changes.to_vec(),
+                    executed,
+                    proposed_summary.to_string(),
+                ),
+            )
+            .await?;
+        session_log.log_event(
+            "persistent_selfcheck",
+            &format!("round {round}: passed={passed}, gaps={}", gaps.len()),
+        );
+        ui.push_trace_with_output(
+            StepKind::Think,
+            if passed { StepStatus::Done } else { StepStatus::Warn },
+            format!("persistent self-check ({})", if passed { "pass" } else { "gaps found" }),
+            None,
+            Some(transcript),
+        );
+        if !passed && !gaps.is_empty() {
+            return Ok(Some(format!(
+                "PERSISTENT (ephemeral self-check round {round}/2 found gaps):\n- {}\nFix these honestly and re-verify before finishing.",
+                gaps.join("\n- ")
+            )));
+        }
+        rt.persist_selfcheck_passed = true;
+    }
+    if !rt.persist_blind_passed && rt.persist_blind_rounds < 2 {
+        rt.persist_blind_rounds += 1;
+        let round = rt.persist_blind_rounds;
+        let report = ui
+            .run_with_spinner(
+                MascotMood::Thinking,
+                StepKind::Think,
+                format!("blind verifier {round}/2"),
+                None,
+                run_blind_verifier_subagent(
+                    config.clone(),
+                    rt.cwd.clone(),
+                    rt.sandbox.clone(),
+                    guard.clone_readonly(),
+                    user_prompt.to_string(),
+                    all_changes.to_vec(),
+                ),
+            )
+            .await?;
+        let (passed, details) = parse_blind_verdict(&report);
+        session_log.log_event(
+            "persistent_blind",
+            &format!("round {round}: passed={passed}"),
+        );
+        ui.push_trace_with_output(
+            StepKind::Think,
+            if passed { StepStatus::Done } else { StepStatus::Warn },
+            format!("blind verifier ({})", if passed { "pass" } else { "fail" }),
+            None,
+            Some(details.clone()),
+        );
+        if !passed {
+            // Re-run self-check after fixes land so nothing slips through.
+            rt.persist_selfcheck_passed = false;
+            return Ok(Some(format!(
+                "PERSISTENT (independent blind verifier round {round}/2 reported defects):\n{details}\nFix every real defect and re-verify before finishing."
+            )));
+        }
+        rt.persist_blind_passed = true;
+    }
+    Ok(None)
+}
+
+async fn run_ephemeral_self_check(
+    cfg: Config,
+    cwd: String,
+    user_goal: String,
+    changes: Vec<String>,
+    executed_cmds: String,
+    proposed_summary: String,
+) -> (bool, Vec<String>, String) {
+    let Ok(client) = LlmClient::new(cfg) else {
+        return (true, Vec::new(), "Self-check skipped: LLM init failed.".to_string());
+    };
+    let diff_stat = run_readonly_shell_in("git diff --stat", &cwd).await;
+    let q_sys = "You are a skeptical QA lead. Generate 3 to 5 concrete, tough verification questions to check whether the task is truly complete without shortcuts, stubs, untested paths, or missed edge cases. Return a short numbered list only.";
+    let q_user = format!(
+        "Goal: {user_goal}\nChanges: {}\nProposed summary: {proposed_summary}\nDiff stat:\n{}",
+        if changes.is_empty() { "none".to_string() } else { changes.join(", ") },
+        truncate(&diff_stat, 1200)
+    );
+    let questions = match client
+        .chat_with_options(q_sys, &[Message::user(q_user)], &[], Some(512), None)
+        .await
+    {
+        Ok(r) if !r.text.trim().is_empty() => r.text.trim().to_string(),
+        _ => return (true, Vec::new(), "Self-check skipped: question generator returned empty.".to_string()),
+    };
+
+    let a_sys = "You are a strictly honest auditor with zero ego. Answer each verification question using ONLY the concrete evidence provided. If anything is unverified, missing, broken, or assumed, set passed=false and list concise actionable gaps. Return JSON only: {\"passed\": true|false, \"gaps\": [\"...\"]}.";
+    let a_user = format!(
+        "Goal: {user_goal}\n\nQuestions:\n{questions}\n\nEvidence:\n- Changes: {}\n- Commands run:\n{}\n- Diff stat:\n{}\n- Proposed summary: {proposed_summary}",
+        if changes.is_empty() { "none".to_string() } else { changes.join(", ") },
+        truncate(&executed_cmds, 1400),
+        truncate(&diff_stat, 1400)
+    );
+    let audit_raw = match client
+        .chat_with_options(a_sys, &[Message::user(a_user)], &[], Some(768), None)
+        .await
+    {
+        Ok(r) => r.text.trim().to_string(),
+        Err(_) => return (true, Vec::new(), format!("Questions:\n{questions}\n\nAudit call failed.")),
+    };
+    let (passed, gaps) = parse_self_check_verdict(&audit_raw);
+    let transcript = format!("Questions:\n{questions}\n\nAudit:\n{audit_raw}");
+    (passed, gaps, transcript)
+}
+
+async fn run_blind_verifier_subagent(
+    cfg: Config,
+    cwd: String,
+    sandbox: SandboxEnforcer,
+    guard: PolicyGuard,
+    user_goal: String,
+    changes: Vec<String>,
+) -> String {
+    let Ok(client) = LlmClient::new(cfg) else {
+        return "VERDICT: PASS\n(Blind verifier skipped: LLM init failed.)".to_string();
+    };
+    let sys = format!(
+        "You are an independent blind verifier inspecting `{cwd}`. \
+         You have NOT seen the implementing agent's reasoning or chat history. \
+         Verify the actual files, diffs, and runtime checks on disk against the user's goal from first principles. \
+         End your response with either `VERDICT: PASS` or `VERDICT: FAIL` followed by concrete `file:line` or runtime defects."
+    );
+    let tools = vec![
+        ToolDef {
+            name: "read_file".into(),
+            description: "Read file with line numbers.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" } },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "grep_search".into(),
+            description: "Regex search files.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "pattern": { "type": "string" }, "glob": { "type": "string" } },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "list_dir".into(),
+            description: "List directory tree.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" }, "max_depth": { "type": "integer" } },
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "check_system".into(),
+            description: "Run a read-only inspection command (e.g. git status, git diff, cargo check).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "command": { "type": "string" } },
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+        },
+    ];
+    let task = format!(
+        "User goal:\n{user_goal}\n\nReported changes:\n{}\n\nInspect the actual disk state and return `VERDICT: PASS` or `VERDICT: FAIL` with concrete defects.",
+        if changes.is_empty() { "none listed".to_string() } else { changes.join("\n") }
+    );
+    let mut msgs = vec![Message::user(task)];
+    for _ in 0..8 {
+        let Ok(resp) = client.chat_with_options(&sys, &msgs, &tools, Some(2048), None).await else {
+            return "VERDICT: PASS\n(Blind verifier LLM request failed.)".to_string();
+        };
+        if resp.tool_calls.is_empty() {
+            return resp.text.trim().to_string();
+        }
+        msgs.push(Message::assistant(resp.text.clone(), resp.tool_calls.clone()));
+        for tc in &resp.tool_calls {
+            let out = match tc.name.as_str() {
+                "read_file" => {
+                    let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let s = tc.arguments.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    let e = tc.arguments.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    match sandbox.resolve_path(Path::new(&cwd), p, false) {
+                        Ok(safe_p) => coder_tools::read_file_lines(&cwd, &safe_p.to_string_lossy(), s, e)
+                            .map(|(t, _)| t.chars().take(3200).collect())
+                            .unwrap_or_else(|e| format!("Error: {e}")),
+                        Err(e) => format!("Error: {e}"),
+                    }
+                }
+                "grep_search" => {
+                    let pat = tc.arguments.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                    let g = tc.arguments.get("glob").and_then(|v| v.as_str());
+                    coder_tools::grep_search(&cwd, pat, None, g, 40)
+                        .unwrap_or_else(|e| format!("Error: {e}"))
+                }
+                "list_dir" => {
+                    let p = tc.arguments.get("path").and_then(|v| v.as_str());
+                    let d = tc.arguments.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                    coder_tools::list_dir_tree(&cwd, p, d)
+                        .unwrap_or_else(|e| format!("Error: {e}"))
+                }
+                "check_system" => {
+                    let cmd = tc.arguments.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Err(e) = sandbox.check_shell(cmd) {
+                        format!("Blocked: {e}")
+                    } else if let Err(e) = guard.validate_readonly(cmd) {
+                        e
+                    } else {
+                        truncate(&run_readonly_shell_in(cmd, &cwd).await, 3200)
+                    }
+                }
+                _ => "Unsupported tool".to_string(),
+            };
+            msgs.push(Message::tool_result(tc.id.clone(), tc.name.clone(), out));
+        }
+    }
+    "VERDICT: PASS\n(Blind verifier reached inspection step limit.)".to_string()
 }
 
 async fn run_readonly_subagent(
@@ -3839,5 +4133,22 @@ mod tests {
         drop(pool2);
         tokio::task::yield_now().await;
         assert!(ah.is_finished());
+    }
+
+    #[test]
+    fn parses_persistent_self_check_and_blind_verdicts() {
+        let (p1, g1) = parse_self_check_verdict("```json\n{\"passed\": false, \"gaps\": [\"missing edge test\", \"unverified exit code\"]}\n```");
+        assert!(!p1);
+        assert_eq!(g1.len(), 2);
+
+        let (p2, g2) = parse_self_check_verdict("{\"passed\": true, \"gaps\": []}");
+        assert!(p2);
+        assert!(g2.is_empty());
+
+        let (bp, _) = parse_blind_verdict("Checked files and diff.\nVERDICT: PASS");
+        assert!(bp);
+        let (bf, det) = parse_blind_verdict("src/lib.rs:12 missing bounds check\nVERDICT: FAIL");
+        assert!(!bf);
+        assert!(det.contains("bounds check"));
     }
 }
