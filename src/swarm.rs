@@ -786,6 +786,8 @@ async fn run_worker_loop(
                         let cmd = tc.arguments.get("command").and_then(|v| v.as_str()).unwrap_or("");
                         if let Err(e) = sandbox.check_shell(cmd) {
                             format!("Blocked: {e}")
+                        } else if crate::agent::guard::is_catastrophic_command(&cmd.to_lowercase()) {
+                            "Blocked: catastrophic command denied".to_string()
                         } else if crate::agent::runner::command_uses_sudo(cmd) {
                             "Blocked: workers cannot run privileged commands".to_string()
                         } else {

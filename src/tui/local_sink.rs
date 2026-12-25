@@ -246,7 +246,8 @@ impl SessionSink for LocalTuiSink {
     {
         let ui_mood = map_mood(mood);
         self.ui.set_mood(ui_mood);
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(75));
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(80));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             self.ui.poll_trace_events().map_err(map_err)?;
             self.ui.advance_tick();
@@ -339,9 +340,10 @@ impl SessionSink for LocalTuiSink {
         summary: String,
         next_tip: Option<String>,
         is_error: bool,
+        prefill: Option<&str>,
     ) -> SinkResult<Option<String>> {
         self.ui
-            .ask_followup(summary, next_tip, is_error)
+            .ask_followup(summary, next_tip, is_error, prefill)
             .await
             .map_err(map_err)
     }

@@ -2,7 +2,7 @@
 
 use crate::agent::runner::run_agent_on_sink;
 use crate::agent::sink::{SessionEventSink, SessionSink};
-use crate::config::{AgentProfile, AssistantDepth, CoderSubMode, Config, ProviderKind, ReasoningEffort, UiTheme};
+use crate::config::{AgentProfile, ApprovalMode, AssistantDepth, CoderSubMode, Config, ProviderKind, ReasoningEffort, UiTheme};
 use crate::llm::models::fetch_provider_models_detailed;
 use crate::memory::{MemoryStore, MemoryTier};
 use crate::plugins::PluginRegistry;
@@ -242,6 +242,7 @@ impl SessionManager {
             "profile": cfg.profile.display_name(),
             "depth": cfg.assistant_depth.display_name(),
             "coder_sub_mode": cfg.coder_mode.display_name(),
+            "approval_mode": cfg.approval_mode.display_name(),
             "effort": cfg.reasoning_effort.display_name(),
             "search_enabled": cfg.search.enabled,
             "search_provider": cfg.search.provider.display_name(),
@@ -264,11 +265,13 @@ impl SessionManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_config_overrides(
         cfg: &mut Config,
         profile: Option<&str>,
         depth: Option<&str>,
         coder_sub_mode: Option<&str>,
+        approval_mode: Option<&str>,
         model: Option<&str>,
         effort: Option<&str>,
         search_enabled: Option<bool>,
@@ -284,6 +287,10 @@ impl SessionManager {
         if let Some(cm) = coder_sub_mode {
             cfg.coder_mode = CoderSubMode::from_cli_str(cm)
                 .ok_or_else(|| format!("Invalid coder_sub_mode '{cm}'"))?;
+        }
+        if let Some(am) = approval_mode {
+            cfg.approval_mode = ApprovalMode::from_cli_str(am)
+                .ok_or_else(|| format!("Invalid approval_mode '{am}'"))?;
         }
         if let Some(m) = model {
             cfg.model = m.to_string();
@@ -404,6 +411,7 @@ impl SessionManager {
             params.profile.as_deref(),
             params.depth.as_deref(),
             params.coder_sub_mode.as_deref(),
+            params.approval_mode.as_deref(),
             params.model.as_deref(),
             params.effort.as_deref(),
             params.search_enabled,
@@ -637,41 +645,80 @@ impl SessionManager {
             ClientMethod::ListActiveSessions => Ok(self.list_active_json()),
             ClientMethod::GetSystemInfo => Ok(self.system_info_json()),
             ClientMethod::GetConfig => Ok(self.config_masked_json()),
-            ClientMethod::UpdateConfig { patch } => match Config::load() {
-                Ok(Some(mut cfg)) => (|| -> Result<Value, String> {
-                    let prev_model = cfg.model.clone();
-                    Self::apply_config_overrides(
-                        &mut cfg,
-                        patch.get("profile").and_then(|v| v.as_str()),
-                        patch.get("depth").and_then(|v| v.as_str()),
-                        patch.get("coder_sub_mode").and_then(|v| v.as_str()),
-                        patch.get("model").and_then(|v| v.as_str()),
-                        patch.get("effort").and_then(|v| v.as_str()),
-                        patch.get("search_enabled").and_then(|v| v.as_bool()),
-                    )?;
-                    if cfg.model != prev_model {
-                        cfg.clear_effort_cache();
-                        cfg.clear_context_window_cache();
+            ClientMethod::UpdateConfig { patch } => (|| -> Result<Value, String> {
+                let mut cfg = match Config::load().map_err(|e| e.to_string())? {
+                    Some(existing) => existing,
+                    None => {
+                        let provider = match patch.get("provider").and_then(|v| v.as_str()) {
+                            Some(p) => ProviderKind::from_cli_str(p)
+                                .ok_or_else(|| format!("Unknown provider '{p}'"))?,
+                            None => ProviderKind::OpenRouter,
+                        };
+                        let model = patch
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("openai/gpt-4o-mini")
+                            .to_string();
+                        Config::empty(provider, model)
                     }
-                    if let Some(au) = patch.get("auto_check_updates").and_then(|v| v.as_bool()) {
-                        cfg.auto_check_updates = au;
+                };
+                let prev_model = cfg.model.clone();
+                if let Some(p) = patch.get("provider").and_then(|v| v.as_str()) {
+                    cfg.provider = ProviderKind::from_cli_str(p)
+                        .ok_or_else(|| format!("Unknown provider '{p}'"))?;
+                    if patch.get("base_url").is_none() {
+                        cfg.base_url = None;
                     }
-                    if let Some(dcp) = patch.get("dynamic_context_pruning").and_then(|v| v.as_bool()) {
-                        cfg.dynamic_context_pruning = dcp;
-                    }
-                    if let Some(sm) = patch.get("show_mascot").and_then(|v| v.as_bool()) {
-                        cfg.ui.show_mascot = sm;
-                    }
-                    if let Some(th) = patch.get("theme").and_then(|v| v.as_str()) {
-                        cfg.ui.theme = UiTheme::from_cli_str(th)
-                            .ok_or_else(|| format!("Invalid theme '{th}'"))?;
-                    }
-                    cfg.save()
-                        .map(|_| Self::format_config_masked(&cfg))
-                        .map_err(|e| e.to_string())
-                })(),
-                _ => Err("Config not found; run `kiko setup`".to_string()),
-            },
+                }
+                if let Some(key) = patch.get("api_key").and_then(|v| v.as_str()) {
+                    let trimmed = key.trim();
+                    cfg.api_key = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                if let Some(url) = patch.get("base_url").and_then(|v| v.as_str()) {
+                    let trimmed = url.trim();
+                    cfg.base_url = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                Self::apply_config_overrides(
+                    &mut cfg,
+                    patch.get("profile").and_then(|v| v.as_str()),
+                    patch.get("depth").and_then(|v| v.as_str()),
+                    patch.get("coder_sub_mode").and_then(|v| v.as_str()),
+                    patch.get("approval_mode").and_then(|v| v.as_str()),
+                    patch.get("model").and_then(|v| v.as_str()),
+                    patch.get("effort").and_then(|v| v.as_str()),
+                    patch.get("search_enabled").and_then(|v| v.as_bool()),
+                )?;
+                if cfg.model != prev_model {
+                    cfg.clear_effort_cache();
+                    cfg.clear_context_window_cache();
+                }
+                if let Some(au) = patch.get("auto_check_updates").and_then(|v| v.as_bool()) {
+                    cfg.auto_check_updates = au;
+                }
+                if let Some(dcp) = patch.get("dynamic_context_pruning").and_then(|v| v.as_bool()) {
+                    cfg.dynamic_context_pruning = dcp;
+                }
+                if let Some(sm) = patch.get("show_mascot").and_then(|v| v.as_bool()) {
+                    cfg.ui.show_mascot = sm;
+                }
+                if let Some(th) = patch.get("theme").and_then(|v| v.as_str()) {
+                    cfg.ui.theme = UiTheme::from_cli_str(th)
+                        .ok_or_else(|| format!("Invalid theme '{th}'"))?;
+                }
+                cfg.save()
+                    .map(|_| Self::format_config_masked(&cfg))
+                    .map_err(|e| e.to_string())
+            })(),
             ClientMethod::ListPlugins => Ok(self.list_plugins_json()),
             ClientMethod::ListMemory { query } => Ok(self.list_memory_json(query.as_deref())),
             ClientMethod::RememberFact { fact } => {

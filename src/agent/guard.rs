@@ -1,3 +1,4 @@
+use crate::config::ApprovalMode;
 use regex::bytes::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -38,6 +39,7 @@ pub struct PolicyGuard {
     original_prompt: String,
     install_backends: Vec<String>,
     pub coder_mode: bool,
+    pub approval_mode: ApprovalMode,
     pub workspace_root: Option<PathBuf>,
     pub asked_user_count: usize,
     pub user_answers: Vec<String>,
@@ -58,11 +60,28 @@ impl PolicyGuard {
         coder_mode: bool,
         workspace_root: Option<PathBuf>,
     ) -> Self {
+        Self::new_with_policy(
+            original_prompt,
+            install_backends,
+            coder_mode,
+            ApprovalMode::Auto,
+            workspace_root,
+        )
+    }
+
+    pub fn new_with_policy(
+        original_prompt: String,
+        install_backends: Vec<String>,
+        coder_mode: bool,
+        approval_mode: ApprovalMode,
+        workspace_root: Option<PathBuf>,
+    ) -> Self {
         let backend_chosen_ever = prompt_names_backend(&original_prompt);
         Self {
             original_prompt,
             install_backends,
             coder_mode,
+            approval_mode,
             workspace_root,
             asked_user_count: 0,
             user_answers: Vec::new(),
@@ -203,7 +222,29 @@ impl PolicyGuard {
             effective = ImpactLevel::Hardware;
         }
 
-        // In coder mode, allow safe workspace-local dev/build/test commands automatically.
+        match self.approval_mode {
+            ApprovalMode::Turbo => {
+                if is_catastrophic_command(&lower_cmd) {
+                    return GuardDecision::RejectToLlm(format!(
+                        "HARD_DENY: `{cmd}` matches a catastrophic irreversible operation and is blocked even in turbo mode."
+                    ));
+                }
+                return GuardDecision::AllowAuto;
+            }
+            ApprovalMode::Review => {
+                return GuardDecision::RequireConfirm {
+                    effective_impact: effective,
+                    warning: if effective.is_high_risk() {
+                        Some("Review mode: verify carefully before running.".to_string())
+                    } else {
+                        None
+                    },
+                };
+            }
+            ApprovalMode::Auto => {}
+        }
+
+        // In coder mode (auto), allow safe workspace-local dev/build/test commands automatically.
         if self.coder_mode
             && effective == ImpactLevel::Normal
             && !lower_cmd.contains("sudo ")
@@ -283,6 +324,16 @@ impl PolicyGuard {
             || lower.starts_with("/usr/");
         if is_system_path && effective == ImpactLevel::Normal {
             effective = ImpactLevel::Hardware;
+        }
+        match self.approval_mode {
+            ApprovalMode::Turbo => return GuardDecision::AllowAuto,
+            ApprovalMode::Review => {
+                return GuardDecision::RequireConfirm {
+                    effective_impact: effective,
+                    warning: None,
+                };
+            }
+            ApprovalMode::Auto => {}
         }
         if self.coder_mode
             && !is_system_path
@@ -519,6 +570,22 @@ fn is_hardware_command(lower_cmd: &str) -> bool {
     re.is_match(lower_cmd.as_bytes())
 }
 
+pub(crate) fn is_catastrophic_command(lower_cmd: &str) -> bool {
+    static CAT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CAT_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?-u)\b(mkfs|wipefs|fdisk|parted|gdisk|sfdisk)\b",
+            r"|\bdd\s+.*of=/dev/(sd|nvme|vd|hd)",
+            r"|>\s*/dev/(sd|nvme|vd|hd)",
+            r"|\brm\s+(-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-[a-z]*r\s+-[a-z]*f|-[a-z]*f\s+-[a-z]*r|--recursive\s+--force|--force\s+--recursive)\s+(/\*?(\s|[;&|]|$)|~/?(\s|[;&|]|$)|\$home/?(\s|[;&|]|$))",
+            r"|shutil\.rmtree\(\s*['\x22](/|~)['\x22]",
+            r"|:\(\)\s*\{\s*:\|:&\s*\};:"
+        ))
+        .unwrap()
+    });
+    re.is_match(lower_cmd.as_bytes())
+}
+
 fn is_destructive_command(lower_cmd: &str) -> bool {
     static DESTR_RE: OnceLock<Regex> = OnceLock::new();
     let re = DESTR_RE.get_or_init(|| {
@@ -550,6 +617,54 @@ mod tests {
         assert!(guard.validate_readonly("awk '$3 > 10 {print $1}' /proc/meminfo").is_ok());
         assert!(guard.validate_readonly("pacman -Qs telegram").is_ok());
         assert!(guard.validate_readonly("dnf search telegram").is_ok());
+    }
+
+    #[test]
+    fn approval_modes_enforce_review_auto_and_turbo_hard_deny() {
+        let mut review = PolicyGuard::new_with_policy(
+            "run tests".into(),
+            backends(),
+            true,
+            ApprovalMode::Review,
+            Some(PathBuf::from("/tmp/proj")),
+        );
+        assert!(matches!(
+            review.validate_mutation("cargo test", "normal"),
+            GuardDecision::RequireConfirm { .. }
+        ));
+        assert!(matches!(
+            review.validate_file_edit("/tmp/proj/src/lib.rs", "normal"),
+            GuardDecision::RequireConfirm { .. }
+        ));
+        assert!(review.validate_readonly("git status").is_ok());
+
+        let mut turbo = PolicyGuard::new_with_policy(
+            "fix config".into(),
+            backends(),
+            false,
+            ApprovalMode::Turbo,
+            Some(PathBuf::from("/tmp/proj")),
+        );
+        assert_eq!(
+            turbo.validate_mutation("cargo test && echo done", "normal"),
+            GuardDecision::AllowAuto
+        );
+        assert_eq!(
+            turbo.validate_file_edit("/etc/hosts", "hardware"),
+            GuardDecision::AllowAuto
+        );
+        assert!(matches!(
+            turbo.validate_mutation("sudo rm -rf /", "destructive"),
+            GuardDecision::RejectToLlm(_)
+        ));
+        assert!(matches!(
+            turbo.validate_mutation("mkfs.ext4 /dev/sda1", "destructive"),
+            GuardDecision::RejectToLlm(_)
+        ));
+        assert!(matches!(
+            turbo.validate_mutation("dd if=/dev/zero of=/dev/nvme0n1", "destructive"),
+            GuardDecision::RejectToLlm(_)
+        ));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const MAX_JOURNAL_ENTRIES: usize = 50;
+const MAX_JOURNAL_ENTRIES: usize = 200;
 const MAX_BACKUP_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +32,17 @@ pub struct UndoEntry {
     pub removed: usize,
     #[serde(default)]
     pub restored: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub turn_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevertReport {
+    pub restored: Vec<String>,
+    pub deleted: Vec<String>,
+    pub missing: Vec<String>,
 }
 
 pub fn backups_dir() -> PathBuf {
@@ -323,11 +334,38 @@ pub fn write_file_with_backup(
     content: &str,
     description: &str,
 ) -> Result<(UndoEntry, usize, usize)> {
+    write_file_with_backup_maybe_sudo(path, content, description, false)
+}
+
+/// Full-file write/overwrite with raw-byte backup, undo journal entry, and optional sudo staging.
+pub fn write_file_with_backup_maybe_sudo(
+    path: &Path,
+    content: &str,
+    description: &str,
+    needs_sudo: bool,
+) -> Result<(UndoEntry, usize, usize)> {
     let store_dir = backups_dir();
     fs::create_dir_all(&store_dir)?;
     let existed_before = path.is_file();
     let old_bytes = if existed_before {
-        fs::read(path).with_context(|| format!("Failed reading `{}`", path.display()))?
+        match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if needs_sudo && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let out = Command::new("sudo")
+                    .args(["-n", "cat", "--"])
+                    .arg(path)
+                    .output()
+                    .with_context(|| format!("Failed reading `{}` (permission denied)", path.display()))?;
+                if !out.status.success() {
+                    return Err(anyhow!(
+                        "Permission denied reading `{}`. Authenticate sudo first.",
+                        path.display()
+                    ));
+                }
+                out.stdout
+            }
+            Err(e) => return Err(e).with_context(|| format!("Failed reading `{}`", path.display())),
+        }
     } else {
         Vec::new()
     };
@@ -358,24 +396,7 @@ pub fn write_file_with_backup(
         None
     };
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed creating `{}`", parent.display()))?;
-    }
-    let tmp = path.with_file_name(format!(
-        ".kiko_tmp_{}_{}",
-        std::process::id(),
-        ID_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
-    fs::write(&tmp, content).with_context(|| format!("Failed writing `{}`", tmp.display()))?;
-    if let Some(perms) = existing_perms {
-        let _ = fs::set_permissions(&tmp, perms);
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("Failed moving temp file to `{}`", path.display()));
-    }
+    write_file_maybe_sudo_bytes(path, content.as_bytes(), needs_sudo)?;
 
     let entry = UndoEntry {
         id,
@@ -385,10 +406,12 @@ pub fn write_file_with_backup(
         description: description.trim().to_string(),
         backup_file,
         existed_before,
-        needs_sudo: false,
+        needs_sudo,
         added,
         removed,
         restored: false,
+        session_id: None,
+        turn_index: None,
     };
     let mut journal = load_journal_from(&store_dir);
     journal.push(entry.clone());
@@ -429,6 +452,8 @@ pub fn remove_file_with_backup(path: &Path, description: &str) -> Result<UndoEnt
         added: 0,
         removed,
         restored: false,
+        session_id: None,
+        turn_index: None,
     };
     let mut journal = load_journal_from(&store_dir);
     journal.push(entry.clone());
@@ -490,6 +515,8 @@ pub fn apply_file_edit_in(
         added,
         removed,
         restored: false,
+        session_id: None,
+        turn_index: None,
     };
 
     let mut journal = load_journal_from(store_dir);
@@ -561,6 +588,43 @@ pub fn restore_entry_from(store_dir: &Path, id: &str) -> Result<String> {
     journal[idx].restored = true;
     save_journal_to(store_dir, &mut journal)?;
     Ok(format!("restored {}", entry.path))
+}
+
+/// Restores backup entries in strict LIFO order so repeated edits and
+/// create-then-edit sequences within one turn unwind cleanly to pre-turn state.
+pub fn restore_entries_lifo(entry_ids: &[String]) -> Result<RevertReport> {
+    restore_entries_lifo_from(&backups_dir(), entry_ids)
+}
+
+pub fn restore_entries_lifo_from(store_dir: &Path, entry_ids: &[String]) -> Result<RevertReport> {
+    let mut report = RevertReport::default();
+    let journal = load_journal_from(store_dir);
+    for id in entry_ids.iter().rev() {
+        let Some(entry) = journal.iter().find(|e| e.id == *id) else {
+            report.missing.push(id.clone());
+            continue;
+        };
+        let existed = entry.existed_before;
+        let path_str = entry.path.clone();
+        match restore_entry_from(store_dir, id) {
+            Ok(_) => {
+                if existed {
+                    if !report.restored.contains(&path_str) {
+                        report.restored.push(path_str);
+                    }
+                } else {
+                    report.restored.retain(|p| p != &path_str);
+                    if !report.deleted.contains(&path_str) {
+                        report.deleted.push(path_str);
+                    }
+                }
+            }
+            Err(_) => {
+                report.missing.push(path_str);
+            }
+        }
+    }
+    Ok(report)
 }
 
 fn write_file_maybe_sudo(path: &Path, content: &str, needs_sudo: bool) -> Result<()> {
@@ -783,10 +847,37 @@ mod tests {
             added: 1,
             removed: 1,
             restored: false,
+        session_id: None,
+        turn_index: None,
         });
         save_journal_to(&store, &mut journal).unwrap();
         restore_entry_from(&store, "bin_test").unwrap();
         assert_eq!(fs::read(&bin_path).unwrap(), raw_bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lifo_revert_handles_multi_edit_and_create_then_edit() {
+        let dir = std::env::temp_dir().join(format!("kiko_undo_lifo_test_{}", std::process::id()));
+        let store = dir.join("backups");
+        let existing = dir.join("existing.txt");
+        let created = dir.join("created.txt");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&existing, "v0\n").unwrap();
+
+        let (e1, _) = apply_file_edit_in(&store, &existing, "v0", "v1", "edit 1", false).unwrap();
+        let (e2, _) = apply_file_edit_in(&store, &existing, "v1", "v2", "edit 2", false).unwrap();
+        let (c1, _) = apply_file_edit_in(&store, &created, "", "c0\n", "create", false).unwrap();
+        let (c2, _) = apply_file_edit_in(&store, &created, "c0", "c1", "edit created", false).unwrap();
+
+        let rep = restore_entries_lifo_from(&store, &[e1.id, e2.id, c1.id, c2.id]).unwrap();
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "v0\n");
+        assert!(!created.exists());
+        assert_eq!(rep.restored, vec![existing.to_string_lossy().to_string()]);
+        assert_eq!(rep.deleted, vec![created.to_string_lossy().to_string()]);
+        assert!(rep.missing.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

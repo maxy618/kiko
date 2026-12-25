@@ -3,7 +3,7 @@ use super::{
     ModelPickerOutcome, KikoUi, PollAnswer, PollOption, StepKind, StepStatus, UiResult,
 };
 use crate::config::{
-    hotkey_display, AgentProfile, AssistantDepth, CoderSubMode, Config, ProviderKind,
+    hotkey_display, AgentProfile, ApprovalMode, AssistantDepth, CoderSubMode, Config, ProviderKind,
     ReasoningEffort, SearchProviderKind, UiTheme, PRESET_VOICE_HOTKEYS, PROVIDER_PRESETS,
     VOICE_LANGUAGES,
 };
@@ -554,6 +554,14 @@ async fn run_settings_menu_inner(
                 hint: Some(sub_hint),
             },
             PollOption {
+                label: "Approval".to_string(),
+                hint: Some(format!(
+                    "{} · {}",
+                    cfg.approval_mode.display_name(),
+                    cfg.approval_mode.hint()
+                )),
+            },
+            PollOption {
                 label: "Reasoning effort".to_string(),
                 hint: Some(format!(
                     "{} · {}",
@@ -619,6 +627,7 @@ async fn run_settings_menu_inner(
             },
         ];
 
+        let done_idx = opts.len() - 1;
         match ui
             .ask_menu_backable("Settings".to_string(), opts, menu_cursor)
             .await?
@@ -626,93 +635,98 @@ async fn run_settings_menu_inner(
             Some(PollAnswer::Selected(0, _)) => {
                 menu_cursor = 0;
                 if pick_model_with_cache(&mut ui, cfg, &mut effort_cache).await? {
-                    let _ = cfg.save();
+                    let _ = save_preserving_profile(cfg);
                     any_changed = true;
                 }
             }
             Some(PollAnswer::Selected(1, _)) => {
                 menu_cursor = 1;
                 cfg.profile = cfg.profile.toggle();
-                let _ = cfg.save();
-                any_changed = true;
             }
             Some(PollAnswer::Selected(2, _)) => {
                 menu_cursor = 2;
                 if pick_submode_interactive(&mut ui, cfg).await? {
-                    let _ = cfg.save();
+                    let _ = save_preserving_profile(cfg);
                     any_changed = true;
                 }
             }
             Some(PollAnswer::Selected(3, _)) => {
                 menu_cursor = 3;
-                if pick_effort_interactive(&mut ui, cfg, &mut effort_cache).await? {
-                    let _ = cfg.save();
+                if pick_approval_mode_interactive(&mut ui, cfg).await? {
+                    let _ = save_preserving_profile(cfg);
                     any_changed = true;
                 }
             }
             Some(PollAnswer::Selected(4, _)) => {
                 menu_cursor = 4;
-                if change_provider_interactive(&mut ui, cfg).await? {
-                    effort_cache = None;
-                    cfg.clear_effort_cache();
-                    let _ = pick_model_with_cache(&mut ui, cfg, &mut effort_cache).await?;
-                    let _ = cfg.save();
+                if pick_effort_interactive(&mut ui, cfg, &mut effort_cache).await? {
+                    let _ = save_preserving_profile(cfg);
                     any_changed = true;
                 }
             }
             Some(PollAnswer::Selected(5, _)) => {
                 menu_cursor = 5;
-                if change_search_interactive(&mut ui, cfg).await? {
-                    let _ = cfg.save();
+                if change_provider_interactive(&mut ui, cfg).await? {
+                    effort_cache = None;
+                    cfg.clear_effort_cache();
+                    let _ = pick_model_with_cache(&mut ui, cfg, &mut effort_cache).await?;
+                    let _ = save_preserving_profile(cfg);
                     any_changed = true;
                 }
             }
             Some(PollAnswer::Selected(6, _)) => {
                 menu_cursor = 6;
-                if change_voice_interactive(&mut ui, cfg).await? {
-                    let _ = cfg.save();
+                if change_search_interactive(&mut ui, cfg).await? {
+                    let _ = save_preserving_profile(cfg);
                     any_changed = true;
                 }
             }
             Some(PollAnswer::Selected(7, _)) => {
                 menu_cursor = 7;
-                manage_memory_interactive(&mut ui).await?;
-            }
-            Some(PollAnswer::Selected(8, _)) => {
-                menu_cursor = 8;
-                view_plugins_and_mcp(&mut ui, cfg).await?;
-            }
-            Some(PollAnswer::Selected(9, _)) => {
-                menu_cursor = 9;
-                if manage_updates_interactive(&mut ui, cfg).await? {
-                    let _ = cfg.save();
+                if change_voice_interactive(&mut ui, cfg).await? {
+                    let _ = save_preserving_profile(cfg);
                     any_changed = true;
                 }
             }
+            Some(PollAnswer::Selected(8, _)) => {
+                menu_cursor = 8;
+                manage_memory_interactive(&mut ui).await?;
+            }
+            Some(PollAnswer::Selected(9, _)) => {
+                menu_cursor = 9;
+                view_plugins_and_mcp(&mut ui, cfg).await?;
+            }
             Some(PollAnswer::Selected(10, _)) => {
                 menu_cursor = 10;
-                cfg.dynamic_context_pruning = !cfg.dynamic_context_pruning;
-                let _ = cfg.save();
-                any_changed = true;
+                if manage_updates_interactive(&mut ui, cfg).await? {
+                    let _ = save_preserving_profile(cfg);
+                    any_changed = true;
+                }
             }
             Some(PollAnswer::Selected(11, _)) => {
                 menu_cursor = 11;
+                cfg.dynamic_context_pruning = !cfg.dynamic_context_pruning;
+                let _ = save_preserving_profile(cfg);
+                any_changed = true;
+            }
+            Some(PollAnswer::Selected(12, _)) => {
+                menu_cursor = 12;
                 if pick_theme_interactive(&mut ui, cfg).await? {
-                    let _ = cfg.save();
+                    let _ = save_preserving_profile(cfg);
                     ui.set_theme(cfg.ui.theme);
                     any_changed = true;
                 }
             }
-            Some(PollAnswer::Selected(12, _)) => {
-                menu_cursor = 12;
+            Some(PollAnswer::Selected(13, _)) => {
+                menu_cursor = 13;
                 cfg.ui.show_mascot = !cfg.ui.show_mascot;
-                let _ = cfg.save();
+                let _ = save_preserving_profile(cfg);
                 ui.set_mascot_enabled(cfg.ui.show_mascot);
                 any_changed = true;
             }
             None => {
                 if any_changed {
-                    let _ = cfg.save();
+                    let _ = save_preserving_profile(cfg);
                 }
                 if standalone {
                     ui.finish_with_summary(
@@ -729,15 +743,16 @@ async fn run_settings_menu_inner(
                 }
                 return Ok(any_changed);
             }
-            Some(PollAnswer::Selected(13, _)) | Some(_) => {
-                match cfg.save() {
+            Some(PollAnswer::Selected(i, _)) if i == done_idx => {
+                match save_preserving_profile(cfg) {
                     Ok(path) => {
                         if standalone {
                             ui.finish_with_summary(
                                 &format!(
-                                    "Saved ({} · {} · effort: {}) -> {}",
+                                    "Saved ({} · {} · approval: {} · effort: {}) -> {}",
                                     cfg.provider.preset().display_name,
                                     cfg.model,
+                                    cfg.approval_mode.display_name(),
                                     cfg.reasoning_effort.display_name(),
                                     path.display()
                                 ),
@@ -755,6 +770,7 @@ async fn run_settings_menu_inner(
                 }
                 return Ok(any_changed);
             }
+            Some(_) => {}
         }
     }
 }
@@ -964,6 +980,176 @@ async fn view_plugins_and_mcp(ui: &mut KikoUi, cfg: &Config) -> UiResult<()> {
         .ask_menu_backable("Plugins & MCP".to_string(), opts, 0)
         .await?;
     Ok(())
+}
+
+pub async fn pick_approval_mode_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let opts: Vec<PollOption> = ApprovalMode::ALL
+        .iter()
+        .map(|m| PollOption {
+            label: m.display_name().to_string(),
+            hint: Some(m.hint().to_string()),
+        })
+        .collect();
+    let cur = ApprovalMode::ALL
+        .iter()
+        .position(|&m| m == cfg.approval_mode)
+        .unwrap_or(1);
+    match ui
+        .ask_menu_backable("Approval mode".to_string(), opts, cur)
+        .await?
+    {
+        Some(PollAnswer::Selected(i, _)) => {
+            if let Some(&picked) = ApprovalMode::ALL.get(i) {
+                cfg.approval_mode = picked;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn save_preserving_profile(cfg: &Config) -> anyhow::Result<std::path::PathBuf> {
+    let mut to_save = cfg.clone();
+    to_save.profile = crate::config::AgentProfile::Assistant;
+    to_save.save()
+}
+
+pub async fn configure_context7_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let has_env = std::env::var("CONTEXT7_API_KEY").is_ok_and(|s| !s.trim().is_empty());
+    let has_key = cfg
+        .search
+        .context7_api_key
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let skip_hint = if has_key {
+        "keep existing Context7 key".to_string()
+    } else if has_env {
+        "use CONTEXT7_API_KEY env var".to_string()
+    } else {
+        "use public tier (no key required)".to_string()
+    };
+    let opts = vec![
+        PollOption {
+            label: "Skip / keep default".to_string(),
+            hint: Some(skip_hint),
+        },
+        PollOption {
+            label: "Enter Context7 API key".to_string(),
+            hint: Some("higher rate limits for library docs".to_string()),
+        },
+    ];
+    match ui
+        .ask_menu_backable("Context7 docs (optional)".to_string(), opts, 0)
+        .await?
+    {
+        None => Ok(false),
+        Some(PollAnswer::Selected(0, _)) => Ok(true),
+        Some(PollAnswer::Selected(1, _)) => {
+            let Some(k) = ui
+                .prompt_text_backable(
+                    "Context7 API key".to_string(),
+                    "key ›".to_string(),
+                    String::new(),
+                    true,
+                    "Paste key from context7.com (blank clears, esc backs up)".to_string(),
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            let trimmed = k.trim();
+            cfg.search.context7_api_key = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+            Ok(true)
+        }
+        _ => Ok(true),
+    }
+}
+
+pub async fn configure_mcp_optional_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    let opts = vec![
+        PollOption {
+            label: "Skip".to_string(),
+            hint: Some("connect MCP servers later via @mcp or Settings".to_string()),
+        },
+        PollOption {
+            label: "Paste MCP JSON or TOML".to_string(),
+            hint: Some("supports Claude/Cursor mcpServers configs".to_string()),
+        },
+        PollOption {
+            label: "Import from file path".to_string(),
+            hint: Some("e.g. ~/.config/claude/claude_desktop_config.json".to_string()),
+        },
+    ];
+    match ui
+        .ask_menu_backable("MCP servers (optional)".to_string(), opts, 0)
+        .await?
+    {
+        None => Ok(false),
+        Some(PollAnswer::Selected(0, _)) => Ok(true),
+        Some(PollAnswer::Selected(1, _)) => {
+            let Some(raw) = ui
+                .prompt_text_backable(
+                    "Paste MCP config (JSON/TOML)".to_string(),
+                    "mcp ›".to_string(),
+                    String::new(),
+                    false,
+                    "Paste JSON/TOML and press enter (esc backs up)".to_string(),
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            if let Ok(parsed) = crate::mcp::parse_mcp_servers_from_text(&raw) {
+                for srv in parsed {
+                    if let Some(existing) = cfg.mcp_servers.iter_mut().find(|s| s.name == srv.name) {
+                        *existing = srv;
+                    } else {
+                        cfg.mcp_servers.push(srv);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        Some(PollAnswer::Selected(2, _)) => {
+            let Some(p) = ui
+                .prompt_text_backable(
+                    "MCP config file path".to_string(),
+                    "path ›".to_string(),
+                    String::new(),
+                    false,
+                    "Path to JSON or TOML file (esc backs up)".to_string(),
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            let expanded = if let Some(rest) = p.trim().strip_prefix("~/") {
+                dirs::home_dir()
+                    .map(|h| h.join(rest))
+                    .unwrap_or_else(|| std::path::PathBuf::from(p.trim()))
+            } else {
+                std::path::PathBuf::from(p.trim())
+            };
+            if let Ok(raw) = std::fs::read_to_string(&expanded) {
+                if let Ok(parsed) = crate::mcp::parse_mcp_servers_from_text(&raw) {
+                    for srv in parsed {
+                        if let Some(existing) = cfg.mcp_servers.iter_mut().find(|s| s.name == srv.name) {
+                            *existing = srv;
+                        } else {
+                            cfg.mcp_servers.push(srv);
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(true),
+    }
 }
 
 pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {

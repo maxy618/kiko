@@ -33,7 +33,7 @@ use crossterm::terminal::{
     LeaveAlternateScreen,
 };
 use mascot::{
-    render_inline_face_for_profile, render_mascot_lines_for_profile, render_shimmer_spans,
+    render_inline_face_spans, render_mascot_lines_for_profile, render_shimmer_spans,
     MascotMood, MascotProfile, MASCOT_HEIGHT, MASCOT_STAGE_WIDTH, MASCOT_WIDE_HEIGHT,
     MASCOT_WIDE_STAGE_WIDTH,
 };
@@ -57,7 +57,7 @@ const DEFAULT_HEIGHT: u16 = 19;
 pub const MIN_MASCOT_TERMINAL_WIDTH: u16 = 62;
 pub const WIDE_MASCOT_TERMINAL_WIDTH: u16 = 92;
 const MODEL_PILL_INNER_W: usize = 16;
-const TICK_MS: u64 = 75;
+const TICK_MS: u64 = 80;
 #[derive(Debug, Clone, Copy)]
 struct UiPalette {
     bg: Color,
@@ -154,7 +154,7 @@ fn step_spinner_glyph(kind: StepKind, tick: usize) -> &'static str {
     match kind {
         StepKind::Search => SEARCH_SPINNER_FRAMES[(tick / 2) % SEARCH_SPINNER_FRAMES.len()],
         StepKind::Fetch => FETCH_SPINNER_FRAMES[(tick / 2) % FETCH_SPINNER_FRAMES.len()],
-        _ => SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
+        _ => SPINNER_FRAMES[(tick / 2) % SPINNER_FRAMES.len()],
     }
 }
 
@@ -591,7 +591,7 @@ enum ActivePanel {
         summary: String,
         next_tip: Option<String>,
         is_error: bool,
-        summary_scroll: usize,
+        summary_scroll: Option<usize>,
         input: PromptLineState,
     },
     TextInput {
@@ -643,6 +643,7 @@ pub struct KikoUi {
     last_term_size: (u16, u16),
     distro_tag: String,
     model_tag: String,
+    agent_profile: AgentProfile,
     profile_tag: Option<String>,
     mode_tag: Option<String>,
     pipe_tag: Option<String>,
@@ -724,6 +725,7 @@ impl KikoUi {
             last_term_size: term_size().unwrap_or((80, 24)),
             distro_tag,
             model_tag,
+            agent_profile: AgentProfile::Assistant,
             profile_tag: None,
             mode_tag: None,
             pipe_tag: None,
@@ -775,6 +777,7 @@ impl KikoUi {
     }
 
     pub fn set_profile_badge(&mut self, profile: AgentProfile, sub_mode: &str) {
+        self.agent_profile = profile;
         self.profile_tag = Some(profile.display_name().to_string());
         self.mode_tag = Some(sub_mode.to_string());
         self.mascot_profile = match (profile, sub_mode) {
@@ -1305,6 +1308,7 @@ impl KikoUi {
             Duration::from_millis(0)
         };
         let mut ticker = interval(Duration::from_millis(TICK_MS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::pin!(fut);
 
         let result = loop {
@@ -1439,6 +1443,39 @@ impl KikoUi {
                 continue;
             }
             if is_ctrl(&key, 'c') {
+                if self.swarm_view_open {
+                    self.swarm_view_open = false;
+                    let _ = self.render();
+                    continue;
+                }
+                if self.trace_detail_open {
+                    self.trace_detail_open = false;
+                    let _ = self.render();
+                    continue;
+                }
+                if self.expanded_thinking {
+                    self.expanded_thinking = false;
+                    let _ = self.render();
+                    continue;
+                }
+                match &mut self.panel {
+                    ActivePanel::Poll { typing_custom, custom_input, .. }
+                        if *typing_custom && !custom_input.is_empty() =>
+                    {
+                        custom_input.clear();
+                        let _ = self.render();
+                        continue;
+                    }
+                    ActivePanel::Confirm { editing, edit_input, .. }
+                    | ActivePanel::ConfirmDiff { editing, edit_input, .. }
+                        if *editing && !edit_input.is_empty() =>
+                    {
+                        edit_input.clear();
+                        let _ = self.render();
+                        continue;
+                    }
+                    _ => {}
+                }
                 self.cancel_and_restore();
                 return Err(UiError::Cancelled);
             }
@@ -1617,6 +1654,14 @@ impl KikoUi {
                 continue;
             }
             if is_ctrl(&key, 'c') {
+                if let ActivePanel::ModelPicker(state) = &mut self.panel {
+                    if !state.query.is_empty() {
+                        state.query.clear();
+                        state.apply_filter(true);
+                        let _ = self.render();
+                        continue;
+                    }
+                }
                 self.cancel_and_restore();
                 return Err(UiError::Cancelled);
             }
@@ -1811,6 +1856,39 @@ impl KikoUi {
                 continue;
             }
             if is_ctrl(&key, 'c') {
+                if self.swarm_view_open {
+                    self.swarm_view_open = false;
+                    let _ = self.render();
+                    continue;
+                }
+                if self.trace_detail_open {
+                    self.trace_detail_open = false;
+                    let _ = self.render();
+                    continue;
+                }
+                if self.expanded_thinking {
+                    self.expanded_thinking = false;
+                    let _ = self.render();
+                    continue;
+                }
+                match &mut self.panel {
+                    ActivePanel::Poll { typing_custom, custom_input, .. }
+                        if *typing_custom && !custom_input.is_empty() =>
+                    {
+                        custom_input.clear();
+                        let _ = self.render();
+                        continue;
+                    }
+                    ActivePanel::Confirm { editing, edit_input, .. }
+                    | ActivePanel::ConfirmDiff { editing, edit_input, .. }
+                        if *editing && !edit_input.is_empty() =>
+                    {
+                        edit_input.clear();
+                        let _ = self.render();
+                        continue;
+                    }
+                    _ => {}
+                }
                 self.cancel_and_restore();
                 return Err(UiError::Cancelled);
             }
@@ -1975,6 +2053,39 @@ impl KikoUi {
                 continue;
             }
             if is_ctrl(&key, 'c') {
+                if self.swarm_view_open {
+                    self.swarm_view_open = false;
+                    let _ = self.render();
+                    continue;
+                }
+                if self.trace_detail_open {
+                    self.trace_detail_open = false;
+                    let _ = self.render();
+                    continue;
+                }
+                if self.expanded_thinking {
+                    self.expanded_thinking = false;
+                    let _ = self.render();
+                    continue;
+                }
+                match &mut self.panel {
+                    ActivePanel::Poll { typing_custom, custom_input, .. }
+                        if *typing_custom && !custom_input.is_empty() =>
+                    {
+                        custom_input.clear();
+                        let _ = self.render();
+                        continue;
+                    }
+                    ActivePanel::Confirm { editing, edit_input, .. }
+                    | ActivePanel::ConfirmDiff { editing, edit_input, .. }
+                        if *editing && !edit_input.is_empty() =>
+                    {
+                        edit_input.clear();
+                        let _ = self.render();
+                        continue;
+                    }
+                    _ => {}
+                }
                 self.cancel_and_restore();
                 return Err(UiError::Cancelled);
             }
@@ -2219,6 +2330,7 @@ impl KikoUi {
         summary: String,
         next_tip: Option<String>,
         is_error: bool,
+        prefill: Option<&str>,
     ) -> UiResult<Option<String>> {
         self.mood = if is_error {
             MascotMood::Error
@@ -2231,8 +2343,8 @@ impl KikoUi {
             summary,
             next_tip,
             is_error,
-            summary_scroll: 0,
-            input: PromptLineState::default(),
+            summary_scroll: None,
+            input: PromptLineState::new(prefill),
         };
         self.render()?;
 
@@ -2265,6 +2377,29 @@ impl KikoUi {
                 continue;
             }
             if is_ctrl(&key, 'c') {
+                // Smart Ctrl+C: close overlay -> clear non-empty input -> exit cleanly.
+                if self.swarm_view_open {
+                    self.swarm_view_open = false;
+                    let _ = self.render();
+                    continue;
+                }
+                if self.trace_detail_open {
+                    self.trace_detail_open = false;
+                    let _ = self.render();
+                    continue;
+                }
+                if self.expanded_thinking {
+                    self.expanded_thinking = false;
+                    let _ = self.render();
+                    continue;
+                }
+                if let ActivePanel::FollowUp { input, .. } = &mut self.panel {
+                    if !input.is_empty() {
+                        input.clear();
+                        let _ = self.render();
+                        continue;
+                    }
+                }
                 self.panel = ActivePanel::None;
                 return Ok(None);
             }
@@ -2312,30 +2447,46 @@ impl KikoUi {
                 } else {
                     match key.code {
                         KeyCode::Up => {
-                            let prev = *summary_scroll;
-                            *summary_scroll = summary_scroll.saturating_sub(1).min(max_scroll);
-                            if *summary_scroll != prev || max_scroll > 0 {
+                            let cur = summary_scroll.unwrap_or(max_scroll).min(max_scroll);
+                            let next = cur.saturating_sub(1);
+                            *summary_scroll = Some(next);
+                            if next != cur || max_scroll > 0 {
                                 did_scroll = true;
                             }
                         }
                         KeyCode::Down => {
-                            let prev = *summary_scroll;
-                            *summary_scroll = summary_scroll.saturating_add(1).min(max_scroll);
-                            if *summary_scroll != prev || max_scroll > 0 {
+                            let cur = summary_scroll.unwrap_or(max_scroll).min(max_scroll);
+                            let next = cur.saturating_add(1).min(max_scroll);
+                            *summary_scroll = if next >= max_scroll { None } else { Some(next) };
+                            if next != cur || max_scroll > 0 {
                                 did_scroll = true;
                             }
                         }
                         KeyCode::PageUp => {
-                            let prev = *summary_scroll;
-                            *summary_scroll = summary_scroll.saturating_sub(4).min(max_scroll);
-                            if *summary_scroll != prev || max_scroll > 0 {
+                            let cur = summary_scroll.unwrap_or(max_scroll).min(max_scroll);
+                            let next = cur.saturating_sub(4);
+                            *summary_scroll = Some(next);
+                            if next != cur || max_scroll > 0 {
                                 did_scroll = true;
                             }
                         }
                         KeyCode::PageDown => {
-                            let prev = *summary_scroll;
-                            *summary_scroll = summary_scroll.saturating_add(4).min(max_scroll);
-                            if *summary_scroll != prev || max_scroll > 0 {
+                            let cur = summary_scroll.unwrap_or(max_scroll).min(max_scroll);
+                            let next = cur.saturating_add(4).min(max_scroll);
+                            *summary_scroll = if next >= max_scroll { None } else { Some(next) };
+                            if next != cur || max_scroll > 0 {
+                                did_scroll = true;
+                            }
+                        }
+                        KeyCode::Home => {
+                            *summary_scroll = Some(0);
+                            if max_scroll > 0 {
+                                did_scroll = true;
+                            }
+                        }
+                        KeyCode::End => {
+                            *summary_scroll = None;
+                            if max_scroll > 0 {
                                 did_scroll = true;
                             }
                         }
@@ -2424,6 +2575,13 @@ impl KikoUi {
                 continue;
             }
             if is_ctrl(&key, 'c') {
+                if let ActivePanel::TextInput { input, .. } = &mut self.panel {
+                    if !input.is_empty() {
+                        input.clear();
+                        let _ = self.render();
+                        continue;
+                    }
+                }
                 self.cancel_and_restore();
                 return Err(UiError::Cancelled);
             }
@@ -2805,6 +2963,7 @@ impl KikoUi {
         DrawState {
             distro: self.distro_tag.clone(),
             model: self.model_tag.clone(),
+            agent_profile: self.agent_profile,
             profile_tag: self.profile_tag.clone(),
             mode_tag: self.mode_tag.clone(),
             pipe_tag: self.pipe_tag.clone(),
@@ -2866,6 +3025,7 @@ struct DrawMetrics {
 struct DrawState {
     distro: String,
     model: String,
+    agent_profile: AgentProfile,
     profile_tag: Option<String>,
     mode_tag: Option<String>,
     pipe_tag: Option<String>,
@@ -2994,8 +3154,8 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         | ActivePanel::UpdatePrompt { .. }
                 );
 
-            // Top header row, middle body+mascot row, optional full-width todo bar, full-width footer.
-            let (header_chunk, middle_chunk, todo_chunk, footer_chunk) =
+            // Top header row, hairline divider, middle body+mascot row, optional todo bar, hairline divider, footer.
+            let (header_chunk, header_div_chunk, middle_chunk, todo_chunk, footer_div_chunk, footer_chunk) =
                 if show_todos && inner.height >= 12 {
                     let rows = Layout::default()
                         .direction(Direction::Vertical)
@@ -3009,7 +3169,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             Constraint::Length(1),
                         ])
                         .split(inner);
-                    (rows[0], rows[2], Some(rows[4]), rows[6])
+                    (rows[0], Some(rows[1]), rows[2], Some(rows[4]), Some(rows[5]), rows[6])
                 } else if show_todos {
                     let rows = Layout::default()
                         .direction(Direction::Vertical)
@@ -3021,7 +3181,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             Constraint::Length(1),
                         ])
                         .split(inner);
-                    (rows[0], rows[2], Some(rows[3]), rows[4])
+                    (rows[0], Some(rows[1]), rows[2], Some(rows[3]), None, rows[4])
                 } else {
                     let rows = Layout::default()
                         .direction(Direction::Vertical)
@@ -3033,8 +3193,18 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             Constraint::Length(1),
                         ])
                         .split(inner);
-                    (rows[0], rows[2], None, rows[4])
+                    (rows[0], Some(rows[1]), rows[2], None, Some(rows[3]), rows[4])
                 };
+
+            let div_style = Style::default().fg(pal().divider).bg(pal().bg);
+            if let Some(d) = header_div_chunk {
+                let rule = "─".repeat(d.width as usize);
+                frame.render_widget(Paragraph::new(Line::from(Span::styled(rule, div_style))), d);
+            }
+            if let Some(d) = footer_div_chunk {
+                let rule = "─".repeat(d.width as usize);
+                frame.render_widget(Paragraph::new(Line::from(Span::styled(rule, div_style))), d);
+            }
 
             let mascot_profile = state.mascot_profile;
             let wide_buddy = show_mascot
@@ -3062,31 +3232,10 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         .bg(theme_body)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(" "),
-                Span::styled(
-                    format!(" {distro} "),
-                    Style::default()
-                        .fg(pal().ink_dark)
-                        .bg(pal().secondary)
-                        .add_modifier(Modifier::BOLD),
-                ),
             ];
-            let mut h_used = 6 + 1 + distro.width() + 2;
+            let mut h_used = 6usize;
 
-            if let Some(ref ptag) = pipe_tag {
-                let p_txt = format!(" {ptag} ");
-                if header_w >= h_used + p_txt.width() + 12 {
-                    h_spans.push(Span::raw(" "));
-                    h_spans.push(Span::styled(
-                        p_txt.clone(),
-                        Style::default()
-                            .fg(Color::Rgb(103, 232, 249))
-                            .bg(Color::Rgb(24, 54, 66))
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                    h_used += 1 + p_txt.width();
-                }
-            }
+            // Priority order: kiko > profile > mode > pipe > swarm > distro > title > model
             if let Some(ref ptag) = state.profile_tag {
                 let p_txt = format!(" {ptag} ");
                 let (pfg, pbg) = if ptag == "coder" {
@@ -3094,7 +3243,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 } else {
                     (pal().ink_dark, theme_body)
                 };
-                if header_w >= h_used + p_txt.width() + 12 {
+                if header_w >= h_used + p_txt.width() + 2 {
                     h_spans.push(Span::raw(" "));
                     h_spans.push(Span::styled(
                         p_txt.clone(),
@@ -3106,19 +3255,33 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             if let Some(ref mtag) = mode_tag {
                 let m_txt = format!(" {mtag} ");
                 let (mfg, mbg) = match mtag.as_str() {
-                    "auto" | "build" => (theme_eye, Color::Rgb(34, 37, 54)),
-                    "fast" => (Color::Rgb(103, 232, 249), Color::Rgb(24, 54, 66)),
-                    "deep" | "architect" => (theme_feet, Color::Rgb(38, 42, 62)),
+                    "auto" | "build" => (theme_eye, pal().surface_keycap),
+                    "fast" => (pal().secondary, tint_bg(pal().secondary)),
+                    "deep" | "architect" => (theme_feet, pal().surface_keycap),
                     "persistent" | "persist" => (pal().amber, tint_bg(pal().amber)),
                     _ => (pal().text_muted, pal().surface_keycap),
                 };
-                if header_w >= h_used + m_txt.width() + 10 {
+                if header_w >= h_used + m_txt.width() + 2 {
                     h_spans.push(Span::raw(" "));
                     h_spans.push(Span::styled(
                         m_txt.clone(),
                         Style::default().fg(mfg).bg(mbg).add_modifier(Modifier::BOLD),
                     ));
                     h_used += 1 + m_txt.width();
+                }
+            }
+            if let Some(ref ptag) = pipe_tag {
+                let p_txt = format!(" {ptag} ");
+                if header_w >= h_used + p_txt.width() + 10 {
+                    h_spans.push(Span::raw(" "));
+                    h_spans.push(Span::styled(
+                        p_txt.clone(),
+                        Style::default()
+                            .fg(pal().secondary)
+                            .bg(tint_bg(pal().secondary))
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    h_used += 1 + p_txt.width();
                 }
             }
             if let Some(ref sb) = state.swarm_snapshot {
@@ -3128,29 +3291,47 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     h_spans.push(Span::raw(" "));
                     h_spans.push(Span::styled(
                         s_txt.clone(),
-                        Style::default().fg(Color::Rgb(233, 213, 255)).bg(Color::Rgb(58, 40, 88)).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(pal().accent_soft)
+                            .bg(tint_bg(pal().accent))
+                            .add_modifier(Modifier::BOLD),
                     ));
                     h_used += 1 + s_txt.width();
                 }
             }
+            let d_txt = format!(" {distro} ");
+            if header_w >= h_used + d_txt.width() + 18 {
+                h_spans.push(Span::raw(" "));
+                h_spans.push(Span::styled(
+                    d_txt.clone(),
+                    Style::default()
+                        .fg(pal().ink_dark)
+                        .bg(pal().secondary)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                h_used += 1 + d_txt.width();
+            }
 
             if show_inline_buddy {
-                let face = render_inline_face_for_profile(mood, mascot_profile, theme, tick);
-                let face_w = face.content.width();
-                h_spans.push(Span::raw(" "));
-                h_spans.push(face);
-                h_used += 1 + face_w;
+                let face_spans = render_inline_face_spans(mood, mascot_profile, theme, tick, seed);
+                let face_w: usize = face_spans.iter().map(|s| s.content.width()).sum();
+                if header_w >= h_used + 1 + face_w {
+                    h_spans.push(Span::raw(" "));
+                    h_spans.extend(face_spans);
+                    h_used += 1 + face_w;
+                }
                 let rem = header_w.saturating_sub(h_used + 1);
                 if rem >= 4 {
                     h_spans.push(Span::raw(" "));
                     h_spans.extend(render_shimmer_spans(mood, tick, seed, rem));
                 }
             } else {
-                // Desktop/laptop layout: calm gray title + fixed-width scrolling model pill (>= 4 cols gap)
+                // Desktop/laptop layout: calm gray title + wider static model pill when space allows
                 let short_model = model.rsplit('/').next().unwrap_or(&model);
-                let pill_total_w = MODEL_PILL_INNER_W + 2;
-                let show_model = header_w >= h_used + pill_total_w + 10;
-                let right_reserve = if show_model { pill_total_w + 4 } else { 0 };
+                let pill_inner_w = if header_w >= 96 { 24 } else { MODEL_PILL_INNER_W };
+                let pill_total_w = pill_inner_w + 2;
+                let show_model = header_w >= h_used + pill_total_w + 8;
+                let right_reserve = if show_model { pill_total_w + 3 } else { 0 };
 
                 if let Some(t) = &session_title {
                     let t_avail = header_w.saturating_sub(h_used + right_reserve + 3);
@@ -3178,7 +3359,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     }
                     h_spans.extend(render_scrolling_model_pill(
                         short_model,
-                        MODEL_PILL_INNER_W,
+                        pill_inner_w,
                         tick,
                     ));
                 }
@@ -3219,7 +3400,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     | ActivePanel::VoiceDictation { .. }
                     | ActivePanel::KeyCapture { .. }
             );
-            let spinner = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
+            let spinner = SPINNER_FRAMES[(tick / 2) % SPINNER_FRAMES.len()];
 
             // Three strictly separate, non-overlapping body states:
             //   State A: expanded `ctrl+o` trace list or full-card Enter detail view
@@ -3276,12 +3457,12 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 if steps.len() > body_h {
                     active_scrollbar = Some((body_h, steps.len(), body_h, start, false));
                     render_keycap_footer(
-                        &[("↑↓", "pick"), ("⏎", "detail"), ("esc", "back"), ("ctrl+o", "close")],
+                        &[("↑↓", "pick"), ("enter", "detail"), ("esc", "back"), ("ctrl+o", "close")],
                         footer_w,
                     )
                 } else {
                     render_keycap_footer(
-                        &[("↑↓", "pick"), ("⏎", "detail"), ("esc", "back"), ("ctrl+o", "close")],
+                        &[("↑↓", "pick"), ("enter", "detail"), ("esc", "back"), ("ctrl+o", "close")],
                         footer_w,
                     )
                 }
@@ -3290,18 +3471,86 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     .iter()
                     .filter(|s| s.visible_in_compact())
                     .collect();
-                let start = visible.len().saturating_sub(body_h);
-                let visible_slice = &visible[start..];
-                let last_idx = visible_slice.len().saturating_sub(1);
-                for (i, step) in visible_slice.iter().enumerate() {
-                    lines.push(render_compact_step_row(
-                        step,
-                        left_w,
-                        step_spinner_glyph(step.kind, tick),
-                        tick,
-                        i == last_idx,
-                        false,
-                    ));
+                let show_coder_chat = state.agent_profile == AgentProfile::Coder && !state.chat_turns.is_empty();
+                if show_coder_chat {
+                    // Distinct Coder Chat Workspace: keep prior turns + active user prompt visible while thinking.
+                    let wrap_w = left_w.saturating_sub(3 + usize::from(gutter_area.is_none())).max(10);
+                    let mut chat_lines: Vec<Line<'static>> = Vec::new();
+                    for (t_idx, turn) in state.chat_turns.iter().enumerate() {
+                        let is_last_pending = t_idx + 1 == state.chat_turns.len() && turn.assistant_summary.is_none();
+                        let u_wrap = wrap_words(&turn.user_text, wrap_w.saturating_sub(4).max(8));
+                        for (ui_idx, ul) in u_wrap.iter().take(if is_last_pending { 3 } else { 2 }).enumerate() {
+                            let prefix = if ui_idx == 0 { "▌ you › " } else { "▌       " };
+                            chat_lines.push(Line::from(vec![
+                                Span::styled(prefix, Style::default().fg(pal().accent).bg(pal().surface_card)),
+                                Span::styled(ul.clone(), Style::default().fg(pal().text_bright).bg(pal().surface_card)),
+                            ]));
+                        }
+                        if let Some(ref ans) = turn.assistant_summary {
+                            let status_line = if turn.worked_secs > 0 || turn.steps_count > 0 {
+                                format!("✓ worked for {}s · {} steps", turn.worked_secs, turn.steps_count)
+                            } else {
+                                "✓ replied".to_string()
+                            };
+                            chat_lines.push(Line::from(Span::styled(status_line, Style::default().fg(pal().text_dim))));
+                            let a_plain = strip_markdown_plain(ans);
+                            for al in wrap_words(&a_plain, wrap_w).into_iter().take(4) {
+                                chat_lines.push(Line::from(vec![
+                                    Span::raw("  "),
+                                    Span::styled(al, Style::default().fg(pal().text_muted)),
+                                ]));
+                            }
+                        } else if turn.interrupted {
+                            chat_lines.push(Line::from(Span::styled(
+                                format!("⏸ interrupted after {}s · {} steps", turn.worked_secs, turn.steps_count),
+                                Style::default().fg(pal().amber),
+                            )));
+                        }
+                        chat_lines.push(Line::default());
+                    }
+                    let live_cap = if visible.is_empty() { 0 } else { (body_h / 3).clamp(1, 5).min(visible.len()) };
+                    let chat_budget = body_h.saturating_sub(live_cap + usize::from(live_cap > 0));
+                    let c_start = chat_lines.len().saturating_sub(chat_budget);
+                    for cl in &chat_lines[c_start..] {
+                        lines.push(cl.clone());
+                    }
+                    if live_cap > 0 && lines.len() < body_h {
+                        let sep_w = left_w.saturating_sub(1);
+                        lines.push(Line::from(Span::styled(
+                            "─".repeat(sep_w),
+                            Style::default().fg(pal().divider),
+                        )));
+                        let v_start = visible.len().saturating_sub(live_cap);
+                        let v_slice = &visible[v_start..];
+                        let last_i = v_slice.len().saturating_sub(1);
+                        for (i, step) in v_slice.iter().enumerate() {
+                            if lines.len() >= body_h {
+                                break;
+                            }
+                            lines.push(render_compact_step_row(
+                                step,
+                                left_w,
+                                step_spinner_glyph(step.kind, tick),
+                                tick,
+                                i == last_i,
+                                false,
+                            ));
+                        }
+                    }
+                } else {
+                    let start = visible.len().saturating_sub(body_h);
+                    let visible_slice = &visible[start..];
+                    let last_idx = visible_slice.len().saturating_sub(1);
+                    for (i, step) in visible_slice.iter().enumerate() {
+                        lines.push(render_compact_step_row(
+                            step,
+                            left_w,
+                            step_spinner_glyph(step.kind, tick),
+                            tick,
+                            i == last_idx,
+                            false,
+                        ));
+                    }
                 }
                 let mut caps = Vec::new();
                 if has_trace {
@@ -3457,9 +3706,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     }
                     updated_poll_scroll = p_scroll;
                     let end_item = (p_scroll + avail_rows).min(total_items);
-                    let item_w = left_w.saturating_sub(usize::from(
-                        total_items > avail_rows && gutter_area.is_none(),
-                    ));
+                    let item_w = left_w.saturating_sub(
+                        if total_items > avail_rows && gutter_area.is_none() { 2 } else { 0 },
+                    );
 
                     for idx in p_scroll..end_item {
                         if lines.len() >= body_h {
@@ -3500,11 +3749,11 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     let ok_lbl = if *current + 1 < q_total { "next" } else { "ok" };
                     if *typing_custom {
                         render_keycap_footer(
-                            &[("⏎", ok_lbl), (voice_badge.as_str(), "voice"), ("esc", "back"), ("ctrl+c", "exit")],
+                            &[("enter", ok_lbl), (voice_badge.as_str(), "voice"), ("esc", "back"), ("ctrl+c", "exit")],
                             footer_w,
                         )
                     } else {
-                        let mut caps = vec![("↑↓", "pick"), ("⏎", ok_lbl)];
+                        let mut caps = vec![("↑↓", "pick"), ("enter", ok_lbl)];
                         if *current > 0 || *allow_back {
                             caps.push(("esc", "back"));
                         } else if has_trace {
@@ -3639,7 +3888,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     }
 
                     render_keycap_footer(
-                        &[("↑↓", "move"), ("type", "filter"), ("⏎", "ok"), ("esc", "back")],
+                        &[("↑↓", "move"), ("type", "filter"), ("enter", "ok"), ("esc", "back")],
                         footer_w,
                     )
                 }
@@ -3753,7 +4002,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             ));
                         }
                         render_keycap_footer(
-                            &[("⏎", "send"), (voice_badge.as_str(), "voice"), ("tab", "cmd"), ("esc", "back"), ("ctrl+c", "exit")],
+                            &[("enter", "send"), (voice_badge.as_str(), "voice"), ("tab", "cmd"), ("esc", "back"), ("ctrl+c", "exit")],
                             footer_w,
                         )
                     } else {
@@ -3799,7 +4048,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
 
                         let t_lbl = if expanded { "hide" } else { "trace" };
                         render_keycap_footer(
-                            &[("←→", "pick"), ("⏎", "ok"), ("ctrl+o", t_lbl), ("ctrl+c", "exit")],
+                            &[("←→", "pick"), ("enter", "ok"), ("ctrl+o", t_lbl), ("ctrl+c", "exit")],
                             footer_w,
                         )
                     }
@@ -3890,7 +4139,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     captured_diff_max_scroll = max_s;
                     let start = (*scroll).min(max_s);
                     let end = (start + diff_budget).min(diff_lines.len());
-                    let diff_w = left_w.saturating_sub(usize::from(gutter_area.is_none()));
+                    let diff_w = left_w.saturating_sub(
+                        if diff_lines.len() > diff_budget && gutter_area.is_none() { 2 } else { 0 },
+                    );
                     for dl in &diff_lines[start..end] {
                         lines.push(render_diff_line(dl, diff_w));
                     }
@@ -3914,7 +4165,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             ));
                         }
                         render_keycap_footer(
-                            &[("⏎", "send"), (voice_badge.as_str(), "voice"), ("esc", "back"), ("ctrl+c", "exit")],
+                            &[("enter", "send"), (voice_badge.as_str(), "voice"), ("esc", "back"), ("ctrl+c", "exit")],
                             footer_w,
                         )
                     } else {
@@ -3940,7 +4191,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             }
                             lines.push(Line::from(spans));
                         }
-                        let mut caps = vec![("←→", "pick"), ("⏎", "ok")];
+                        let mut caps = vec![("←→", "pick"), ("enter", "ok")];
                         if max_s > 0 {
                             caps.push(("↑↓", "scroll"));
                         }
@@ -4012,7 +4263,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                     Style::default().fg(pal().text_dim),
                                 )));
                             }
-                            render_keycap_footer(&[("←→", "pick"), ("⏎", "ok"), ("esc", "skip")], footer_w)
+                            render_keycap_footer(&[("←→", "pick"), ("enter", "ok"), ("esc", "skip")], footer_w)
                         }
                         UpdateUiStage::Downloading { pct, detail } => {
                             let pct = (*pct).min(100);
@@ -4033,7 +4284,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                     Style::default().fg(pal().red),
                                 )));
                             }
-                            render_keycap_footer(&[("⏎", "continue")], footer_w)
+                            render_keycap_footer(&[("enter", "continue")], footer_w)
                         }
                     }
                 }
@@ -4048,8 +4299,8 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     let mut is_scrollable = false;
                     let ph = if *is_error {
                         let (badge, headline, hint) = format_friendly_error(summary);
-                        let err_bg = Color::Rgb(42, 24, 30);
-                        let badge_bg = Color::Rgb(92, 34, 42);
+                        let err_bg = tint_bg(pal().red);
+                        let badge_bg = pal().surface_active;
                         let badge_txt = format!(" {badge} ");
                         let head_wrap = wrap_words(&headline, left_w.saturating_sub(4).max(10));
                         let mut first_spans = vec![
@@ -4057,7 +4308,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             Span::styled(
                                 badge_txt,
                                 Style::default()
-                                    .fg(Color::Rgb(254, 202, 202))
+                                    .fg(pal().red)
                                     .bg(badge_bg)
                                     .add_modifier(Modifier::BOLD),
                             ),
@@ -4107,11 +4358,11 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         "try again or ask something else..."
                     } else {
                         let mut all_lines: Vec<Line<'static>> = Vec::new();
-                        let wrap_w = left_w.saturating_sub(3).max(10);
+                        let wrap_w = left_w.saturating_sub(3 + usize::from(gutter_area.is_none())).max(10);
                         // Show prior completed/interrupted turns cleanly separated from the active reply.
                         let prior_count = state.chat_turns.len().saturating_sub(usize::from(!summary.trim().is_empty()));
                         for turn in state.chat_turns.iter().take(prior_count) {
-                            let u_wrap = wrap_words(&turn.user_text, wrap_w.saturating_sub(4).max(8));
+                            let u_wrap = wrap_words(&turn.user_text, wrap_w.saturating_sub(8).max(8));
                             for (ui_idx, ul) in u_wrap.iter().take(3).enumerate() {
                                 let prefix = if ui_idx == 0 { "▌ you › " } else { "▌       " };
                                 all_lines.push(Line::from(vec![
@@ -4189,7 +4440,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         let overflow = all_lines.len() > take_n;
                         let max_scroll = all_lines.len().saturating_sub(take_n);
                         captured_max_scroll = max_scroll;
-                        let start = (*summary_scroll).min(max_scroll);
+                        let start = summary_scroll.unwrap_or(max_scroll).min(max_scroll);
                         let end = (start + take_n).min(all_lines.len());
                         is_scrollable = overflow;
 
@@ -4245,9 +4496,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
 
                     let mut caps = Vec::new();
                     if input.is_empty() {
-                        caps.push(("⏎", "done"));
+                        caps.push(("enter", "done"));
                     } else {
-                        caps.push(("⏎", "send"));
+                        caps.push(("enter", "send"));
                     }
                     if is_scrollable {
                         caps.push(("↑↓", "scroll"));
@@ -4305,7 +4556,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             Style::default().fg(pal().text_dim),
                         )));
                     }
-                    render_keycap_footer(&[("⏎", "ok"), ("esc", "back"), ("ctrl+c", "exit")], footer_w)
+                    render_keycap_footer(&[("enter", "ok"), ("esc", "back"), ("ctrl+c", "exit")], footer_w)
                 }
                 ActivePanel::VoiceDictation { stage } => {
                     let rose = Color::Rgb(244, 114, 182);
@@ -4357,7 +4608,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 lines.push(pad_card_line(wf_spans, left_w, rose_bg));
                             }
                             render_keycap_footer(
-                                &[("⏎", "transcribe"), ("esc", "cancel")],
+                                &[("enter", "transcribe"), ("esc", "cancel")],
                                 footer_w,
                             )
                         }
@@ -4374,7 +4625,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 Span::raw(" "),
                                 Span::styled(fit_single_line(msg, left_w.saturating_sub(8)), Style::default().fg(pal().text_bright)),
                             ]));
-                            render_keycap_footer(&[("⏎", "ok")], footer_w)
+                            render_keycap_footer(&[("enter", "ok")], footer_w)
                         }
                     }
                 }
@@ -4461,18 +4712,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
 
             // Centered mini-buddy + shimmering synonym hugging right edge inside the rounded frame
             if let Some(m_area) = mascot_area {
-                let active_mood = matches!(
-                    mood,
-                    MascotMood::Thinking
-                        | MascotMood::Planning
-                        | MascotMood::Searching
-                        | MascotMood::Working
-                );
-                let mascot_seed = if active_mood {
-                    seed.wrapping_add(steps.len().wrapping_mul(17))
-                } else {
-                    seed
-                };
+                let mascot_seed = seed;
                 let sprite_h = if wide_buddy { MASCOT_WIDE_HEIGHT } else { MASCOT_HEIGHT };
                 let top_pad = m_area.height.saturating_sub(sprite_h) / 2;
                 let mut m_lines: Vec<Line<'static>> = Vec::with_capacity(m_area.height as usize);
@@ -4608,7 +4848,7 @@ fn render_scramble_title(tick: usize, seed: usize, width: usize) -> Vec<Span<'st
         'a', 'c', 'e', 'k', 'm', 'n', 'o', 'r', 's', 't', 'x', 'z', '0', '1', '7', '░', '▒', '·',
     ];
     let n = width.clamp(6, 12);
-    let step = tick / 2;
+    let step = tick / 4;
     let crest = (step % (n + 4)) as isize;
     (0..n)
         .map(|i| {
@@ -4639,7 +4879,9 @@ fn render_scrolling_header_text(text: &str, max_w: usize, tick: usize) -> String
     }
     let track: Vec<char> = format!("{text}   ·   ").chars().collect();
     let len = track.len();
-    let offset = (tick / 2) % len;
+    let cycle = len + 10;
+    let raw = (tick / 3) % cycle;
+    let offset = if raw < 10 { 0 } else { raw - 10 };
     let mut win = String::with_capacity(max_w + 4);
     let mut used = 0usize;
     let mut idx = offset;
@@ -4671,7 +4913,9 @@ fn render_scrolling_model_pill(short_model: &str, inner_w: usize, tick: usize) -
     } else {
         let track: Vec<char> = format!("{short_model}   ·   ").chars().collect();
         let len = track.len();
-        let offset = (tick / 2) % len;
+        let cycle = len + 10;
+        let raw = (tick / 3) % cycle;
+        let offset = if raw < 10 { 0 } else { raw - 10 };
         let mut win = String::with_capacity(inner_w + 4);
         let mut used = 0usize;
         let mut idx = offset;
@@ -5388,7 +5632,7 @@ fn pad_card_line(mut spans: Vec<Span<'static>>, width: usize, bg: Color) -> Line
 }
 
 /// Reworked single-item Todo focus bar unmistakably separated from step lines.
-/// Displays: ` plan ` badge + ` done/total ` + compact dots + active item + `^o plan` hint (wide).
+/// Displays: ` tasks ` badge + ` done/total ` + compact dots + active item + ` ctrl+o trace ` hint (wide).
 fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Line<'static> {
     if todos.is_empty() || width == 0 {
         return Line::default();
@@ -5788,10 +6032,15 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        let f1: String = render_scrolling_model_pill(long_name, MODEL_PILL_INNER_W, 6)
+        let f_dwell: String = render_scrolling_model_pill(long_name, MODEL_PILL_INNER_W, 6)
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
+        let f1: String = render_scrolling_model_pill(long_name, MODEL_PILL_INNER_W, 36)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(f0, f_dwell, "marquee should pause calmly at offset 0");
         assert_eq!(f0.width(), MODEL_PILL_INNER_W + 2);
         assert_eq!(f1.width(), MODEL_PILL_INNER_W + 2);
         assert_ne!(f0, f1);
@@ -5852,7 +6101,9 @@ mod tests {
         assert_eq!(render_scrolling_header_text("cpu check", 20, 0), "cpu check");
         let long = "inspect and extract mods archive safely";
         let f0 = render_scrolling_header_text(long, 16, 0);
-        let f1 = render_scrolling_header_text(long, 16, 6);
+        let f_dwell = render_scrolling_header_text(long, 16, 6);
+        let f1 = render_scrolling_header_text(long, 16, 36);
+        assert_eq!(f0, f_dwell, "title marquee should pause calmly at offset 0");
         assert_eq!(f0.width(), 16);
         assert_eq!(f1.width(), 16);
         assert_ne!(f0, f1);
@@ -5912,6 +6163,7 @@ mod tests {
         DrawState {
             distro: "fedora 45".to_string(),
             model: "openrouter/nvidia/nemotron-3.5-super-vl:free".to_string(),
+            agent_profile: AgentProfile::Assistant,
             profile_tag: Some("assistant".to_string()),
             mode_tag: None,
             pipe_tag: None,
@@ -6296,7 +6548,7 @@ mod tests {
             summary: long_summary,
             next_tip: Some("reboot to apply".into()),
             is_error: false,
-            summary_scroll: 0,
+            summary_scroll: Some(0),
             input: PromptLineState::default(),
         });
         let (buf, m) = render_buf(&mut st, 80, 19);
@@ -6310,7 +6562,7 @@ mod tests {
             summary: "OpenRouter HTTP 429 (rate limit hit): quota exceeded".into(),
             next_tip: None,
             is_error: true,
-            summary_scroll: 0,
+            summary_scroll: None,
             input: PromptLineState::default(),
         });
         let (ebuf, _) = render_buf(&mut err_st, 80, 19);
@@ -6449,7 +6701,7 @@ mod tests {
                 summary: long_sum.clone(),
                 next_tip: None,
                 is_error: false,
-                summary_scroll: scroll,
+                summary_scroll: Some(scroll),
                 input: paste_in.clone(),
             });
             let (buf, _) = render_buf(&mut st, 80, 19);
@@ -6507,6 +6759,7 @@ mod tests {
             last_term_size: (80, 16),
             distro_tag: "fedora 45".into(),
             model_tag: "test".into(),
+            agent_profile: AgentProfile::Assistant,
             profile_tag: Some("assistant".into()),
             mode_tag: None,
             pipe_tag: None,
@@ -6752,5 +7005,96 @@ mod tests {
         let narrow_txt: String = narrow.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(narrow_txt.width() <= 20);
         assert!(!narrow_txt.contains(&ver), "unexpected {ver} on narrow {narrow_txt:?}");
+    }
+
+    #[test]
+    fn test_backend_extreme_scales_keep_rounded_borders_intact() {
+        let mut st = make_draw_state(ActivePanel::None);
+        st.agent_profile = AgentProfile::Coder;
+        st.profile_tag = Some("coder".to_string());
+        st.mode_tag = Some("build".to_string());
+        st.mascot_profile = MascotProfile::CoderBuild;
+        st.mood = MascotMood::Thinking;
+        st.steps.push(StepEntry {
+            kind: StepKind::Think,
+            status: StepStatus::Active,
+            label: "thinking...".into(),
+            detail: None,
+            invocation: None,
+            full_output: None,
+            started_at: Instant::now(),
+            elapsed_ms: None,
+        });
+        for &(w, h) in &[(34, 10), (40, 12), (54, 14), (80, 24), (120, 36), (180, 50)] {
+            let (buf, _) = render_buf(&mut st, w, h);
+            assert_rounded_border(&buf, w, h);
+        }
+    }
+
+    #[test]
+    fn test_backend_coder_workspace_keeps_chat_visible_while_thinking() {
+        let mut st = make_draw_state(ActivePanel::None);
+        st.agent_profile = AgentProfile::Coder;
+        st.profile_tag = Some("coder".to_string());
+        st.mode_tag = Some("build".to_string());
+        st.mood = MascotMood::Thinking;
+        st.chat_turns = vec![
+            kiko_protocol::ChatTurnDto {
+                user_text: "add unit tests for parser".into(),
+                assistant_summary: Some("Added 4 parser tests and verified cargo test.".into()),
+                worked_secs: 9,
+                steps_count: 5,
+                interrupted: false,
+            },
+            kiko_protocol::ChatTurnDto {
+                user_text: "now refactor error enum".into(),
+                assistant_summary: None,
+                worked_secs: 0,
+                steps_count: 0,
+                interrupted: false,
+            },
+        ];
+        st.steps.push(StepEntry {
+            kind: StepKind::Think,
+            status: StepStatus::Active,
+            label: "thinking...".into(),
+            detail: None,
+            invocation: None,
+            full_output: None,
+            started_at: Instant::now(),
+            elapsed_ms: None,
+        });
+        let (buf, _) = render_buf(&mut st, 100, 26);
+        assert_rounded_border(&buf, 100, 26);
+        let txt = buf_text(&buf);
+        assert!(txt.contains("add unit tests"), "prior user turn disappeared while thinking");
+        assert!(txt.contains("now refactor error enum"), "active user prompt disappeared while thinking");
+        assert!(txt.contains("thinking..."), "live thinking row missing");
+    }
+
+    #[test]
+    fn test_backend_followup_sticky_bottom_autoscroll() {
+        let turns: Vec<kiko_protocol::ChatTurnDto> = (0..12)
+            .map(|i| kiko_protocol::ChatTurnDto {
+                user_text: format!("question number {i:02}"),
+                assistant_summary: Some(format!("answer number {i:02} with details.")),
+                worked_secs: 2,
+                steps_count: 1,
+                interrupted: false,
+            })
+            .collect();
+        let mut st = make_draw_state(ActivePanel::FollowUp {
+            summary: "answer number 11 with details.".into(),
+            next_tip: None,
+            is_error: false,
+            summary_scroll: None,
+            input: PromptLineState::default(),
+        });
+        st.chat_turns = turns;
+        let (buf, m) = render_buf(&mut st, 80, 19);
+        assert_rounded_border(&buf, 80, 19);
+        assert!(m.followup_max_scroll > 0);
+        let txt = buf_text(&buf);
+        assert!(txt.contains("answer number 11"), "sticky-bottom must show latest turn");
     }
 }

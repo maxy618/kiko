@@ -9,6 +9,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_SAVED_SESSIONS: usize = 200;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TurnCheckpoint {
+    pub turn_index: usize,
+    pub user_prompt_raw: String,
+    pub message_start_idx: usize,
+    pub changes_start_idx: usize,
+    #[serde(default)]
+    pub undo_entry_ids: Vec<String>,
+    #[serde(default)]
+    pub shell_commands: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedSession {
     pub id: String,
@@ -40,6 +52,8 @@ pub struct SavedSession {
     pub turns: Vec<ChatTurnDto>,
     #[serde(default)]
     pub interrupted: bool,
+    #[serde(default)]
+    pub checkpoints: Vec<TurnCheckpoint>,
 }
 
 impl SavedSession {
@@ -67,6 +81,7 @@ impl SavedSession {
             summary: String::new(),
             turns: Vec::new(),
             interrupted: false,
+            checkpoints: Vec::new(),
         }
     }
 

@@ -284,6 +284,8 @@ pub enum InteractionPrompt {
         next_tip: Option<String>,
         #[serde(default)]
         is_error: bool,
+        #[serde(default)]
+        prefill: Option<String>,
     },
     NativeCommand {
         command: String,
@@ -613,6 +615,8 @@ pub struct StartSessionParams {
     #[serde(default)]
     pub coder_sub_mode: Option<String>,
     #[serde(default)]
+    pub approval_mode: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
@@ -776,7 +780,8 @@ mod tests {
                 query: "fix app.py".into(),
                 profile: Some("coder".into()),
                 depth: None,
-                coder_sub_mode: Some("persistent".into()),
+                coder_sub_mode: Some("build".into()),
+                approval_mode: Some("auto".into()),
                 model: None,
                 effort: Some("high".into()),
                 search_enabled: Some(true),
@@ -876,6 +881,7 @@ mod tests {
                     summary: "done".into(),
                     next_tip: None,
                     is_error: false,
+                    prefill: None,
                 },
             },
         );

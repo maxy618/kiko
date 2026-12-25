@@ -845,6 +845,56 @@ impl CoderSubMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    Review,
+    #[default]
+    Auto,
+    Turbo,
+}
+
+impl ApprovalMode {
+    pub const ALL: &'static [ApprovalMode] = &[
+        ApprovalMode::Review,
+        ApprovalMode::Auto,
+        ApprovalMode::Turbo,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ApprovalMode::Review => "review",
+            ApprovalMode::Auto => "auto",
+            ApprovalMode::Turbo => "turbo",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ApprovalMode::Review => ApprovalMode::Auto,
+            ApprovalMode::Auto => ApprovalMode::Turbo,
+            ApprovalMode::Turbo => ApprovalMode::Review,
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            ApprovalMode::Review => "ask before every edit & command",
+            ApprovalMode::Auto => "auto-run safe checks, confirm risky",
+            ApprovalMode::Turbo => "run edits & commands without asking",
+        }
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "review" | "ask" | "confirm" | "strict" => Some(ApprovalMode::Review),
+            "auto" | "smart" | "default" => Some(ApprovalMode::Auto),
+            "turbo" | "yolo" | "fast" | "unrestricted" => Some(ApprovalMode::Turbo),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
     #[default]
     Default,
@@ -1099,6 +1149,8 @@ pub struct Config {
     pub assistant_depth: AssistantDepth,
     #[serde(default)]
     pub coder_mode: CoderSubMode,
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
@@ -1153,6 +1205,7 @@ impl Config {
             profile: AgentProfile::Assistant,
             assistant_depth: AssistantDepth::Auto,
             coder_mode: CoderSubMode::Build,
+            approval_mode: ApprovalMode::Auto,
             auto_check_updates: true,
             dynamic_context_pruning: false,
             reasoning_effort: ReasoningEffort::Default,
@@ -1348,6 +1401,7 @@ mod tests {
         cfg.profile = AgentProfile::Coder;
         cfg.assistant_depth = AssistantDepth::Deep;
         cfg.coder_mode = CoderSubMode::Architect;
+        cfg.approval_mode = ApprovalMode::Turbo;
         cfg.dynamic_context_pruning = true;
         cfg.ui.theme = UiTheme::OneDark;
         cfg.reasoning_effort = ReasoningEffort::Medium;
@@ -1362,6 +1416,7 @@ mod tests {
         assert_eq!(decoded.profile, AgentProfile::Coder);
         assert_eq!(decoded.assistant_depth, AssistantDepth::Deep);
         assert_eq!(decoded.coder_mode, CoderSubMode::Architect);
+        assert_eq!(decoded.approval_mode, ApprovalMode::Turbo);
         assert!(decoded.dynamic_context_pruning);
         assert_eq!(decoded.ui.theme, UiTheme::OneDark);
         assert!(!decoded.search.enabled);
@@ -1379,6 +1434,12 @@ mod tests {
         assert_eq!(decoded.profile, AgentProfile::Assistant);
         assert_eq!(decoded.assistant_depth, AssistantDepth::Auto);
         assert_eq!(decoded.coder_mode, CoderSubMode::Build);
+        assert_eq!(decoded.approval_mode, ApprovalMode::Auto);
+        assert_eq!(ApprovalMode::Review.next(), ApprovalMode::Auto);
+        assert_eq!(ApprovalMode::Auto.next(), ApprovalMode::Turbo);
+        assert_eq!(ApprovalMode::Turbo.next(), ApprovalMode::Review);
+        assert_eq!(ApprovalMode::from_cli_str("ask"), Some(ApprovalMode::Review));
+        assert_eq!(ApprovalMode::from_cli_str("turbo"), Some(ApprovalMode::Turbo));
         assert!(decoded.search.enabled);
         assert!(decoded.auto_check_updates);
         assert_eq!(AgentProfile::Assistant.toggle(), AgentProfile::Coder);

@@ -1,7 +1,8 @@
 use super::{UiError, UiResult, ALT_SCREEN_ACTIVE, RAW_MODE_ACTIVE};
 use crate::config::{
     cycle_effort_in, cyrillic_to_latin_qwerty, hotkey_badge, matches_hotkey, AgentProfile,
-    AssistantDepth, CoderSubMode, Config, ProviderKind, ReasoningEffort, UiTheme, VoiceConfig,
+    ApprovalMode, AssistantDepth, CoderSubMode, Config, ProviderKind, ReasoningEffort, UiTheme,
+    VoiceConfig,
 };
 use crate::llm::models::{fallback_effort_spec, fetch_model_effort_spec};
 use crate::plugins::PluginRegistry;
@@ -46,17 +47,29 @@ struct AutocompleteItem {
     is_command: bool,
 }
 
-const SLASH_COMMANDS: &[(&str, &str)] = &[
-    ("/persistent", "self-check Q&A + blind verifier"),
+const SLASH_COMMANDS_COMMON: &[(&str, &str)] = &[
     ("/remember", "distill a rule into memory"),
     ("/research", "deep web + local research"),
     ("/swarm", "multi-agent workers & board"),
 ];
 
+const SLASH_COMMANDS_CODER: &[(&str, &str)] = &[
+    ("/persistent", "self-check Q&A + blind verifier"),
+    ("/remember", "distill a rule into memory"),
+    ("/research", "deep web + local research"),
+    ("/revert", "undo last turn file edits"),
+    ("/swarm", "multi-agent workers & board"),
+];
+
 fn autocomplete_candidates(token: &str, profile: AgentProfile) -> Vec<AutocompleteItem> {
     let q = token.to_ascii_lowercase();
-    if let Some(_rest) = q.strip_prefix('/') {
-        SLASH_COMMANDS
+    if q.starts_with('/') {
+        let table = if profile == AgentProfile::Coder {
+            SLASH_COMMANDS_CODER
+        } else {
+            SLASH_COMMANDS_COMMON
+        };
+        table
             .iter()
             .filter(|(cmd, _)| cmd.starts_with(&q))
             .map(|(cmd, desc)| AutocompleteItem {
@@ -65,7 +78,7 @@ fn autocomplete_candidates(token: &str, profile: AgentProfile) -> Vec<Autocomple
                 is_command: true,
             })
             .collect()
-    } else if let Some(_rest) = q.strip_prefix('@') {
+    } else if q.starts_with('@') {
         let reg = PluginRegistry::new();
         let mut items: Vec<AutocompleteItem> = reg
             .for_profile(profile)
@@ -545,7 +558,6 @@ pub enum WalkerMode {
 #[derive(Debug, Clone)]
 pub struct MascotReaction {
     pub quip: &'static str,
-    pub eyes: &'static str,
     pub ticks_left: usize,
 }
 
@@ -566,7 +578,6 @@ impl WalkerState {
     pub fn trigger_reaction(&mut self, quip: &'static str) {
         self.reaction = Some(MascotReaction {
             quip,
-            eyes: "▾_▾",
             ticks_left: 20,
         });
         self.hopping = true;
@@ -801,6 +812,7 @@ impl WalkerState {
 }
 
 /// Eyes track the cursor, glance around, wink, chill, or smile happily during a micro-hop.
+#[cfg(test)]
 pub fn walker_expression(
     walker: &WalkerState,
     cursor_col: usize,
@@ -872,10 +884,8 @@ enum BarVoiceState {
     },
 }
 
-/// Same in-place prompt bar with persistent mode/effort/always-search toggles,
-/// Full-screen prompt bar with live `@`/`/` autocomplete, mode toggles, voice dictation,
-/// and animated walker buddy.
-/// pipe badge, and the cozy moonlit walker scene below.
+/// Full-screen prompt bar with live `@`/`/` autocomplete, mode/approval toggles,
+/// voice dictation, pipe badge, and animated half-block walker buddy.
 #[allow(clippy::too_many_arguments)]
 pub async fn read_inline_action(
     distro_tag: &str,
@@ -889,6 +899,7 @@ pub async fn read_inline_action(
     let mut depth = AssistantDepth::Auto;
     let mut coder_mode = CoderSubMode::Build;
     let mut effort = ReasoningEffort::Default;
+    let mut approval = ApprovalMode::Auto;
     read_inline_action_with_toggles(
         distro_tag,
         model_tag,
@@ -901,6 +912,7 @@ pub async fn read_inline_action(
         &mut depth,
         &mut coder_mode,
         &mut effort,
+        &mut approval,
         vec![ReasoningEffort::Default],
         None,
         None,
@@ -915,6 +927,7 @@ pub async fn read_inline_action_with_cfg(
     cfg: &mut Config,
     fixed_origin_y: Option<u16>,
     pipe_lines: Option<usize>,
+    prefill: Option<&str>,
 ) -> UiResult<PromptBarAction> {
     let model_tag = cfg.model.clone();
     let show_mascot = cfg.ui.show_mascot;
@@ -923,6 +936,7 @@ pub async fn read_inline_action_with_cfg(
     let mut profile = cfg.profile;
     let mut depth = cfg.assistant_depth;
     let mut coder_mode = cfg.coder_mode;
+    let mut approval = cfg.approval_mode;
     let (initial_allowed, bg_target) = match cfg.cached_effort_options() {
         Some(opts) => (opts.to_vec(), None),
         None => (
@@ -943,7 +957,7 @@ pub async fn read_inline_action_with_cfg(
     let res = read_inline_action_with_toggles(
         distro_tag,
         &model_tag,
-        None,
+        prefill,
         show_mascot,
         theme,
         &voice_cfg,
@@ -952,22 +966,27 @@ pub async fn read_inline_action_with_cfg(
         &mut depth,
         &mut coder_mode,
         &mut effort,
+        &mut approval,
         initial_allowed,
         bg_target,
         pipe_lines,
         true,
     )
     .await;
-    if profile != cfg.profile
-        || depth != cfg.assistant_depth
+    // Update in-memory profile for this session, but never overwrite default profile on disk.
+    cfg.profile = profile;
+    if depth != cfg.assistant_depth
         || coder_mode != cfg.coder_mode
         || effort != cfg.reasoning_effort
+        || approval != cfg.approval_mode
     {
-        cfg.profile = profile;
         cfg.assistant_depth = depth;
         cfg.coder_mode = coder_mode;
         cfg.reasoning_effort = effort;
-        let _ = cfg.save();
+        cfg.approval_mode = approval;
+        let mut disk_cfg = cfg.clone();
+        disk_cfg.profile = AgentProfile::Assistant;
+        let _ = disk_cfg.save();
     }
     res
 }
@@ -1001,6 +1020,7 @@ async fn read_inline_action_with_toggles(
     depth: &mut AssistantDepth,
     coder_mode: &mut CoderSubMode,
     effort: &mut ReasoningEffort,
+    approval: &mut ApprovalMode,
     mut allowed_efforts: Vec<ReasoningEffort>,
     effort_fetch_target: Option<(ProviderKind, String, Option<String>, String)>,
     pipe_lines: Option<usize>,
@@ -1028,13 +1048,13 @@ async fn read_inline_action_with_toggles(
         })
     }));
 
-    let persist_toggles = |p: AgentProfile, d: AssistantDepth, cm: CoderSubMode, e: ReasoningEffort| {
+    let persist_toggles = |d: AssistantDepth, cm: CoderSubMode, e: ReasoningEffort, a: ApprovalMode| {
         if persist_on_toggle {
             if let Ok(Some(mut disk_cfg)) = Config::load() {
-                disk_cfg.profile = p;
                 disk_cfg.assistant_depth = d;
                 disk_cfg.coder_mode = cm;
                 disk_cfg.reasoning_effort = e;
+                disk_cfg.approval_mode = a;
                 let _ = disk_cfg.save();
             }
         }
@@ -1049,6 +1069,7 @@ async fn read_inline_action_with_toggles(
                 dep: AssistantDepth,
                 cmode: CoderSubMode,
                 effort: ReasoningEffort,
+                approval_mode: ApprovalMode,
                 effort_supported: bool,
                 ac_items: &[AutocompleteItem],
                 ac_sel: usize,
@@ -1066,6 +1087,7 @@ async fn read_inline_action_with_toggles(
             dep,
             cmode,
             effort,
+            approval_mode,
             effort_supported,
             ac_items,
             ac_sel,
@@ -1080,7 +1102,7 @@ async fn read_inline_action_with_toggles(
         );
     };
 
-    draw(0, &state, &voice_state, None, &walker, *profile, *depth, *coder_mode, *effort, allowed_efforts.len() > 1, &[], 0, init_w, init_h, tick);
+    draw(0, &state, &voice_state, None, &walker, *profile, *depth, *coder_mode, *effort, *approval, allowed_efforts.len() > 1, &[], 0, init_w, init_h, tick);
 
     loop {
         if let Some((_, expires)) = &status_notice {
@@ -1170,33 +1192,53 @@ async fn read_inline_action_with_toggles(
         let wait_ms = if async_voice_busy {
             Duration::ZERO
         } else {
-            Duration::from_millis(75)
+            Duration::from_millis(80)
                 .saturating_sub(last_anim.elapsed())
-                .max(Duration::from_millis(10))
+                .max(Duration::from_millis(12))
+        };
+        let compute_ac = |st: &PromptLineState, vs: &BarVoiceState, dis: Option<usize>, prof: AgentProfile| -> Vec<AutocompleteItem> {
+            if matches!(vs, BarVoiceState::Idle) && dis != Some(st.cursor) {
+                st.active_token_before_cursor()
+                    .map(|(_, t)| autocomplete_candidates(&t, prof))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
         };
         let got_ev = poll(wait_ms);
         match got_ev {
             Ok(true) => {
                 let Ok(ev) = read() else { continue };
                 let Event::Key(key) = ev else {
+                    let mut needs_redraw = false;
                     match ev {
                         Event::Paste(text) if matches!(voice_state, BarVoiceState::Idle) => {
                             state.insert_paste(text);
+                            needs_redraw = true;
                         }
                         Event::Resize(w, _h) => {
                             walker.clamp_to_width(w as usize);
+                            needs_redraw = true;
                         }
                         _ => {}
                     }
-                    let (w, h) = term_size().unwrap_or((80, 24));
-                    if last_anim.elapsed() >= Duration::from_millis(75) {
+                    if last_anim.elapsed() >= Duration::from_millis(80) {
+                        let (w, _) = term_size().unwrap_or((80, 24));
                         tick = tick.wrapping_add(1);
                         last_anim = Instant::now();
                         if !matches!(voice_state, BarVoiceState::Recording { .. }) {
                             walker.step(w.saturating_sub(4) as usize, tick);
                         }
+                        needs_redraw = true;
                     }
-                    draw(0, &state, &voice_state, status_notice.as_ref().map(|(s, _)| s.as_str()), &walker, *profile, *depth, *coder_mode, *effort, allowed_efforts.len() > 1, &[], 0, w, h, tick);
+                    if needs_redraw {
+                        let (w, h) = term_size().unwrap_or((80, 24));
+                        let cur_ac = compute_ac(&state, &voice_state, ac_dismissed_cursor, *profile);
+                        if !cur_ac.is_empty() && ac_selected >= cur_ac.len() {
+                            ac_selected = cur_ac.len() - 1;
+                        }
+                        draw(0, &state, &voice_state, status_notice.as_ref().map(|(s, _)| s.as_str()), &walker, *profile, *depth, *coder_mode, *effort, *approval, allowed_efforts.len() > 1, &cur_ac, ac_selected, w, h, tick);
+                    }
                     continue;
                 };
                 if key.kind == KeyEventKind::Release {
@@ -1204,11 +1246,26 @@ async fn read_inline_action_with_toggles(
                 }
 
                 if is_ctrl(&key, 'c') {
+                    let voice_was_busy = !matches!(voice_state, BarVoiceState::Idle);
                     match std::mem::replace(&mut voice_state, BarVoiceState::Idle) {
                         BarVoiceState::Recording { recorder, .. } => recorder.cancel(),
                         BarVoiceState::Downloading { task, .. } => task.abort(),
                         BarVoiceState::Transcribing { task } => task.abort(),
                         BarVoiceState::Idle => {}
+                    }
+                    if voice_was_busy {
+                        let (w, h) = term_size().unwrap_or((80, 24));
+                        let cur_ac = compute_ac(&state, &voice_state, ac_dismissed_cursor, *profile);
+                        draw(0, &state, &voice_state, status_notice.as_ref().map(|(s, _)| s.as_str()), &walker, *profile, *depth, *coder_mode, *effort, *approval, allowed_efforts.len() > 1, &cur_ac, ac_selected, w, h, tick);
+                        continue;
+                    }
+                    if !state.is_empty() {
+                        state.clear();
+                        ac_selected = 0;
+                        ac_dismissed_cursor = None;
+                        let (w, h) = term_size().unwrap_or((80, 24));
+                        draw(0, &state, &voice_state, status_notice.as_ref().map(|(s, _)| s.as_str()), &walker, *profile, *depth, *coder_mode, *effort, *approval, allowed_efforts.len() > 1, &[], 0, w, h, tick);
+                        continue;
                     }
                     guard.restore();
                     return Err(UiError::Cancelled);
@@ -1311,7 +1368,6 @@ async fn read_inline_action_with_toggles(
                             *profile = profile.toggle();
                             ac_selected = 0;
                             walker.trigger_reaction(profile.display_name());
-                            persist_toggles(*profile, *depth, *coder_mode, *effort);
                         } else if is_ctrl(&key, 'g') || is_alt(&key, 'm') {
                             let quip = match *profile {
                                 AgentProfile::Assistant => {
@@ -1324,7 +1380,11 @@ async fn read_inline_action_with_toggles(
                                 }
                             };
                             walker.trigger_reaction(quip);
-                            persist_toggles(*profile, *depth, *coder_mode, *effort);
+                            persist_toggles(*depth, *coder_mode, *effort, *approval);
+                        } else if is_alt(&key, 'a') {
+                            *approval = approval.next();
+                            walker.trigger_reaction(approval.display_name());
+                            persist_toggles(*depth, *coder_mode, *effort, *approval);
                         } else if is_ctrl(&key, 't') || is_alt(&key, 'e') {
                             if allowed_efforts.len() <= 1 {
                                 *effort = ReasoningEffort::Default;
@@ -1335,7 +1395,7 @@ async fn read_inline_action_with_toggles(
                             } else {
                                 *effort = cycle_effort_in(*effort, &allowed_efforts);
                                 walker.trigger_reaction(effort.display_name());
-                                persist_toggles(*profile, *depth, *coder_mode, *effort);
+                                persist_toggles(*depth, *coder_mode, *effort, *approval);
                             }
                         } else if is_voice_key {
                             status_notice = None;
@@ -1389,51 +1449,38 @@ async fn read_inline_action_with_toggles(
                     }
                 }
 
-                let cur_ac: Vec<AutocompleteItem> = if matches!(voice_state, BarVoiceState::Idle)
-                    && ac_dismissed_cursor != Some(state.cursor)
-                {
-                    state
-                        .active_token_before_cursor()
-                        .map(|(_, t)| autocomplete_candidates(&t, *profile))
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                let cur_ac = compute_ac(&state, &voice_state, ac_dismissed_cursor, *profile);
                 if !cur_ac.is_empty() && ac_selected >= cur_ac.len() {
                     ac_selected = cur_ac.len() - 1;
                 }
                 let (w, h) = term_size().unwrap_or((80, 24));
-                if last_anim.elapsed() >= Duration::from_millis(75) {
+                if last_anim.elapsed() >= Duration::from_millis(80) {
                     tick = tick.wrapping_add(1);
                     last_anim = Instant::now();
                     if !matches!(voice_state, BarVoiceState::Recording { .. }) {
                         walker.step(w.saturating_sub(4) as usize, tick);
                     }
                 }
-                draw(0, &state, &voice_state, status_notice.as_ref().map(|(s, _)| s.as_str()), &walker, *profile, *depth, *coder_mode, *effort, allowed_efforts.len() > 1, &cur_ac, ac_selected, w, h, tick);
+                draw(0, &state, &voice_state, status_notice.as_ref().map(|(s, _)| s.as_str()), &walker, *profile, *depth, *coder_mode, *effort, *approval, allowed_efforts.len() > 1, &cur_ac, ac_selected, w, h, tick);
             }
             Ok(false) => {
-                let cur_ac: Vec<AutocompleteItem> = if matches!(voice_state, BarVoiceState::Idle)
-                    && ac_dismissed_cursor != Some(state.cursor)
-                {
-                    state
-                        .active_token_before_cursor()
-                        .map(|(_, t)| autocomplete_candidates(&t, *profile))
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let (w, h) = term_size().unwrap_or((80, 24));
-                if last_anim.elapsed() >= Duration::from_millis(75) {
-                    tick = tick.wrapping_add(1);
-                    last_anim = Instant::now();
-                    if !matches!(voice_state, BarVoiceState::Recording { .. }) {
-                        walker.step(w.saturating_sub(4) as usize, tick);
+                if last_anim.elapsed() >= Duration::from_millis(80) || async_voice_busy {
+                    let cur_ac = compute_ac(&state, &voice_state, ac_dismissed_cursor, *profile);
+                    if !cur_ac.is_empty() && ac_selected >= cur_ac.len() {
+                        ac_selected = cur_ac.len() - 1;
                     }
-                }
-                draw(0, &state, &voice_state, status_notice.as_ref().map(|(s, _)| s.as_str()), &walker, *profile, *depth, *coder_mode, *effort, allowed_efforts.len() > 1, &cur_ac, ac_selected, w, h, tick);
-                if async_voice_busy {
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let (w, h) = term_size().unwrap_or((80, 24));
+                    if last_anim.elapsed() >= Duration::from_millis(80) {
+                        tick = tick.wrapping_add(1);
+                        last_anim = Instant::now();
+                        if !matches!(voice_state, BarVoiceState::Recording { .. }) {
+                            walker.step(w.saturating_sub(4) as usize, tick);
+                        }
+                    }
+                    draw(0, &state, &voice_state, status_notice.as_ref().map(|(s, _)| s.as_str()), &walker, *profile, *depth, *coder_mode, *effort, *approval, allowed_efforts.len() > 1, &cur_ac, ac_selected, w, h, tick);
+                    if async_voice_busy {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
                 }
             }
             Err(e) => {
@@ -1456,6 +1503,7 @@ fn draw_fullscreen_prompt(
     depth: AssistantDepth,
     coder_mode: CoderSubMode,
     effort: ReasoningEffort,
+    approval_mode: ApprovalMode,
     effort_supported: bool,
     ac_items: &[AutocompleteItem],
     ac_selected: usize,
@@ -1491,7 +1539,6 @@ fn draw_fullscreen_prompt(
     let red_rgb = rgb_str(pal.red);
     let body_rgb = rgb_str(pal.accent);
     let eye_rgb = rgb_str(pal.secondary);
-    let feet_rgb = rgb_str(pal.accent_soft);
     let soft_rgb = rgb_str(pal.accent_soft);
 
     if w < 34 || h < 9 {
@@ -1527,22 +1574,23 @@ fn draw_fullscreen_prompt(
         (AgentProfile::Coder, CoderSubMode::Build) => crate::tui::mascot::MascotProfile::CoderBuild,
         (AgentProfile::Coder, CoderSubMode::Architect) => crate::tui::mascot::MascotProfile::CoderArchitect,
     };
-    let cap_glyph = mascot_prof.walker_top_glyph();
-    let antenna_glyph = mascot_prof.walker_antenna(tick);
 
     let dock_rows: u16 = if inner_w >= 72 { 2 } else if inner_w >= 44 { 3 } else { 2 };
     let input_y = h.saturating_sub(2 + dock_rows + 1);
     let ground_y = input_y.saturating_sub(1);
-    let sky_top_y = 2u16;
+    let sky_top_y = 3u16;
     let show_walker = show_mascot && ground_y >= sky_top_y + 4;
 
+    // Anchor right border explicitly at column `w` so no ANSI width quirk can notch the frame.
     let push_framed_row = |buf: &mut String, y: u16, content: &str, content_cols: usize| {
         let pad_r = inner_w.saturating_sub(content_cols);
         let _ = write!(
             buf,
-            "\x1b[{};1H{border_col}│{reset} {content}{} {border_col}│\x1b[0m",
+            "\x1b[{};1H{border_col}│{reset} {content}{}\x1b[{};{}H{border_col}│\x1b[0m",
             y + 1,
-            " ".repeat(pad_r)
+            " ".repeat(pad_r),
+            y + 1,
+            w,
         );
     };
 
@@ -1553,7 +1601,7 @@ fn draw_fullscreen_prompt(
         "─".repeat(w_us.saturating_sub(2))
     );
 
-    // Row 1: header
+    // Row 1: header (priority: kiko, profile, sub_mode, pipe, distro, model)
     let sub_lbl = match profile {
         AgentProfile::Assistant => depth.display_name(),
         AgentProfile::Coder => coder_mode.display_name(),
@@ -1565,23 +1613,36 @@ fn draw_fullscreen_prompt(
         (AgentProfile::Assistant, _, AssistantDepth::Deep | AssistantDepth::Auto) => eye_rgb.as_str(),
     };
     let mut header = format!(
-        "\x1b[1;38;2;{ink_rgb};48;2;{body_rgb}m kiko {reset} \x1b[1;38;2;{ink_rgb};48;2;{secondary_rgb}m {distro_tag} {reset} \x1b[1;38;2;{ink_rgb};48;2;{body_rgb}m {} {reset} \x1b[1;38;2;{sub_fg};48;2;{keycap_rgb}m {sub_lbl} {reset}",
-        profile.display_name()
+        "\x1b[1;38;2;{ink_rgb};48;2;{body_rgb}m kiko {reset}"
     );
-    let mut used_h = 6 + 1 + distro_tag.width() + 2 + 1 + profile.display_name().len() + 2 + 1 + sub_lbl.len() + 2;
+    let mut used_h = 6usize;
+    let distro_chip_w = 1 + distro_tag.width() + 2;
+    let prof_chip_w = 1 + profile.display_name().len() + 2;
+    let sub_chip_w = 1 + sub_lbl.len() + 2;
+    if inner_w >= used_h + distro_chip_w + prof_chip_w + sub_chip_w + 4 {
+        header.push_str(&format!(" \x1b[1;38;2;{ink_rgb};48;2;{secondary_rgb}m {distro_tag} {reset}"));
+        used_h += distro_chip_w;
+    }
+    if inner_w >= used_h + prof_chip_w {
+        header.push_str(&format!(" \x1b[1;38;2;{ink_rgb};48;2;{body_rgb}m {} {reset}", profile.display_name()));
+        used_h += prof_chip_w;
+    }
+    if inner_w >= used_h + sub_chip_w {
+        header.push_str(&format!(" \x1b[1;38;2;{sub_fg};48;2;{keycap_rgb}m {sub_lbl} {reset}"));
+        used_h += sub_chip_w;
+    }
     if let Some(pl) = pipe_lines {
         let p_chip = format!(" pipe:{pl}L ");
-        if used_h + p_chip.len() + 2 <= inner_w {
+        if used_h + p_chip.width() + 2 <= inner_w {
             header.push_str(&format!(" \x1b[1;38;2;{secondary_rgb};48;2;{card_rgb}m{p_chip}{reset}"));
-            used_h += 1 + p_chip.len();
+            used_h += 1 + p_chip.width();
         }
     }
-    if show_mascot && !show_walker {
-        let face = if profile == AgentProfile::Coder { "▪•‿•▪" } else { "▐•‿•▌" };
-        if used_h + 7 <= inner_w {
-            header.push_str(&format!(" \x1b[38;2;{body_rgb}m{face}{reset}"));
-            used_h += 6;
-        }
+    if show_mascot && !show_walker && used_h + 8 <= inner_w {
+        header.push_str(&format!(
+            " \x1b[38;2;{body_rgb}m▐\x1b[48;2;{face_rgb};1;38;2;{eye_rgb}m •‿• {reset}\x1b[38;2;{body_rgb}m▌{reset}"
+        ));
+        used_h += 8;
     }
     let m_short = short_model_label(model_tag, if inner_w >= 110 { 32 } else { 20 });
     let m_pill_w = m_short.width() + 2;
@@ -1592,49 +1653,53 @@ fn draw_fullscreen_prompt(
     }
     push_framed_row(&mut buf, 1, &header, used_h);
 
+    // Row 2: crisp hairline divider under header
+    let _ = write!(
+        buf,
+        "\x1b[3;1H{border_col}├\x1b[38;2;{divider_rgb};48;2;{bg_rgb}m{}{border_col}┤\x1b[0m",
+        "─".repeat(w_us.saturating_sub(2))
+    );
+
     // Prepare walker coordinates & optional restrained reaction bubble
-    let max_pad = inner_w.saturating_sub(10);
+    let ww = crate::tui::mascot::MASCOT_WALKER_WIDTH;
+    let max_pad = inner_w.saturating_sub(ww + 1);
     let pad = (walker.x.max(0) as usize).min(max_pad);
     let listening = matches!(voice_state, BarVoiceState::Recording { .. });
-    let p_avail = inner_w.saturating_sub(12);
-    let cursor_col = if matches!(voice_state, BarVoiceState::Idle) && !state.is_empty() {
-        let segs = state.visible_segments(p_avail.max(4));
-        let w_before: usize = segs
-            .0
-            .iter()
-            .map(|seg| match seg {
-                DisplaySegment::Text(t) | DisplaySegment::PasteBadge(t) => t.width(),
-            })
-            .sum();
-        2 + usize::from(segs.2) + w_before
+    let walker_mood = if listening {
+        crate::tui::mascot::MascotMood::Listening
+    } else if walker.hopping {
+        crate::tui::mascot::MascotMood::Success
     } else {
-        3
+        crate::tui::mascot::MascotMood::Idle
     };
-    let (eyes, feet) = if listening {
-        ("◉‿◉", "▀▘ ▝▀")
-    } else if let Some(ref rx) = walker.reaction {
-        (rx.eyes, if walker.hopping { "▘   ▝" } else { "▀▘ ▝▀" })
-    } else {
-        walker_expression(walker, cursor_col, tick)
-    };
-    let hop_off: u16 = if !listening && walker.hopping && ground_y >= sky_top_y + 5 { 1 } else { 0 };
+    let facing_right = matches!(walker.mode, WalkerMode::Stroll { goal_x, .. } if goal_x >= walker.x);
+    let (_, walker_rows) = crate::tui::mascot::render_walker_ansi(
+        walker_mood,
+        mascot_prof,
+        theme,
+        tick,
+        facing_right,
+        Some(pal.bg),
+    );
+    let hop_off: u16 = if !listening && walker.hopping && ground_y >= sky_top_y + 4 { 1 } else { 0 };
     let base_y = ground_y.saturating_sub(3 + hop_off);
     let quip_row: Option<(u16, usize, String, usize)> = if show_walker {
         walker.reaction.as_ref().and_then(|rx| {
-            let qy = base_y.checked_sub(2)?;
+            let qy = base_y.checked_sub(1)?;
             if qy < sky_top_y {
                 return None;
             }
             let bubble = format!("‹ {} ›", rx.quip);
             let bw = bubble.width();
-            let bx = pad.saturating_add(4usize.saturating_sub(bw / 2)).min(inner_w.saturating_sub(bw));
+            let bx = pad.saturating_add((ww / 2).saturating_sub(bw / 2)).min(inner_w.saturating_sub(bw));
             Some((qy, bx, bubble, bw))
         })
     } else {
         None
     };
 
-    // Prepare floating autocomplete popup anchored directly above ground_y when active.
+    // Prepare floating autocomplete popup anchored cleanly at fixed left X above ground_y.
+    let mut popup_bounds: Option<(usize, usize)> = None;
     let popup_lines: Vec<(u16, usize, usize, String)> = if !ac_items.is_empty() && ground_y > sky_top_y + 2 {
         let max_body = ((ground_y - sky_top_y).saturating_sub(2) as usize).min(5).max(1);
         let sel = ac_selected.min(ac_items.len() - 1);
@@ -1644,7 +1709,8 @@ fn draw_fullscreen_prompt(
         let inner_pw = popup_w.saturating_sub(2);
         let is_cmd = ac_items[0].is_command;
         let ac_rgb = if is_cmd { eye_rgb.as_str() } else { secondary_rgb.as_str() };
-        let px = cursor_col.saturating_sub(4).min(inner_w.saturating_sub(popup_w));
+        let px = 2usize.min(inner_w.saturating_sub(popup_w));
+        popup_bounds = Some((px, px + popup_w));
         let total_h = vis.len() + 2;
         let top_y = ground_y.saturating_sub(total_h as u16);
 
@@ -1652,34 +1718,42 @@ fn draw_fullscreen_prompt(
         let title = if is_cmd { " commands " } else { " plugins " };
         let up_ind = if scroll > 0 { "▲" } else { "─" };
         let dn_ind = if scroll + max_body < ac_items.len() { "▼" } else { "─" };
-        let t_rem = inner_pw.saturating_sub(title.len() + 2);
+        let t_rem = inner_pw.saturating_sub(1 + title.width() + 1);
         rows.push((
             top_y,
             px,
             popup_w,
-            format!("\x1b[38;2;{ac_rgb}m╭─{title}{}{up_ind}╮{reset}", "─".repeat(t_rem.saturating_sub(1))),
+            format!("\x1b[38;2;{ac_rgb}m╭─{title}{}{up_ind}╮{reset}", "─".repeat(t_rem)),
         ));
         for (vi, item) in vis.iter().enumerate() {
             let abs_i = scroll + vi;
             let active = abs_i == sel;
             let name_col = 12usize.min(inner_pw.saturating_sub(2));
-            let name_pad = format!("{:<w$}", item.insert, w = name_col);
+            let name_fit = truncate_display_width(&item.insert, name_col);
+            let name_pad = format!("{name_fit}{}", " ".repeat(name_col.saturating_sub(name_fit.width())));
             let desc_max = inner_pw.saturating_sub(name_col + 4);
             let desc_fit: String = if desc_max > 1 {
                 let mut s = String::new();
                 let mut u = 0usize;
+                let needs_ell = item.desc.width() > desc_max;
                 for ch in item.desc.chars() {
                     let cw = ch.width().unwrap_or(1);
-                    if u + cw + 1 > desc_max && item.desc.width() > desc_max {
+                    if needs_ell && u + cw + 1 > desc_max {
                         s.push('…');
+                        u += 1;
+                        break;
+                    } else if !needs_ell && u + cw > desc_max {
                         break;
                     }
                     s.push(ch);
                     u += cw;
                 }
-                format!("{s:<desc_max$}")
+                if u < desc_max {
+                    s.push_str(&" ".repeat(desc_max - u));
+                }
+                s
             } else {
-                String::new()
+                " ".repeat(desc_max)
             };
             let body_ansi = if active {
                 format!(
@@ -1690,21 +1764,25 @@ fn draw_fullscreen_prompt(
                     "\x1b[38;2;{ac_rgb}m│{reset}  \x1b[38;2;{bright_rgb}m{name_pad}\x1b[38;2;{dim_rgb}m {desc_fit} {reset}\x1b[38;2;{ac_rgb}m│{reset}"
                 )
             };
-            let _ = body_ansi.len();
             rows.push((top_y + 1 + vi as u16, px, popup_w, body_ansi));
         }
-        let footer = " ↑↓ · ⏎ insert · esc ";
-        let f_rem = inner_pw.saturating_sub(footer.len() + 2);
+        let footer = " up/dn · enter insert · esc ";
+        let f_w = footer.width();
+        let footer_shown = if 1 + f_w + 1 <= inner_pw { footer } else { " enter · esc " };
+        let f_rem = inner_pw.saturating_sub(1 + footer_shown.width() + 1);
         rows.push((
             top_y + 1 + vis.len() as u16,
             px,
             popup_w,
-            format!("\x1b[38;2;{ac_rgb}m╰─\x1b[38;2;{dim_rgb}m{footer}\x1b[38;2;{ac_rgb}m{}{dn_ind}╯{reset}", "─".repeat(f_rem.saturating_sub(1))),
+            format!("\x1b[38;2;{ac_rgb}m╰─\x1b[38;2;{dim_rgb}m{footer_shown}\x1b[38;2;{ac_rgb}m{}{dn_ind}╯{reset}", "─".repeat(f_rem)),
         ));
         rows
     } else {
         Vec::new()
     };
+
+    let walker_overlaps_popup = popup_bounds
+        .is_some_and(|(p0, p1)| pad < p1 + 2 && pad + ww + 2 > p0);
 
     for sy in sky_top_y..ground_y {
         let mut row_s = String::with_capacity(inner_w * 2);
@@ -1712,22 +1790,17 @@ fn draw_fullscreen_prompt(
             .iter()
             .find(|(py, _, _, _)| *py == sy)
             .map(|(_, px, pw, line)| (*px, *pw, line.clone()))
-            .or_else(|| if show_walker {
+            .or_else(|| if show_walker && !walker_overlaps_popup {
                 if let Some((qy, bx, ref bubble, bw)) = quip_row {
                     if sy == qy {
                         return Some((bx, bw, format!("\x1b[38;2;{eye_rgb}m{bubble}{reset}")));
                     }
                 }
-                if base_y > sky_top_y && sy == base_y - 1 {
-                    Some((pad, 9, format!(" \x1b[38;2;{eye_rgb}m{antenna_glyph}{reset}")))
-                } else if sy == base_y {
-                    Some((pad, 8, format!(" \x1b[38;2;{body_rgb}m{cap_glyph}{reset}")))
-                } else if sy == base_y + 1 {
-                    Some((pad, 8, format!(" \x1b[38;2;{body_rgb}m▐\x1b[1;38;2;{eye_rgb};48;2;{face_rgb}m {eyes} {reset}\x1b[38;2;{body_rgb}m▌{reset}")))
-                } else if sy == base_y + 2 {
-                    Some((pad, 7, format!("  \x1b[38;2;{feet_rgb}m{feet}{reset}")))
+                if sy >= base_y && sy < base_y + 3 {
+                    let row_i = (sy - base_y) as usize;
+                    Some((pad, ww, walker_rows[row_i].clone()))
                 } else if hop_off == 1 && sy == ground_y.saturating_sub(1) {
-                    Some((pad, 7, format!("  \x1b[38;2;{dim_rgb}m·····{reset}")))
+                    Some((pad, ww, format!(" \x1b[38;2;{dim_rgb}m······{reset} ")))
                 } else {
                     None
                 }
@@ -1736,30 +1809,20 @@ fn draw_fullscreen_prompt(
             });
 
         if let Some((ox, ow, sprite)) = overlay {
-            let left = format_sky_row(sy as usize, ox, tick, seed, None, pal);
-            let left_pad = ox.saturating_sub(strip_ansi_width(&left));
+            let left = format_sky_row_slice(sy as usize, inner_w, 0, ox, tick, seed, pal);
             let right_start = (ox + ow).min(inner_w);
-            let right_w = inner_w.saturating_sub(right_start);
-            let right = if right_w > 0 {
-                format_sky_row(sy as usize, right_w, tick, seed.wrapping_add(57), None, pal)
+            let right = if right_start < inner_w {
+                format_sky_row_slice(sy as usize, inner_w, right_start, inner_w, tick, seed, pal)
             } else {
                 String::new()
             };
-            let right_pad = right_w.saturating_sub(strip_ansi_width(&right));
             row_s.push_str(&left);
-            if left_pad > 0 {
-                row_s.push_str(&" ".repeat(left_pad));
-            }
             row_s.push_str(&sprite);
             row_s.push_str(&right);
-            if right_pad > 0 {
-                row_s.push_str(&" ".repeat(right_pad));
-            }
-            push_framed_row(&mut buf, sy, &row_s, ox + ow + right_w);
+            push_framed_row(&mut buf, sy, &row_s, inner_w);
         } else {
-            let sky = format_sky_row(sy as usize, inner_w, tick, seed, None, pal);
-            let sw = strip_ansi_width(&sky);
-            push_framed_row(&mut buf, sy, &sky, sw);
+            let sky = format_sky_row_slice(sy as usize, inner_w, 0, inner_w, tick, seed, pal);
+            push_framed_row(&mut buf, sy, &sky, inner_w);
         }
     }
 
@@ -1783,30 +1846,49 @@ fn draw_fullscreen_prompt(
             let (stage, dl, tot, pct) = progress.snapshot();
             let filled = (pct.min(100) as usize * 10) / 100;
             let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
-            let s = format!("\x1b[1;38;2;{red_rgb}m↓ {stage}{reset} \x1b[38;2;{eye_rgb}m{bar}{reset} {pct}% ({:.1}/{:.1} MiB)", dl as f64 / (1024.0 * 1024.0), tot as f64 / (1024.0 * 1024.0));
-            let w_est = strip_ansi_width(&s);
-            (s, w_est)
+            let full_plain = format!("↓ {stage} {bar} {pct}% ({:.1}/{:.1} MiB)", dl as f64 / (1024.0 * 1024.0), tot as f64 / (1024.0 * 1024.0));
+            if full_plain.width() <= inner_w {
+                let s = format!("\x1b[1;38;2;{red_rgb}m↓ {stage}{reset} \x1b[38;2;{eye_rgb}m{bar}{reset} {pct}% ({:.1}/{:.1} MiB)", dl as f64 / (1024.0 * 1024.0), tot as f64 / (1024.0 * 1024.0));
+                (s, full_plain.width())
+            } else {
+                let compact = truncate_display_width(&format!("↓ {stage} {pct}%"), inner_w);
+                let cw = compact.width();
+                (format!("\x1b[1;38;2;{red_rgb}m{compact}{reset}"), cw)
+            }
         }
         BarVoiceState::Recording { recorder, started_at } => {
             let bars = recorder.equalizer_bars();
             let eq = render_waveform_ansi(&bars, tick);
             let secs = started_at.elapsed().as_secs();
-            let s = format!("\x1b[1;38;2;{red_rgb}m● {}:{:02}{reset} {eq} \x1b[38;2;{muted_rgb}mlistening...{reset}", secs / 60, secs % 60);
-            let w_est = strip_ansi_width(&s);
-            (s, w_est)
+            let timer = format!("● {}:{:02}", secs / 60, secs % 60);
+            let full_w = timer.width() + 1 + strip_ansi_width(&eq) + 1 + "listening...".len();
+            if full_w <= inner_w {
+                let s = format!("\x1b[1;38;2;{red_rgb}m{timer}{reset} {eq}{reset} \x1b[38;2;{muted_rgb}mlistening...{reset}");
+                (s, full_w)
+            } else if timer.width() + 1 + strip_ansi_width(&eq) <= inner_w {
+                let s = format!("\x1b[1;38;2;{red_rgb}m{timer}{reset} {eq}{reset}");
+                let sw = timer.width() + 1 + strip_ansi_width(&eq);
+                (s, sw)
+            } else {
+                let compact = truncate_display_width(&format!("{timer} listening..."), inner_w);
+                let cw = compact.width();
+                (format!("\x1b[1;38;2;{red_rgb}m{compact}{reset}"), cw)
+            }
         }
         BarVoiceState::Transcribing { .. } => {
-            (format!("\x1b[38;2;{body_rgb}mtranscribing...{reset}"), 15)
+            let txt = truncate_display_width("transcribing...", inner_w);
+            let tw = txt.width();
+            (format!("\x1b[38;2;{body_rgb}m{txt}{reset}"), tw)
         }
         BarVoiceState::Idle => {
             let placeholder = if profile == AgentProfile::Coder {
                 "ask anything, /persistent, /swarm, or @playtest..."
             } else {
-                "ask anything, /persistent, /research, or @mcp..."
+                "ask anything, /research, or @mcp..."
             };
-            let p_avail = inner_w.saturating_sub(12);
+            let p_avail = inner_w.saturating_sub(4);
             if let Some(n) = notice {
-                let ns: String = n.chars().take(p_avail).collect();
+                let ns = truncate_display_width(n, p_avail);
                 let nw = 2 + ns.width();
                 (format!("\x1b[1;38;2;{body_rgb}m»{reset} \x1b[38;2;{amber_rgb}m{ns}{reset}"), nw)
             } else if state.is_empty() {
@@ -1815,7 +1897,7 @@ fn draw_fullscreen_prompt(
                 } else {
                     " ".to_string()
                 };
-                let ph: String = placeholder.chars().take(p_avail.saturating_sub(1)).collect();
+                let ph = truncate_display_width(placeholder, p_avail.saturating_sub(1));
                 let pw = 3 + ph.width();
                 (format!("\x1b[1;38;2;{body_rgb}m»{reset} {cur}\x1b[38;2;{dim_rgb}m{ph}{reset}"), pw)
             } else {
@@ -1858,18 +1940,25 @@ fn draw_fullscreen_prompt(
     };
     push_framed_row(&mut buf, input_y, &in_str, in_w);
 
-    // Controls dock rows
+    // Controls dock rows (includes approval mode badge via alt+a)
     let eff_lbl = if effort_supported { effort.display_name() } else { "n/a" };
+    let appr_lbl = approval_mode.display_name();
+    let appr_rgb = match approval_mode {
+        ApprovalMode::Review => amber_rgb.as_str(),
+        ApprovalMode::Auto => secondary_rgb.as_str(),
+        ApprovalMode::Turbo => red_rgb.as_str(),
+    };
     let y1 = input_y + 1;
     let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
     if inner_w >= 72 {
         let col1_w = 20usize;
-        let model_max = inner_w.saturating_sub(54).clamp(16, 30);
+        let model_max = inner_w.saturating_sub(62).clamp(14, 28);
+        let appr_chip = format!("alt+a {appr_lbl}");
         let voice_key_pad = format!("{voice_badge:<6}");
         let right1_w = voice_key_pad.width() + 1 + "voice".len();
         let right2_w = 6 + 1 + "settings".len();
         let right_col_w = right1_w.max(right2_w);
-        let show_ver = inner_w >= col1_w + 8 + model_max + 2 + right_col_w + 2 + ver.len();
+        let show_ver = inner_w >= col1_w + 8 + model_max + 2 + appr_chip.len() + 2 + right_col_w + 2 + ver.len();
         let ver_reserve = if show_ver { ver.len() + 2 } else { 0 };
         let col2_w = inner_w.saturating_sub(col1_w + right_col_w + ver_reserve + 2);
         let m_shown = short_model_label(model_tag, col2_w.saturating_sub(8).clamp(12, model_max));
@@ -1894,15 +1983,22 @@ fn draw_fullscreen_prompt(
 
         let used2_c1 = 7 + sub_lbl.len();
         let gap2_c1 = col1_w.saturating_sub(used2_c1).max(2);
-        let used2_c2 = 8 + eff_lbl.len();
+        let used2_c2 = 8 + eff_lbl.len() + 2 + appr_chip.len();
         let left2_plain = used2_c1 + gap2_c1 + used2_c2;
-        let gap2_r = right1_target.saturating_sub(left2_plain).max(2);
+        let show_appr = left2_plain + 2 <= right1_target;
+        let left2_eff_w = if show_appr { left2_plain } else { used2_c1 + gap2_c1 + 8 + eff_lbl.len() };
+        let gap2_r = right1_target.saturating_sub(left2_eff_w).max(2);
+        let appr_ansi = if show_appr {
+            format!("  \x1b[38;2;{muted_rgb}malt+a{reset} \x1b[38;2;{appr_rgb}m{appr_lbl}{reset}")
+        } else {
+            String::new()
+        };
         let mut r2 = format!(
-            "\x1b[38;2;{muted_rgb}mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}{}\x1b[38;2;{muted_rgb}mctrl+t{reset}  \x1b[38;2;{soft_rgb}m{eff_lbl}{reset}{}\x1b[38;2;{muted_rgb}mctrl+p{reset} \x1b[38;2;{dim_rgb}msettings{reset}",
+            "\x1b[38;2;{muted_rgb}mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}{}\x1b[38;2;{muted_rgb}mctrl+t{reset}  \x1b[38;2;{soft_rgb}m{eff_lbl}{reset}{appr_ansi}{}\x1b[38;2;{muted_rgb}mctrl+p{reset} \x1b[38;2;{dim_rgb}msettings{reset}",
             " ".repeat(gap2_c1),
             " ".repeat(gap2_r),
         );
-        let mut r2_w = left2_plain + gap2_r + right2_w;
+        let mut r2_w = left2_eff_w + gap2_r + right2_w;
         if show_ver {
             let vgap = inner_w.saturating_sub(r2_w + ver.len());
             r2.push_str(&format!("{}\x1b[38;2;{dim_rgb}m{ver}{reset}", " ".repeat(vgap)));
@@ -1910,15 +2006,15 @@ fn draw_fullscreen_prompt(
         }
         push_framed_row(&mut buf, y1 + 1, &r2, r2_w);
     } else if inner_w >= 44 {
-        let r1 = format!("\x1b[38;2;{muted_rgb}mtab{reset} \x1b[1;38;2;{body_rgb}m{}{reset}  \x1b[38;2;{muted_rgb}mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}", profile.display_name());
+        let r1 = format!("\x1b[38;2;{muted_rgb}mtab{reset} \x1b[1;38;2;{body_rgb}m{}{reset}  \x1b[38;2;{muted_rgb}mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}  \x1b[38;2;{muted_rgb}malt+a{reset} \x1b[38;2;{appr_rgb}m{appr_lbl}{reset}", profile.display_name());
         let r2 = format!("\x1b[38;2;{muted_rgb}mctrl+k{reset} model  \x1b[38;2;{muted_rgb}mctrl+t{reset} {eff_lbl}");
-        let r3 = format!("\x1b[38;2;{red_rgb}m{voice_badge}{reset} voice  \x1b[38;2;{muted_rgb}mctrl+p{reset} settings  \x1b[38;2;{dim_rgb}m{ver}{reset}");
+        let r3 = format!("\x1b[38;2;{red_rgb}m{voice_badge}{reset} voice  \x1b[38;2;{muted_rgb}mctrl+p{reset} settings");
         push_framed_row(&mut buf, y1, &r1, strip_ansi_width(&r1));
         push_framed_row(&mut buf, y1 + 1, &r2, strip_ansi_width(&r2));
         push_framed_row(&mut buf, y1 + 2, &r3, strip_ansi_width(&r3));
     } else {
-        let r1 = format!("\x1b[38;2;{muted_rgb}mtab{reset} {}  \x1b[38;2;{muted_rgb}mctrl+g{reset} {sub_lbl}", profile.display_name());
-        let r2 = format!("\x1b[38;2;{muted_rgb}mctrl+k{reset} model  \x1b[38;2;{muted_rgb}mctrl+p{reset} cfg");
+        let r1 = format!("\x1b[38;2;{muted_rgb}mtab{reset} {}  \x1b[38;2;{appr_rgb}m{appr_lbl}{reset}", profile.display_name());
+        let r2 = format!("\x1b[38;2;{muted_rgb}mctrl+k{reset} mdl  \x1b[38;2;{muted_rgb}mctrl+p{reset} cfg");
         push_framed_row(&mut buf, y1, &r1, strip_ansi_width(&r1));
         push_framed_row(&mut buf, y1 + 1, &r2, strip_ansi_width(&r2));
     }
@@ -1962,17 +2058,22 @@ fn strip_ansi_width(s: &str) -> usize {
     w
 }
 
-/// Renders one sky row with sparse deterministic twinkling stars, skipping `[skip_start..skip_end]`.
-fn format_sky_row(
+/// Computes deterministic star positions across the full sky row so slices never teleport.
+fn format_sky_row_slice(
     row_idx: usize,
-    width: usize,
+    full_width: usize,
+    slice_start: usize,
+    slice_end: usize,
     tick: usize,
     seed: usize,
-    skip_range: Option<(usize, usize)>,
     pal: crate::config::ThemePalette,
 ) -> String {
-    let target = (width / 15).clamp(2, 5);
-    let usable = width.saturating_sub(2).max(1);
+    let end = slice_end.min(full_width);
+    if slice_start >= end {
+        return String::new();
+    }
+    let target = (full_width / 15).clamp(2, 5);
+    let usable = full_width.saturating_sub(2).max(1);
     let mut stars: Vec<(usize, usize)> = Vec::with_capacity(target);
     for slot in 0..target {
         let mut z = (seed as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -1992,19 +2093,18 @@ fn format_sky_row(
         if stars.last().is_some_and(|&(prev, _)| col < prev + 10) {
             continue;
         }
-        if let Some((s0, s1)) = skip_range {
-            if col >= s0 && col < s1 {
-                continue;
-            }
-        }
-        if col < width {
+        if col < full_width {
             stars.push((col, ((h >> 16) as usize) % 48));
         }
     }
 
     let mut out = String::new();
-    let mut cur = 0usize;
+    let mut cur = slice_start;
+    let (br, bg, bb) = pal.bg;
     for (col, off) in stars {
+        if col < slice_start || col >= end {
+            continue;
+        }
         if col > cur {
             out.push_str(&" ".repeat(col - cur));
         }
@@ -2015,9 +2115,52 @@ fn format_sky_row(
             3..=6 | 41..=44 => ("∙", pal.star_lo),
             _ => ("·", pal.border),
         };
-        let (br, bg, bb) = pal.bg;
         out.push_str(&format!("\x1b[38;2;{sr};{sg};{sb};48;2;{br};{bg};{bb}m{glyph}\x1b[0;48;2;{br};{bg};{bb}m"));
         cur = col + 1;
+    }
+    if cur < end {
+        out.push_str(&" ".repeat(end - cur));
+    }
+    out
+}
+
+#[cfg(test)]
+fn format_sky_row(
+    row_idx: usize,
+    width: usize,
+    tick: usize,
+    seed: usize,
+    skip_range: Option<(usize, usize)>,
+    pal: crate::config::ThemePalette,
+) -> String {
+    match skip_range {
+        Some((s0, s1)) => {
+            let mut out = format_sky_row_slice(row_idx, width, 0, s0.min(width), tick, seed, pal);
+            out.push_str(&" ".repeat(s1.min(width).saturating_sub(s0.min(width))));
+            out.push_str(&format_sky_row_slice(row_idx, width, s1.min(width), width, tick, seed, pal));
+            out
+        }
+        None => format_sky_row_slice(row_idx, width, 0, width, tick, seed, pal),
+    }
+}
+
+fn truncate_display_width(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if s.width() <= max_cols {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(1);
+        if used + cw + 1 > max_cols {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        used += cw;
     }
     out
 }
@@ -2304,9 +2447,15 @@ mod tests {
 
     #[test]
     fn autocomplete_is_sorted_filtered_and_replaces_mid_prompt_token() {
+        let asst_slash = autocomplete_candidates("/", AgentProfile::Assistant);
+        let asst_names: Vec<&str> = asst_slash.iter().map(|i| i.insert.as_str()).collect();
+        assert_eq!(asst_names, vec!["/remember", "/research", "/swarm"]);
+        assert!(!asst_names.contains(&"/persistent"));
+        assert!(!asst_names.contains(&"/revert"));
+
         let all_slash = autocomplete_candidates("/", AgentProfile::Coder);
         let slash_names: Vec<&str> = all_slash.iter().map(|i| i.insert.as_str()).collect();
-        assert_eq!(slash_names, vec!["/persistent", "/remember", "/research", "/swarm"]);
+        assert_eq!(slash_names, vec!["/persistent", "/remember", "/research", "/revert", "/swarm"]);
 
         let p_hits = autocomplete_candidates("/p", AgentProfile::Coder);
         assert_eq!(
@@ -2325,7 +2474,7 @@ mod tests {
         let r_hits = autocomplete_candidates("/r", AgentProfile::Coder);
         assert_eq!(
             r_hits.iter().map(|i| i.insert.as_str()).collect::<Vec<_>>(),
-            vec!["/remember", "/research"]
+            vec!["/remember", "/research", "/revert"]
         );
 
         let mut s = PromptLineState::new(Some("/swarm /res"));

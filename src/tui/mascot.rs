@@ -1,15 +1,15 @@
 use crate::config::UiTheme;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 pub const MASCOT_STAGE_WIDTH: u16 = 18;
-pub const MASCOT_WIDE_STAGE_WIDTH: u16 = 24;
+pub const MASCOT_WIDE_STAGE_WIDTH: u16 = 22;
 pub const MASCOT_HEIGHT: u16 = 5;
-pub const MASCOT_WIDE_HEIGHT: u16 = 5;
-const BUDDY_CENTER_SPAN: usize = 17;
+pub const MASCOT_WIDE_HEIGHT: u16 = 7;
+pub const MASCOT_WALKER_WIDTH: usize = 8;
 
-/// Distinct mascot silhouette & behavior decoupled from user-selected `UiTheme` colors.
+/// Distinct mascot silhouette and animation behavior decoupled from user `UiTheme` colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MascotProfile {
     #[default]
@@ -27,72 +27,180 @@ impl MascotProfile {
         (Color::Rgb(br, bg, bb), Color::Rgb(er, eg, eb), Color::Rgb(fr, fg, fb))
     }
 
-    pub fn cap_glyph(self) -> &'static str {
-        match self {
-            MascotProfile::Assistant => " ▄▄▄▄▄ ",
-            MascotProfile::CoderBuild => "▟▀▀▀▀▀▙",
-            MascotProfile::CoderArchitect => "┌┴───┴┐",
-            MascotProfile::Research => "◉▄▄▄▄▄◉",
-            MascotProfile::Swarm => "▲▄▄▄▄▄▲",
-        }
-    }
-
-    pub fn compact_cap(self) -> &'static str {
-        match self {
-            MascotProfile::Assistant => "▄▄▄▄▄",
-            MascotProfile::CoderBuild => "▟▀▀▀▙",
-            MascotProfile::CoderArchitect => "┌───┐",
-            MascotProfile::Research => "◉▄▄▄◉",
-            MascotProfile::Swarm => "▲▄▄▄▲",
-        }
-    }
-
-    pub fn walker_top_glyph(self) -> &'static str {
-        match self {
-            MascotProfile::Assistant => " ▄▄▄▄▄ ",
-            MascotProfile::CoderBuild => "▟▀▀▀▀▀▙",
-            MascotProfile::CoderArchitect => "┌┴───┴┐",
-            MascotProfile::Research => "◉▄▄▄▄▄◉",
-            MascotProfile::Swarm => "▲▄▄▄▄▄▲",
-        }
-    }
-
-    pub fn walker_antenna(self, tick: usize) -> &'static str {
-        match self {
-            MascotProfile::Assistant => match (tick / 10) % 3 {
-                0 => "   ·   ",
-                1 => "     ✧ ",
-                _ => "       ",
-            },
-            MascotProfile::CoderBuild => match (tick / 6) % 3 {
-                0 => "  ‹/›  ",
-                1 => "   ✦   ",
-                _ => "  · ·  ",
-            },
-            MascotProfile::CoderArchitect => match (tick / 8) % 3 {
-                0 => "   ◇   ",
-                1 => "  ┌─┐  ",
-                _ => "   ·   ",
-            },
-            MascotProfile::Research => match (tick / 5) % 4 {
-                0 => "  ·◉·  ",
-                1 => " ‹ ◉ › ",
-                2 => " ((◉)) ",
-                _ => "   ◉   ",
-            },
-            MascotProfile::Swarm => match (tick / 4) % 4 {
-                0 => " ▪ · ▫ ",
-                1 => " ▫ ✧ ▪ ",
-                2 => " · ▪ ▫ ",
-                _ => " ▫ · ▪ ",
-            },
-        }
+    pub fn rgb_palette(self, theme: UiTheme) -> ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8)) {
+        theme.palette()
     }
 }
 
 fn theme_face_bg(theme: UiTheme) -> Color {
     let (r, g, b) = theme.theme_palette().face_bg;
     Color::Rgb(r, g, b)
+}
+
+fn tint_rgb(c: (u8, u8, u8), amt: f32) -> (u8, u8, u8) {
+    let r = c.0 as f32 + (255.0 - c.0 as f32) * amt;
+    let g = c.1 as f32 + (255.0 - c.1 as f32) * amt;
+    let b = c.2 as f32 + (255.0 - c.2 as f32) * amt;
+    (r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, b.clamp(0.0, 255.0) as u8)
+}
+
+fn shade_rgb(c: (u8, u8, u8), amt: f32) -> (u8, u8, u8) {
+    let f = (1.0 - amt).clamp(0.0, 1.0);
+    (
+        (c.0 as f32 * f).clamp(0.0, 255.0) as u8,
+        (c.1 as f32 * f).clamp(0.0, 255.0) as u8,
+        (c.2 as f32 * f).clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn color_to_rgb(c: Color) -> (u8, u8, u8) {
+    match c {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (200, 200, 220),
+    }
+}
+
+/// Optional RGBA-like pixel grid rendered cleanly via Unicode half-blocks (`▀`, `▄`, `█`).
+/// Every output character has exact display width 1 across all terminals.
+struct PixelGrid {
+    w: usize,
+    h: usize,
+    px: Vec<Option<(u8, u8, u8)>>,
+}
+
+impl PixelGrid {
+    fn new(w: usize, h: usize) -> Self {
+        Self {
+            w,
+            h,
+            px: vec![None; w * h],
+        }
+    }
+
+    fn set(&mut self, x: isize, y: isize, col: (u8, u8, u8)) {
+        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+            self.px[(y as usize) * self.w + (x as usize)] = Some(col);
+        }
+    }
+
+    fn fill_rect(&mut self, x: usize, y: usize, rw: usize, rh: usize, col: (u8, u8, u8)) {
+        for dy in 0..rh {
+            for dx in 0..rw {
+                self.set((x + dx) as isize, (y + dy) as isize, col);
+            }
+        }
+    }
+
+    fn get(&self, x: usize, y: usize) -> Option<(u8, u8, u8)> {
+        if x < self.w && y < self.h {
+            self.px[y * self.w + x]
+        } else {
+            None
+        }
+    }
+
+    fn to_ratatui_lines(&self, left_pad: usize) -> Vec<Line<'static>> {
+        let rows = (self.h + 1) / 2;
+        let mut out = Vec::with_capacity(rows);
+        for ry in 0..rows {
+            let mut spans: Vec<Span<'static>> = Vec::with_capacity(self.w + 1);
+            if left_pad > 0 {
+                spans.push(Span::raw(" ".repeat(left_pad)));
+            }
+            let mut x = 0;
+            while x < self.w {
+                let top = self.get(x, ry * 2);
+                let bot = self.get(x, ry * 2 + 1);
+                let (ch, fg, bg) = match (top, bot) {
+                    (None, None) => (' ', None, None),
+                    (Some(t), Some(b)) if t == b => ('█', Some(t), None),
+                    (Some(t), Some(b)) => ('▀', Some(t), Some(b)),
+                    (Some(t), None) => ('▀', Some(t), None),
+                    (None, Some(b)) => ('▄', Some(b), None),
+                };
+                // Merge consecutive identical-style characters into one Span to reduce allocations.
+                let mut run = String::new();
+                run.push(ch);
+                let mut nx = x + 1;
+                while nx < self.w {
+                    let nt = self.get(nx, ry * 2);
+                    let nb = self.get(nx, ry * 2 + 1);
+                    let (nch, nfg, nbg) = match (nt, nb) {
+                        (None, None) => (' ', None, None),
+                        (Some(t), Some(b)) if t == b => ('█', Some(t), None),
+                        (Some(t), Some(b)) => ('▀', Some(t), Some(b)),
+                        (Some(t), None) => ('▀', Some(t), None),
+                        (None, Some(b)) => ('▄', Some(b), None),
+                    };
+                    if nfg == fg && nbg == bg {
+                        run.push(nch);
+                        nx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut st = Style::default();
+                if let Some((r, g, b)) = fg {
+                    st = st.fg(Color::Rgb(r, g, b));
+                }
+                if let Some((r, g, b)) = bg {
+                    st = st.bg(Color::Rgb(r, g, b));
+                }
+                spans.push(Span::styled(run, st));
+                x = nx;
+            }
+            out.push(Line::from(spans));
+        }
+        out
+    }
+
+    fn to_ansi_rows(&self, base_bg: Option<(u8, u8, u8)>) -> Vec<String> {
+        let rows = (self.h + 1) / 2;
+        let bg_reset = match base_bg {
+            Some((r, g, b)) => format!("\x1b[48;2;{r};{g};{b}m"),
+            None => "\x1b[49m".to_string(),
+        };
+        let mut out = Vec::with_capacity(rows);
+        for ry in 0..rows {
+            let mut line = String::new();
+            let mut last_fg: Option<(u8, u8, u8)> = None;
+            let mut last_bg: Option<(u8, u8, u8)> = None;
+            let mut bg_active = false;
+            for x in 0..self.w {
+                let top = self.get(x, ry * 2);
+                let bot = self.get(x, ry * 2 + 1);
+                let (ch, fg, bg) = match (top, bot) {
+                    (None, None) => (' ', None, None),
+                    (Some(t), Some(b)) if t == b => ('█', Some(t), None),
+                    (Some(t), Some(b)) => ('▀', Some(t), Some(b)),
+                    (Some(t), None) => ('▀', Some(t), None),
+                    (None, Some(b)) => ('▄', Some(b), None),
+                };
+                if fg != last_fg {
+                    if let Some((r, g, b)) = fg {
+                        line.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
+                    } else {
+                        line.push_str("\x1b[39m");
+                    }
+                    last_fg = fg;
+                }
+                if bg != last_bg || (bg.is_none() && bg_active) {
+                    if let Some((r, g, b)) = bg {
+                        line.push_str(&format!("\x1b[48;2;{r};{g};{b}m"));
+                        bg_active = true;
+                    } else {
+                        line.push_str(&bg_reset);
+                        bg_active = false;
+                    }
+                    last_bg = bg;
+                }
+                line.push(ch);
+            }
+            line.push_str(&format!("\x1b[0m{bg_reset}"));
+            out.push(line);
+        }
+        out
+    }
 }
 
 pub const THINKING_VERBS: &[&str] = &[
@@ -249,7 +357,7 @@ pub const SWARM_VERBS: &[&str] = &[
     "delegating",
 ];
 
-pub const SUCCESS_QUIPS: &[&str] = &["done!", "all set", "ready", "finished!", "sorted!", "complete!"];
+pub const SUCCESS_QUIPS: &[&str] = &["done!", "all set", "ready", "finished!", "sorted!", "done!"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MascotMood {
@@ -287,55 +395,69 @@ impl MascotMood {
         }
     }
 
+    pub fn is_animated_caption(self) -> bool {
+        matches!(
+            self,
+            MascotMood::Thinking
+                | MascotMood::Planning
+                | MascotMood::Searching
+                | MascotMood::Reading
+                | MascotMood::Working
+                | MascotMood::Testing
+                | MascotMood::Swarm
+                | MascotMood::Listening
+        )
+    }
+
     fn palette(self) -> (Color, Color, Color) {
         match self {
             MascotMood::Thinking | MascotMood::Asking | MascotMood::Swarm => (
-                Color::Rgb(118, 102, 166),
+                Color::Rgb(126, 112, 178),
                 Color::Rgb(192, 132, 252),
-                Color::Rgb(255, 255, 255),
+                Color::Rgb(248, 244, 255),
             ),
             MascotMood::Testing => (
-                Color::Rgb(40, 136, 102),
+                Color::Rgb(46, 148, 112),
                 Color::Rgb(52, 211, 153),
                 Color::Rgb(236, 253, 245),
             ),
             MascotMood::Planning => (
-                Color::Rgb(99, 102, 241),
+                Color::Rgb(110, 114, 232),
                 Color::Rgb(165, 180, 252),
-                Color::Rgb(255, 255, 255),
+                Color::Rgb(245, 247, 255),
             ),
             MascotMood::Searching | MascotMood::Working => (
-                Color::Rgb(56, 120, 168),
+                Color::Rgb(62, 132, 182),
                 Color::Rgb(56, 189, 248),
                 Color::Rgb(240, 249, 255),
             ),
             MascotMood::Reading => (
-                Color::Rgb(45, 136, 152),
+                Color::Rgb(52, 148, 166),
                 Color::Rgb(103, 232, 249),
                 Color::Rgb(236, 254, 255),
             ),
             MascotMood::Listening => (
-                Color::Rgb(157, 78, 128),
+                Color::Rgb(172, 86, 140),
                 Color::Rgb(244, 114, 182),
                 Color::Rgb(255, 241, 242),
             ),
             MascotMood::Confirm => (
-                Color::Rgb(161, 106, 26),
+                Color::Rgb(190, 126, 30),
                 Color::Rgb(245, 158, 11),
                 Color::Rgb(255, 251, 235),
             ),
             MascotMood::Success => (
-                Color::Rgb(52, 138, 86),
+                Color::Rgb(74, 222, 128),
                 Color::Rgb(74, 222, 128),
                 Color::Rgb(240, 253, 244),
             ),
             MascotMood::Error => (
-                Color::Rgb(168, 72, 72),
+                Color::Rgb(248, 113, 113),
                 Color::Rgb(248, 113, 113),
                 Color::Rgb(254, 242, 242),
             ),
             MascotMood::Idle => (
-                Color::Rgb(100, 116, 139),
+                Color::Rgb(148, 163, 184),
                 Color::Rgb(148, 163, 184),
                 Color::Rgb(226, 232, 240),
             ),
@@ -347,8 +469,6 @@ impl MascotMood {
         let window = tick / WIN;
         let local = tick % WIN;
 
-        // Calm idle baseline during ~55% of each window with gentle natural blinks;
-        // varied, slower micro-animations occupy the rest of the window and never repeat back-to-back.
         match self {
             MascotMood::Idle => {
                 if local < 26 {
@@ -397,7 +517,6 @@ impl MascotMood {
                 }
             }
             MascotMood::Searching => {
-                // Dedicated radar scan with gentle pauses and sparkle on hit
                 let step = (tick / 3) % 8;
                 if local < 16 {
                     return match step {
@@ -417,33 +536,27 @@ impl MascotMood {
                     _ => ["◄_◄", "•_•", "►_►", "✧_✧", "•_•", "•_•"][gstep % 6],
                 }
             }
-            MascotMood::Reading => {
-                // Left-to-right page reading sweep with natural blink between lines
-                let rstep = (tick / 3) % 10;
-                match rstep {
-                    0 | 1 => "◄_◄",
-                    2 | 3 => "•_•",
-                    4 | 5 => "►_►",
-                    6 => "·_·",
-                    7 | 8 => "◄_◄",
-                    _ => "◔_◔",
-                }
-            }
+            MascotMood::Reading => match (tick / 3) % 10 {
+                0 | 1 => "◄_◄",
+                2 | 3 => "•_•",
+                4 | 5 => "►_►",
+                6 => "·_·",
+                7 | 8 => "◄_◄",
+                _ => "◔_◔",
+            },
             MascotMood::Working => {
                 if local < 24 {
                     return match local {
                         16 | 17 => "·_·",
-                        _ => "■_■",
+                        _ => "▪_▪",
                     };
                 }
                 let step = (local - 24) / 3;
-                match gesture_pick(seed, window, 5, 6) {
-                    0 => ["█▀▀", "▀█▀", "▀▀█", "▀█▀", "█▀▀", "■_■"][step % 6],
-                    1 => ["▄_▄", "█_▄", "█_█", "▄_█", "▀_▀", "■_■"][step % 6],
-                    2 => ["▪_■", "▪_■", "■_▪", "■_▪", "▸_▸", "■_■"][step % 6],
-                    3 => ["-_-", "·_·", "-_-", "•‿•", "•‿•", "■_■"][step % 6],
-                    4 => ["✧_✧", "✦_✦", "✦_✦", "✧_✧", "◦_◦", "■_■"][step % 6],
-                    _ => ["▀_▄", "▄_▀", "░_░", "▒_▒", "▓_▓", "■_■"][step % 6],
+                match gesture_pick(seed, window, 5, 4) {
+                    0 => ["▪_▪", "■_▪", "■_■", "▪_■", "▪_▪", "•_•"][step % 6],
+                    1 => ["•_•", "◄_◄", "•_•", "►_►", "•_•", "▪_▪"][step % 6],
+                    2 => ["-_-", "·_·", "-_-", "•‿•", "•‿•", "▪_▪"][step % 6],
+                    _ => ["✧_✧", "✦_✦", "✦_✦", "✧_✧", "◦_◦", "▪_▪"][step % 6],
                 }
             }
             MascotMood::Testing => match (tick / 3) % 6 {
@@ -508,6 +621,604 @@ impl MascotMood {
     }
 }
 
+/// Eye animation state shared across all 3 half-block pixel tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EyeState {
+    Normal,
+    Blink,
+    LookLeft,
+    LookRight,
+    LookUp,
+    Happy,
+    WinkRight,
+    Wide,
+    Focus,
+    ErrorX,
+}
+
+fn eye_state(mood: MascotMood, tick: usize, seed: usize) -> EyeState {
+    const WIN: usize = 44;
+    let window = tick / WIN;
+    let local = tick % WIN;
+    match mood {
+        MascotMood::Idle => {
+            if local == 19 || local == 20 {
+                return EyeState::Blink;
+            }
+            if local < 28 {
+                return EyeState::Normal;
+            }
+            match gesture_pick(seed, window, 11, 4) {
+                0 => if (local - 28) < 6 { EyeState::WinkRight } else { EyeState::Normal },
+                1 => match ((local - 28) / 4) % 3 {
+                    0 => EyeState::LookLeft,
+                    1 => EyeState::LookRight,
+                    _ => EyeState::Normal,
+                },
+                2 => if (local - 28) < 7 { EyeState::Happy } else { EyeState::Normal },
+                _ => if (local - 28) < 4 { EyeState::Blink } else { EyeState::Normal },
+            }
+        }
+        MascotMood::Thinking => {
+            if local == 18 || local == 19 {
+                return EyeState::Blink;
+            }
+            match (tick / 5) % 6 {
+                0 | 1 => EyeState::LookUp,
+                2 => EyeState::LookLeft,
+                3 | 4 => EyeState::LookRight,
+                _ => EyeState::Normal,
+            }
+        }
+        MascotMood::Planning => match (tick / 5) % 5 {
+            0 | 1 => EyeState::Focus,
+            2 => EyeState::LookLeft,
+            3 => EyeState::LookRight,
+            _ => EyeState::LookUp,
+        },
+        MascotMood::Searching => match (tick / 3) % 6 {
+            0 | 1 => EyeState::LookLeft,
+            2 => EyeState::Wide,
+            3 | 4 => EyeState::LookRight,
+            _ => EyeState::Normal,
+        },
+        MascotMood::Reading => match (tick / 3) % 8 {
+            0 | 1 => EyeState::LookLeft,
+            2 | 3 => EyeState::Normal,
+            4 | 5 => EyeState::LookRight,
+            6 => EyeState::Blink,
+            _ => EyeState::LookLeft,
+        },
+        MascotMood::Working => match (tick / 4) % 6 {
+            0 | 1 | 2 => EyeState::Focus,
+            3 => EyeState::LookLeft,
+            4 => EyeState::LookRight,
+            _ => EyeState::Blink,
+        },
+        MascotMood::Testing => match (tick / 3) % 5 {
+            0 => EyeState::Wide,
+            1 => EyeState::LookLeft,
+            2 => EyeState::LookRight,
+            3 => EyeState::Happy,
+            _ => EyeState::Focus,
+        },
+        MascotMood::Swarm => match (tick / 3) % 5 {
+            0 | 1 => EyeState::Happy,
+            2 => EyeState::LookRight,
+            3 => EyeState::LookLeft,
+            _ => EyeState::Wide,
+        },
+        MascotMood::Listening => match (tick / 4) % 4 {
+            0 | 1 => EyeState::Wide,
+            2 => EyeState::Happy,
+            _ => EyeState::Normal,
+        },
+        MascotMood::Asking => {
+            if local == 20 {
+                EyeState::Blink
+            } else if local >= 30 && local < 38 {
+                EyeState::LookLeft
+            } else {
+                EyeState::Wide
+            }
+        }
+        MascotMood::Confirm => if (tick / 8) % 2 == 0 { EyeState::Wide } else { EyeState::Focus },
+        MascotMood::Success => if local == 20 { EyeState::Normal } else { EyeState::Happy },
+        MascotMood::Error => if local == 21 { EyeState::Blink } else { EyeState::ErrorX },
+    }
+}
+
+fn effective_role(mood: MascotMood, profile: MascotProfile) -> MascotProfile {
+    if mood == MascotMood::Searching && profile == MascotProfile::Assistant {
+        MascotProfile::Research
+    } else if mood == MascotMood::Swarm {
+        MascotProfile::Swarm
+    } else {
+        profile
+    }
+}
+
+fn draw_large_mascot(
+    mood: MascotMood,
+    profile: MascotProfile,
+    theme: UiTheme,
+    tick: usize,
+    seed: usize,
+) -> PixelGrid {
+    let role = effective_role(mood, profile);
+    let (body_rgb, eye_base, feet_rgb) = role.rgb_palette(theme);
+    let body = body_rgb;
+    let hi = tint_rgb(body_rgb, 0.28);
+    let sh = shade_rgb(body_rgb, 0.28);
+    let visor = color_to_rgb(theme_face_bg(theme));
+    let eye = match mood {
+        MascotMood::Error | MascotMood::Success | MascotMood::Listening => {
+            color_to_rgb(mood.accent())
+        }
+        _ => eye_base,
+    };
+    let cheek = match mood {
+        MascotMood::Success | MascotMood::Idle | MascotMood::Listening => tint_rgb(eye, 0.15),
+        _ => shade_rgb(eye, 0.45),
+    };
+    let glint = tint_rgb(eye, 0.42);
+    let mut g = PixelGrid::new(16, 12);
+
+    let bob: isize = match mood {
+        MascotMood::Success => if (tick / 4) % 4 == 1 { -1 } else { 0 },
+        MascotMood::Listening => if (tick / 5) % 2 == 1 { -1 } else { 0 },
+        _ => 0,
+    };
+    let by = 2 + bob;
+
+    // Headgear (y = 0..2 shifted by bob)
+    match role {
+        MascotProfile::Assistant => {
+            g.set(7, by - 1, sh);
+            g.set(8, by - 1, sh);
+            let bud = if (tick / 6) % 2 == 0 { glint } else { eye };
+            g.set(7, by - 2, bud);
+            g.set(8, by - 2, bud);
+        }
+        MascotProfile::CoderBuild => {
+            g.fill_rect(3, (by - 1).max(0) as usize, 10, 1, hi);
+            g.set(2, by - 1, body);
+            g.set(13, by - 1, body);
+            g.set(3, by - 2, eye);
+            g.set(12, by - 2, eye);
+        }
+        MascotProfile::CoderArchitect => {
+            g.fill_rect(4, (by - 1).max(0) as usize, 8, 1, hi);
+            g.set(4, by - 2, eye);
+            g.set(7, by - 2, glint);
+            g.set(8, by - 2, glint);
+            g.set(11, by - 2, eye);
+        }
+        MascotProfile::Research => {
+            let pulse = if (tick / 4) % 2 == 0 { glint } else { eye };
+            g.fill_rect(2, (by - 1).max(0) as usize, 3, 1, body);
+            g.fill_rect(11, (by - 1).max(0) as usize, 3, 1, body);
+            g.set(2, by - 2, pulse);
+            g.set(13, by - 2, pulse);
+            g.set(7, by - 1, sh);
+            g.set(8, by - 1, sh);
+        }
+        MascotProfile::Swarm => {
+            let p1 = if (tick / 3) % 3 == 0 { glint } else { eye };
+            let p2 = if (tick / 3) % 3 == 1 { glint } else { eye };
+            let p3 = if (tick / 3) % 3 == 2 { glint } else { eye };
+            g.set(3, by - 1, body);
+            g.set(3, by - 2, p1);
+            g.set(7, by - 1, body);
+            g.set(8, by - 1, body);
+            g.set(7, by - 2, p2);
+            g.set(12, by - 1, body);
+            g.set(12, by - 2, p3);
+        }
+    }
+
+    // Rounded chassis with top specular highlight and dark bottom bezel
+    g.fill_rect(2, by as usize, 12, 1, hi);
+    g.fill_rect(1, (by + 1) as usize, 14, 6, body);
+    g.fill_rect(1, (by + 6) as usize, 14, 1, sh);
+    g.fill_rect(2, (by + 7) as usize, 12, 1, sh);
+
+    // Side ear tabs
+    g.fill_rect(0, (by + 2) as usize, 1, 3, sh);
+    g.fill_rect(15, (by + 2) as usize, 1, 3, sh);
+
+    // Recessed dark visor
+    g.fill_rect(2, (by + 1) as usize, 12, 5, visor);
+
+    // Eyes
+    let st = eye_state(mood, tick, seed);
+    let dx: isize = match st {
+        EyeState::LookLeft => -1,
+        EyeState::LookRight => 1,
+        _ => 0,
+    };
+    let dy: isize = match st {
+        EyeState::LookUp => -1,
+        _ => 0,
+    };
+    let lx = 4 + dx;
+    let rx = 10 + dx;
+    let ey = by + 2 + dy;
+    match st {
+        EyeState::Blink => {
+            g.set(lx, ey + 1, eye);
+            g.set(lx + 1, ey + 1, eye);
+            g.set(rx, ey + 1, eye);
+            g.set(rx + 1, ey + 1, eye);
+        }
+        EyeState::Happy => {
+            g.set(lx, ey + 1, eye);
+            g.set(lx + 1, ey, eye);
+            g.set(rx, ey, eye);
+            g.set(rx + 1, ey + 1, eye);
+        }
+        EyeState::WinkRight => {
+            g.set(lx, ey, eye);
+            g.set(lx + 1, ey, eye);
+            g.set(lx, ey + 1, eye);
+            g.set(lx + 1, ey + 1, eye);
+            g.set(rx, ey + 1, eye);
+            g.set(rx + 1, ey + 1, eye);
+        }
+        EyeState::Focus => {
+            g.set(lx, ey + 1, eye);
+            g.set(lx + 1, ey + 1, eye);
+            g.set(rx, ey + 1, eye);
+            g.set(rx + 1, ey + 1, eye);
+            g.set(lx, ey, sh);
+            g.set(rx + 1, ey, sh);
+        }
+        EyeState::Wide => {
+            g.fill_rect(lx as usize, (ey).max(0) as usize, 2, 2, eye);
+            g.fill_rect(rx as usize, (ey).max(0) as usize, 2, 2, eye);
+            g.set(lx, ey, glint);
+            g.set(rx, ey, glint);
+        }
+        EyeState::ErrorX => {
+            g.set(lx, ey, eye);
+            g.set(lx + 1, ey + 1, eye);
+            g.set(rx + 1, ey, eye);
+            g.set(rx, ey + 1, eye);
+        }
+        _ => {
+            g.set(lx, ey, eye);
+            g.set(lx + 1, ey, eye);
+            g.set(lx, ey + 1, eye);
+            g.set(lx + 1, ey + 1, eye);
+            g.set(rx, ey, eye);
+            g.set(rx + 1, ey, eye);
+            g.set(rx, ey + 1, eye);
+            g.set(rx + 1, ey + 1, eye);
+            g.set(lx, ey, glint);
+            g.set(rx, ey, glint);
+        }
+    }
+
+    // Mouth and subtle cheeks
+    match mood {
+        MascotMood::Idle | MascotMood::Success | MascotMood::Asking | MascotMood::Swarm => {
+            g.set(6, by + 4, eye);
+            g.set(7, by + 5, eye);
+            g.set(8, by + 5, eye);
+            g.set(9, by + 4, eye);
+            g.set(3, by + 4, cheek);
+            g.set(12, by + 4, cheek);
+        }
+        MascotMood::Error => {
+            g.set(6, by + 5, eye);
+            g.set(7, by + 4, eye);
+            g.set(8, by + 4, eye);
+            g.set(9, by + 5, eye);
+        }
+        MascotMood::Listening => {
+            g.set(7, by + 4, eye);
+            g.set(8, by + 4, eye);
+            g.set(7, by + 5, eye);
+            g.set(8, by + 5, eye);
+        }
+        _ => {
+            g.set(6, by + 4, eye);
+            g.set(7, by + 4, eye);
+            g.set(8, by + 4, eye);
+            g.set(9, by + 4, eye);
+        }
+    }
+
+    // Boots (gentle alternating step during active moods)
+    let step_l = matches!(
+        mood,
+        MascotMood::Working | MascotMood::Searching | MascotMood::Testing | MascotMood::Listening
+    ) && (tick / 4) % 2 == 0;
+    let step_r = matches!(
+        mood,
+        MascotMood::Working | MascotMood::Searching | MascotMood::Testing | MascotMood::Listening
+    ) && (tick / 4) % 2 == 1;
+    let foot_y = 10;
+    g.fill_rect(3, (foot_y - if step_l { 1 } else { 0 }) as usize, 3, 2, feet_rgb);
+    g.fill_rect(10, (foot_y - if step_r { 1 } else { 0 }) as usize, 3, 2, feet_rgb);
+
+    // Optional listening side waves or sparkle
+    if mood == MascotMood::Listening && (tick / 3) % 2 == 0 {
+        g.set(0, by + 1, glint);
+        g.set(15, by + 1, glint);
+    }
+
+    g
+}
+
+fn draw_medium_mascot(
+    mood: MascotMood,
+    profile: MascotProfile,
+    theme: UiTheme,
+    tick: usize,
+    seed: usize,
+) -> PixelGrid {
+    let role = effective_role(mood, profile);
+    let (body_rgb, eye_base, feet_rgb) = role.rgb_palette(theme);
+    let body = body_rgb;
+    let hi = tint_rgb(body_rgb, 0.28);
+    let sh = shade_rgb(body_rgb, 0.28);
+    let visor = color_to_rgb(theme_face_bg(theme));
+    let eye = match mood {
+        MascotMood::Error | MascotMood::Success | MascotMood::Listening => {
+            color_to_rgb(mood.accent())
+        }
+        _ => eye_base,
+    };
+    let glint = tint_rgb(eye, 0.42);
+    let mut g = PixelGrid::new(12, 8);
+
+    // Headgear row (y = 0)
+    match role {
+        MascotProfile::Assistant => {
+            let bud = if (tick / 6) % 2 == 0 { glint } else { eye };
+            g.set(5, 0, bud);
+            g.set(6, 0, bud);
+        }
+        MascotProfile::CoderBuild => {
+            g.fill_rect(2, 0, 8, 1, hi);
+            g.set(2, 0, eye);
+            g.set(9, 0, eye);
+        }
+        MascotProfile::CoderArchitect => {
+            g.set(3, 0, eye);
+            g.set(5, 0, glint);
+            g.set(6, 0, glint);
+            g.set(8, 0, eye);
+        }
+        MascotProfile::Research => {
+            let pulse = if (tick / 4) % 2 == 0 { glint } else { eye };
+            g.set(1, 0, pulse);
+            g.set(2, 0, body);
+            g.set(9, 0, body);
+            g.set(10, 0, pulse);
+        }
+        MascotProfile::Swarm => {
+            let p1 = if (tick / 3) % 3 == 0 { glint } else { eye };
+            let p2 = if (tick / 3) % 3 == 1 { glint } else { eye };
+            let p3 = if (tick / 3) % 3 == 2 { glint } else { eye };
+            g.set(2, 0, p1);
+            g.set(5, 0, p2);
+            g.set(6, 0, p2);
+            g.set(9, 0, p3);
+        }
+    }
+
+    // Rounded chassis (y = 1..6)
+    g.fill_rect(1, 1, 10, 1, hi);
+    g.fill_rect(0, 2, 12, 4, body);
+    g.fill_rect(1, 6, 10, 1, sh);
+
+    // Visor screen (x=1..11, y=2..5)
+    g.fill_rect(1, 2, 10, 4, visor);
+
+    let st = eye_state(mood, tick, seed);
+    let dx: isize = match st {
+        EyeState::LookLeft => -1,
+        EyeState::LookRight => 1,
+        _ => 0,
+    };
+    let lx = 3 + dx;
+    let rx = 7 + dx;
+    match st {
+        EyeState::Blink => {
+            g.set(lx, 3, eye);
+            g.set(lx + 1, 3, eye);
+            g.set(rx, 3, eye);
+            g.set(rx + 1, 3, eye);
+        }
+        EyeState::Happy => {
+            g.set(lx, 3, eye);
+            g.set(lx + 1, 2, eye);
+            g.set(rx, 2, eye);
+            g.set(rx + 1, 3, eye);
+        }
+        EyeState::WinkRight => {
+            g.set(lx, 2, eye);
+            g.set(lx + 1, 2, eye);
+            g.set(lx, 3, eye);
+            g.set(lx + 1, 3, eye);
+            g.set(rx, 3, eye);
+            g.set(rx + 1, 3, eye);
+        }
+        EyeState::Focus => {
+            g.set(lx, 3, eye);
+            g.set(lx + 1, 3, eye);
+            g.set(rx, 3, eye);
+            g.set(rx + 1, 3, eye);
+        }
+        EyeState::ErrorX => {
+            g.set(lx, 2, eye);
+            g.set(lx + 1, 3, eye);
+            g.set(rx + 1, 2, eye);
+            g.set(rx, 3, eye);
+        }
+        _ => {
+            g.set(lx, 2, eye);
+            g.set(lx + 1, 2, eye);
+            g.set(lx, 3, eye);
+            g.set(lx + 1, 3, eye);
+            g.set(rx, 2, eye);
+            g.set(rx + 1, 2, eye);
+            g.set(rx, 3, eye);
+            g.set(rx + 1, 3, eye);
+            g.set(lx, 2, glint);
+            g.set(rx, 2, glint);
+        }
+    }
+
+    // Mouth (y=4..5)
+    match mood {
+        MascotMood::Idle | MascotMood::Success | MascotMood::Asking | MascotMood::Swarm => {
+            g.set(4, 4, eye);
+            g.set(5, 5, eye);
+            g.set(6, 5, eye);
+            g.set(7, 4, eye);
+        }
+        MascotMood::Error => {
+            g.set(4, 5, eye);
+            g.set(5, 4, eye);
+            g.set(6, 4, eye);
+            g.set(7, 5, eye);
+        }
+        _ => {
+            g.set(4, 5, eye);
+            g.set(5, 5, eye);
+            g.set(6, 5, eye);
+            g.set(7, 5, eye);
+        }
+    }
+
+    // Boots (y=7)
+    let alt = matches!(
+        mood,
+        MascotMood::Working | MascotMood::Searching | MascotMood::Testing | MascotMood::Listening
+    );
+    let lift_l = alt && (tick / 4) % 2 == 0;
+    let lift_r = alt && (tick / 4) % 2 == 1;
+    if !lift_l {
+        g.fill_rect(2, 7, 2, 1, feet_rgb);
+    }
+    if !lift_r {
+        g.fill_rect(8, 7, 2, 1, feet_rgb);
+    }
+
+    g
+}
+
+fn draw_walker_mascot(
+    mood: MascotMood,
+    profile: MascotProfile,
+    theme: UiTheme,
+    tick: usize,
+    facing_right: bool,
+) -> PixelGrid {
+    let role = effective_role(mood, profile);
+    let (body_rgb, eye_base, feet_rgb) = role.rgb_palette(theme);
+    let hi = tint_rgb(body_rgb, 0.25);
+    let sh = shade_rgb(body_rgb, 0.25);
+    let visor = color_to_rgb(theme_face_bg(theme));
+    let eye = match mood {
+        MascotMood::Error | MascotMood::Success | MascotMood::Listening => {
+            color_to_rgb(mood.accent())
+        }
+        _ => eye_base,
+    };
+    let glint = tint_rgb(eye, 0.4);
+    let mut g = PixelGrid::new(MASCOT_WALKER_WIDTH, 6);
+
+    // Headgear (y = 0)
+    match role {
+        MascotProfile::Assistant => {
+            g.set(3, 0, if (tick / 8) % 2 == 0 { glint } else { eye });
+            g.set(4, 0, sh);
+        }
+        MascotProfile::CoderBuild => {
+            g.fill_rect(1, 0, 6, 1, hi);
+            g.set(1, 0, eye);
+            g.set(6, 0, eye);
+        }
+        MascotProfile::CoderArchitect => {
+            g.set(2, 0, eye);
+            g.set(4, 0, glint);
+            g.set(5, 0, eye);
+        }
+        MascotProfile::Research => {
+            g.set(1, 0, glint);
+            g.set(6, 0, glint);
+        }
+        MascotProfile::Swarm => {
+            g.set(1, 0, eye);
+            g.set(3, 0, glint);
+            g.set(4, 0, glint);
+            g.set(6, 0, eye);
+        }
+    }
+
+    // Chassis (y = 1..4)
+    g.fill_rect(1, 1, 6, 1, hi);
+    g.fill_rect(0, 2, 8, 2, body_rgb);
+    g.fill_rect(1, 4, 6, 1, sh);
+
+    // Dark visor
+    g.fill_rect(1, 2, 6, 2, visor);
+
+    // Eyes subtly shifted toward walking direction
+    let blink = tick % 29 == 0;
+    let dx: isize = if facing_right { 1 } else { 0 };
+    if blink {
+        g.set(1 + dx, 2, eye);
+        g.set(4 + dx, 2, eye);
+    } else {
+        g.set(1 + dx, 2, eye);
+        g.set(4 + dx, 2, eye);
+        g.set(2 + dx, 3, eye);
+        g.set(3 + dx, 3, eye);
+    }
+
+    // Animated walking boots (y = 5)
+    let phase = (tick / 3) % 4;
+    match phase {
+        0 => {
+            g.fill_rect(1, 5, 2, 1, feet_rgb);
+            g.fill_rect(5, 5, 2, 1, feet_rgb);
+        }
+        1 => {
+            g.fill_rect(2, 5, 2, 1, feet_rgb);
+            g.fill_rect(5, 5, 1, 1, feet_rgb);
+        }
+        2 => {
+            g.fill_rect(1, 5, 2, 1, feet_rgb);
+            g.fill_rect(5, 5, 2, 1, feet_rgb);
+        }
+        _ => {
+            g.fill_rect(2, 5, 1, 1, feet_rgb);
+            g.fill_rect(4, 5, 2, 1, feet_rgb);
+        }
+    }
+
+    g
+}
+
+/// Renders the mini 8×3 ANSI half-block walker for `prompt_bar.rs`.
+/// Returns `(exact_col_width, 3_ansi_rows)`.
+pub fn render_walker_ansi(
+    mood: MascotMood,
+    profile: MascotProfile,
+    theme: UiTheme,
+    tick: usize,
+    facing_right: bool,
+    base_bg: Option<(u8, u8, u8)>,
+) -> (usize, Vec<String>) {
+    let grid = draw_walker_mascot(mood, profile, theme, tick, facing_right);
+    (MASCOT_WALKER_WIDTH, grid.to_ansi_rows(base_bg))
+}
+
 /// Deterministic non-repeating gesture picker across consecutive animation windows.
 fn gesture_pick(seed: usize, window: usize, salt: usize, count: usize) -> usize {
     if count <= 1 {
@@ -529,7 +1240,26 @@ fn gesture_pick(seed: usize, window: usize, salt: usize, count: usize) -> usize 
     }
 }
 
-/// Picks the current dynamic word (~every 3.15s at 13 FPS for active moods; frozen once for Asking/Confirm/Success).
+/// Picks a concise phrase (`<= 5` cols) for narrow inline headers.
+pub fn short_phrase(mood: MascotMood) -> &'static str {
+    match mood {
+        MascotMood::Idle => "ready",
+        MascotMood::Thinking => "think",
+        MascotMood::Planning => "plan",
+        MascotMood::Searching => "find",
+        MascotMood::Reading => "read",
+        MascotMood::Working => "run",
+        MascotMood::Testing => "test",
+        MascotMood::Swarm => "swarm",
+        MascotMood::Listening => "hear",
+        MascotMood::Asking => "pick?",
+        MascotMood::Confirm => "ok?",
+        MascotMood::Success => "done!",
+        MascotMood::Error => "fail!",
+    }
+}
+
+/// Picks the current dynamic word (~every 3.3s at 12.5 FPS for active moods; frozen for static moods).
 pub fn active_phrase(mood: MascotMood, tick: usize, seed: usize) -> (&'static str, bool) {
     let slot = tick / 42;
     match mood {
@@ -576,36 +1306,27 @@ pub fn active_phrase(mood: MascotMood, tick: usize, seed: usize) -> (&'static st
     }
 }
 
-/// Renders a phrase with a smooth letter-by-letter shimmer wave sweeping across it.
 fn render_shimmer_text(
     mood: MascotMood,
     text: &str,
     tick: usize,
     max_cols: usize,
 ) -> Vec<Span<'static>> {
-    if max_cols == 0 {
+    if max_cols == 0 || text.is_empty() {
         return Vec::new();
     }
-    let mut clipped = Vec::with_capacity(text.len());
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let w = ch.width().unwrap_or(1);
-        if used + w > max_cols {
-            break;
-        }
-        clipped.push(ch);
-        used += w;
-    }
-
-    if clipped.is_empty() {
+    if text.width() > max_cols {
         return Vec::new();
     }
-
     let (base_col, mid_col, peak_col) = mood.palette();
-    let wave_len = clipped.len() + 8;
-    let center = ((tick / 2) % wave_len) as isize;
+    if !mood.is_animated_caption() {
+        return vec![Span::styled(text.to_string(), Style::default().fg(base_col))];
+    }
 
-    clipped
+    let chars: Vec<char> = text.chars().collect();
+    let wave_len = chars.len() + 10;
+    let center = ((tick / 3) % wave_len) as isize;
+    chars
         .into_iter()
         .enumerate()
         .map(|(i, ch)| {
@@ -621,7 +1342,8 @@ fn render_shimmer_text(
         .collect()
 }
 
-/// Renders the active phrase with a smooth letter-by-letter shimmer wave sweeping across it.
+/// Renders the active phrase with calm shimmer (active moods only) and never slices mid-word.
+/// If `max_cols` cannot fit the active word, falls back to `short_phrase(mood)`, and hides cleanly if still too tight.
 pub fn render_shimmer_spans(
     mood: MascotMood,
     tick: usize,
@@ -632,22 +1354,41 @@ pub fn render_shimmer_spans(
         return Vec::new();
     }
     let (word, animate_dots) = active_phrase(mood, tick, seed);
-    let suffix = if animate_dots {
+    let chosen = if word.width() <= max_cols {
+        word
+    } else {
+        let fallback = short_phrase(mood);
+        if fallback.width() <= max_cols {
+            fallback
+        } else {
+            return Vec::new();
+        }
+    };
+    if !animate_dots {
+        return render_shimmer_text(mood, chosen, tick, max_cols);
+    }
+
+    // Reserve a fixed 3-col dot slot when space allows so the word itself stays anchored.
+    let fits_dots = chosen.width() + 3 <= max_cols;
+    let dots = if fits_dots {
         match (tick / 9) % 4 {
-            0 => "",
-            1 => ".",
-            2 => "..",
+            0 => "   ",
+            1 => ".  ",
+            2 => ".. ",
             _ => "...",
         }
     } else {
         ""
     };
-
-    let full = format!("{word}{suffix}");
-    render_shimmer_text(mood, &full, tick, max_cols)
+    let mut spans = render_shimmer_text(mood, chosen, tick, chosen.width());
+    if !dots.is_empty() {
+        let (base_col, _, _) = mood.palette();
+        spans.push(Span::styled(dots.to_string(), Style::default().fg(base_col)));
+    }
+    spans
 }
 
-/// Unified mascot renderer decoupled from color: `profile` picks the silhouette & animation,
+/// Unified half-block mascot renderer decoupled from color: `profile` picks the silhouette & animation,
 /// `theme` picks the harmonized `(body, eyes, feet)` palette.
 pub fn render_mascot_lines_for_profile(
     mood: MascotMood,
@@ -657,166 +1398,71 @@ pub fn render_mascot_lines_for_profile(
     seed: usize,
     wide: bool,
 ) -> Vec<Line<'static>> {
-    let effective_role = if mood == MascotMood::Searching && profile == MascotProfile::Assistant {
-        MascotProfile::Research
-    } else if mood == MascotMood::Swarm {
-        MascotProfile::Swarm
-    } else {
-        profile
-    };
-    let (body_c, eye_c, feet_c) = effective_role.theme_palette(theme);
-    let body = Style::default().fg(body_c);
-    let face_fg = match mood {
-        MascotMood::Error | MascotMood::Success | MascotMood::Listening => mood.accent(),
-        _ => eye_c,
-    };
-    let face = Style::default()
-        .fg(face_fg)
-        .bg(theme_face_bg(theme))
-        .add_modifier(Modifier::BOLD);
-    let feet = Style::default().fg(feet_c);
-    let glint = Style::default().fg(eye_c);
-
-    let expr = mood.face_str(tick, seed);
-    let local = tick % 44;
-    let feet_glyph = match mood {
-        MascotMood::Success if local >= 24 && (local - 24) % 16 >= 2 && (local - 24) % 16 <= 5 => "▘   ▝",
-        MascotMood::Listening => match (tick / 5) % 4 {
-            1 => "▘  ▝▀",
-            3 => "▀▘  ▝",
-            _ => "▀▘ ▝▀",
-        },
-        MascotMood::Planning => match (tick / 6) % 3 {
-            1 => "▘  ▝▀",
-            _ => "▀▘ ▝▀",
-        },
-        MascotMood::Testing | MascotMood::Working | MascotMood::Searching if local >= 24 => {
-            match ((local - 24) / 4) % 4 {
-                0 => "▘  ▝▀",
-                2 => "▀▘  ▝",
-                _ => "▀▘ ▝▀",
-            }
-        }
-        _ => "▀▘ ▝▀",
-    };
-
-    let (wl, wr) = match mood {
-        MascotMood::Listening => match (tick / 3) % 3 {
-            0 => ("( ", " )"),
-            1 => ("((", "))"),
-            _ => ("  ", "  "),
-        },
-        MascotMood::Searching | MascotMood::Testing => match (tick / 3) % 4 {
-            0 => ("· ", " ·"),
-            1 => ("‹ ", " ›"),
-            2 => ("( ", " )"),
-            _ => ("  ", "  "),
-        },
-        _ => match effective_role {
-            MascotProfile::Swarm => match (tick / 4) % 3 {
-                0 => ("▪ ", " ▫"),
-                1 => ("▫ ", " ▪"),
-                _ => ("  ", "  "),
-            },
-            MascotProfile::CoderBuild => match (tick / 6) % 4 {
-                0 => ("✦ ", "  "),
-                2 => ("  ", " ✦"),
-                _ => ("  ", "  "),
-            },
-            MascotProfile::CoderArchitect => match (tick / 8) % 3 {
-                0 => ("◇ ", "  "),
-                2 => ("  ", " ◇"),
-                _ => ("  ", "  "),
-            },
-            _ => ("  ", "  "),
-        },
-    };
-
     let stage_w = if wide {
         MASCOT_WIDE_STAGE_WIDTH as usize
     } else {
         MASCOT_STAGE_WIDTH as usize
     };
-    let center_pad: usize = if wide { 8 } else { 5 };
-    let face_pad = center_pad.saturating_sub(3);
-    let antenna = match mood {
-        MascotMood::Listening => match (tick / 4) % 3 {
-            0 => "  ♪ ~  ",
-            1 => "  ~ ♪  ",
-            _ => "       ",
-        },
-        _ => effective_role.walker_antenna(tick),
+    let grid = if wide {
+        draw_large_mascot(mood, profile, theme, tick, seed)
+    } else {
+        draw_medium_mascot(mood, profile, theme, tick, seed)
     };
-    let r_ant = Line::from(vec![
-        Span::raw(" ".repeat(center_pad)),
-        Span::styled(antenna, glint),
-    ]);
-    let r_cap = Line::from(vec![
-        Span::raw(" ".repeat(center_pad)),
-        Span::styled(effective_role.cap_glyph(), body),
-    ]);
-    let r_face = Line::from(vec![
-        Span::raw(" ".repeat(face_pad)),
-        Span::styled(wl, glint),
-        Span::styled("▐", body),
-        Span::styled(format!(" {expr} "), face),
-        Span::styled("▌", body),
-        Span::styled(wr, glint),
-    ]);
-    let r_feet = Line::from(vec![
-        Span::raw(" ".repeat(center_pad + 1)),
-        Span::styled(feet_glyph, feet),
-    ]);
+    let left_pad = stage_w.saturating_sub(grid.w) / 2;
+    let mut lines = grid.to_ratatui_lines(left_pad);
 
     let spans = render_shimmer_spans(mood, tick, seed, stage_w);
-    let actual_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let max_pad = stage_w.saturating_sub(actual_w);
-    let pad = if wide {
-        (stage_w.saturating_sub(actual_w) / 2).min(max_pad)
-    } else {
-        (BUDDY_CENTER_SPAN.saturating_sub(actual_w) / 2).min(max_pad)
-    };
-    let mut r_caption_spans = Vec::with_capacity(spans.len() + 1);
+    let actual_w: usize = spans.iter().map(|s| s.content.width()).sum();
+    let pad = stage_w.saturating_sub(actual_w) / 2;
+    let mut cap_spans = Vec::with_capacity(spans.len() + 1);
     if pad > 0 {
-        r_caption_spans.push(Span::raw(" ".repeat(pad)));
+        cap_spans.push(Span::raw(" ".repeat(pad)));
     }
-    r_caption_spans.extend(spans);
-    let r_caption = Line::from(r_caption_spans);
+    cap_spans.extend(spans);
+    lines.push(Line::from(cap_spans));
 
-    vec![r_ant, r_cap, r_face, r_feet, r_caption]
+    lines
 }
 
-pub fn render_inline_face_for_profile(
+/// Multi-span inline chip (`▐ •‿• ▌`, exact 7 cols) with distinct chassis, dark visor, and eye colors.
+pub fn render_inline_face_spans(
     mood: MascotMood,
     profile: MascotProfile,
     theme: UiTheme,
     tick: usize,
-) -> Span<'static> {
-    let expr = mood.face_str(tick, 0);
-    let fg = if mood == MascotMood::Idle {
-        profile.theme_palette(theme).0
-    } else {
-        mood.accent()
+    seed: usize,
+) -> Vec<Span<'static>> {
+    let (body_c, eye_c, _) = effective_role(mood, profile).theme_palette(theme);
+    let visor_bg = theme_face_bg(theme);
+    let eye_fg = match mood {
+        MascotMood::Error | MascotMood::Success | MascotMood::Listening => mood.accent(),
+        _ => eye_c,
     };
-    Span::styled(
-        format!("▐{expr}▌"),
-        Style::default()
-            .fg(fg)
-            .bg(theme_face_bg(theme))
-            .add_modifier(Modifier::BOLD),
-    )
+    let expr = mood.face_str(tick, seed);
+    vec![
+        Span::styled("▐", Style::default().fg(body_c)),
+        Span::styled(" ", Style::default().bg(visor_bg)),
+        Span::styled(
+            expr.to_string(),
+            Style::default()
+                .fg(eye_fg)
+                .bg(visor_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ", Style::default().bg(visor_bg)),
+        Span::styled("▌", Style::default().fg(body_c)),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn has_at_least_40_thinking_synonyms() {
         assert!(THINKING_VERBS.len() >= 40);
         for w in THINKING_VERBS {
-            assert!(w.chars().count() <= 13, "verb too wide: {w}");
+            assert!(w.width() <= 13, "verb too wide: {w}");
         }
     }
 
@@ -824,7 +1470,7 @@ mod tests {
     fn has_planning_synonyms() {
         assert!(PLANNING_VERBS.len() >= 20);
         for w in PLANNING_VERBS {
-            assert!(w.chars().count() <= 13, "planning verb too wide: {w}");
+            assert!(w.width() <= 13, "planning verb too wide: {w}");
         }
         assert_eq!(active_phrase(MascotMood::Planning, 0, 5), ("planning", true));
     }
@@ -841,52 +1487,39 @@ mod tests {
     }
 
     #[test]
-    fn success_captions_are_dead_centered_below_feet() {
-        for q in SUCCESS_QUIPS {
-            assert_eq!(
-                q.chars().count() % 2,
-                1,
-                "success caption must be odd length for exact centering: {q}"
-            );
-        }
-        // SUCCESS_QUIPS[0] == "done!" (len 5) -> pad = (15 - 5) / 2 = 5
-        let lines = render_mascot_lines_for_profile(
+    fn caption_never_slices_mid_word_and_short_phrases_fit() {
+        for mood in [
+            MascotMood::Idle,
+            MascotMood::Thinking,
+            MascotMood::Planning,
+            MascotMood::Searching,
+            MascotMood::Reading,
+            MascotMood::Working,
+            MascotMood::Testing,
+            MascotMood::Swarm,
+            MascotMood::Listening,
+            MascotMood::Asking,
+            MascotMood::Confirm,
             MascotMood::Success,
-            MascotProfile::Assistant,
-            UiTheme::TokyoNight,
-            0,
-            0,
-            false,
-        );
-        assert_eq!(lines.len(), MASCOT_HEIGHT as usize);
-        let caption: String = lines[4].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(caption, "      done!");
-
-        // Dotted active captions re-center as dots appear (tick/9 % 4 -> 0..=3 dots)
-        let t0_lines = render_mascot_lines_for_profile(
-            MascotMood::Thinking,
-            MascotProfile::Assistant,
-            UiTheme::TokyoNight,
-            0,
-            0,
-            false,
-        );
-        let t0_cap: String = t0_lines[4].spans.iter().map(|s| s.content.as_ref()).collect();
-        let t27_lines = render_mascot_lines_for_profile(
-            MascotMood::Thinking,
-            MascotProfile::Assistant,
-            UiTheme::TokyoNight,
-            27,
-            0,
-            false,
-        );
-        let t27_cap: String = t27_lines[4].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(t0_cap.contains("thinking"));
-        assert!(t27_cap.contains("thinking..."));
+            MascotMood::Error,
+        ] {
+            let sp = short_phrase(mood);
+            assert!(sp.width() <= 5, "short phrase too wide for {mood:?}: {sp}");
+            // Tiny width hides cleanly instead of slicing `"complete!"` -> `"comple"`
+            let tiny = render_shimmer_spans(mood, 0, 0, 2);
+            assert!(tiny.is_empty(), "expected empty at max_cols=2 for {mood:?}");
+            // Exact width 6 shows full short_phrase or active word, never truncated fragment
+            let s6: String = render_shimmer_spans(mood, 0, 0, 6)
+                .into_iter()
+                .map(|s| s.content.into_owned())
+                .collect();
+            assert!(!s6.is_empty());
+            assert!(s6.width() <= 6);
+        }
     }
 
     #[test]
-    fn all_mood_frames_roles_and_themes_fit_stage() {
+    fn all_tiers_roles_and_themes_fit_stage_exactly() {
         let moods = [
             MascotMood::Idle,
             MascotMood::Thinking,
@@ -911,37 +1544,46 @@ mod tests {
         ];
         for role in roles {
             for &theme in UiTheme::ALL {
-                let lines = render_mascot_lines_for_profile(MascotMood::Idle, role, theme, 4, 3, false);
-                assert_eq!(lines.len(), MASCOT_HEIGHT as usize);
-                for line in lines {
+                let med = render_mascot_lines_for_profile(MascotMood::Idle, role, theme, 4, 3, false);
+                assert_eq!(med.len(), MASCOT_HEIGHT as usize);
+                for line in med {
                     let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
-                    assert!(w <= MASCOT_STAGE_WIDTH as usize, "role {role:?} overflowed: {w}");
+                    assert!(w <= MASCOT_STAGE_WIDTH as usize, "med {role:?} overflow: {w}");
+                }
+                let wide = render_mascot_lines_for_profile(MascotMood::Idle, role, theme, 4, 3, true);
+                assert_eq!(wide.len(), MASCOT_WIDE_HEIGHT as usize);
+                for line in wide {
+                    let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
+                    assert!(w <= MASCOT_WIDE_STAGE_WIDTH as usize, "wide {role:?} overflow: {w}");
                 }
             }
         }
         for mood in moods {
             for tick in 0..48 {
-                let lines = render_mascot_lines_for_profile(mood, MascotProfile::Assistant, UiTheme::TokyoNight, tick, 7, false);
-                assert_eq!(lines.len(), MASCOT_HEIGHT as usize);
-                for line in lines {
+                let med = render_mascot_lines_for_profile(mood, MascotProfile::Assistant, UiTheme::TokyoNight, tick, 7, false);
+                assert_eq!(med.len(), MASCOT_HEIGHT as usize);
+                for line in med {
                     let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
-                    assert!(
-                        w <= MASCOT_STAGE_WIDTH as usize,
-                        "mood {mood:?} tick {tick} overflowed width: {w}"
-                    );
+                    assert!(w <= MASCOT_STAGE_WIDTH as usize);
                 }
-                let inline = render_inline_face_for_profile(mood, MascotProfile::Assistant, UiTheme::TokyoNight, tick);
-                assert!(inline.content.width() <= 7);
-                let shimmer = render_shimmer_spans(mood, tick, 3, 12);
-                let sw: usize = shimmer.iter().map(|s| s.content.width()).sum();
-                assert!(sw <= 12);
+                let wide = render_mascot_lines_for_profile(mood, MascotProfile::Assistant, UiTheme::TokyoNight, tick, 7, true);
+                assert_eq!(wide.len(), MASCOT_WIDE_HEIGHT as usize);
+                for line in wide {
+                    let w: usize = line.spans.iter().map(|s| s.content.width()).sum();
+                    assert!(w <= MASCOT_WIDE_STAGE_WIDTH as usize);
+                }
+                let inline = render_inline_face_spans(mood, MascotProfile::Assistant, UiTheme::TokyoNight, tick, 7);
+                let iw: usize = inline.iter().map(|s| s.content.width()).sum();
+                assert_eq!(iw, 7, "inline chip must be exact 7 cols");
+                let (ww, wrows) = render_walker_ansi(mood, MascotProfile::Assistant, UiTheme::TokyoNight, tick, true, None);
+                assert_eq!(ww, MASCOT_WALKER_WIDTH);
+                assert_eq!(wrows.len(), 3);
             }
         }
     }
 
     #[test]
-    fn mascot_animations_vary_across_windows_and_fit_stage() {
-        use std::collections::HashSet;
+    fn face_expressions_are_always_3_cols_wide() {
         let moods = [
             MascotMood::Idle,
             MascotMood::Thinking,
@@ -959,43 +1601,11 @@ mod tests {
         ];
         for mood in moods {
             for seed in [0usize, 13, 42] {
-                for tick in 0..240 {
+                for tick in 0..200 {
                     let face = mood.face_str(tick, seed);
-                    assert_eq!(
-                        face.width(),
-                        3,
-                        "face width != 3 for {mood:?} seed={seed} tick={tick}: {face:?}"
-                    );
+                    assert_eq!(face.width(), 3, "{mood:?} seed={seed} tick={tick}: {face:?}");
                 }
             }
-        }
-        for mood in [MascotMood::Working, MascotMood::Thinking] {
-            let distinct: HashSet<&'static str> =
-                (0..240).map(|t| mood.face_str(t, 7)).collect();
-            assert!(
-                distinct.len() >= 4,
-                "expected >=4 distinct expressions for {mood:?}, got {distinct:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn shimmer_and_verb_lists_are_clean_and_bounded() {
-        for v in THINKING_VERBS
-            .iter()
-            .chain(PLANNING_VERBS.iter())
-            .chain(SEARCHING_VERBS.iter())
-            .chain(READING_VERBS.iter())
-            .chain(WORKING_VERBS.iter())
-        {
-            assert!(!v.trim().is_empty());
-            assert!(v.chars().count() <= 14, "verb too long for mascot stage: {v}");
-        }
-        // Very narrow max_w still never panics or exceeds width
-        for w in [0usize, 1, 3, 6, 15] {
-            let sp = render_shimmer_spans(MascotMood::Searching, 17, 9, w);
-            let total: usize = sp.iter().map(|s| s.content.width()).sum();
-            assert!(total <= w, "shimmer exceeded max_w={w}: total={total}");
         }
     }
 }

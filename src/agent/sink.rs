@@ -346,6 +346,7 @@ pub trait SessionSink {
         summary: String,
         next_tip: Option<String>,
         is_error: bool,
+        prefill: Option<&str>,
     ) -> SinkResult<Option<String>>;
 
     async fn run_native_command(&mut self, cmd: &str) -> SinkResult<i32>;
@@ -698,6 +699,7 @@ impl SessionSink for SessionEventSink {
     {
         self.set_mood(mood);
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(80));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if self.is_cancelled() {
                 return Err(SinkError::Cancelled);
@@ -822,12 +824,14 @@ impl SessionSink for SessionEventSink {
         summary: String,
         next_tip: Option<String>,
         is_error: bool,
+        prefill: Option<&str>,
     ) -> SinkResult<Option<String>> {
         let reply = self
             .ask_interaction(InteractionPrompt::FollowUp {
                 summary,
                 next_tip,
                 is_error,
+                prefill: prefill.map(String::from),
             })
             .await?;
         match reply {

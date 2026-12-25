@@ -319,7 +319,8 @@ async fn handle_interaction(
             summary,
             next_tip,
             is_error,
-        } => match ui.ask_followup(summary, next_tip, is_error).await {
+            prefill,
+        } => match ui.ask_followup(summary, next_tip, is_error, prefill.as_deref()).await {
             Ok(Some(q)) => InteractionReply::FollowUpQuery { query: q },
             Ok(None) => InteractionReply::FollowUpExit,
             Err(_) => InteractionReply::Cancelled,
@@ -369,7 +370,8 @@ pub async fn run_remote_session(
     }
 
     let _ = ui.render();
-    let mut ticker = tokio::time::interval(Duration::from_millis(65));
+    let mut ticker = tokio::time::interval(Duration::from_millis(80));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut cancel_sent = false;
     let mut cancel_deadline: Option<Instant> = None;
 

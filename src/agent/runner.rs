@@ -477,9 +477,10 @@ fn persist_instructions_block() -> &'static str {
 
 fn apply_directive_notes(
     directives: &crate::plugins::ParsedInputDirectives,
+    profile: AgentProfile,
     target_msg: &mut String,
 ) {
-    if directives.activate_persistent {
+    if directives.activate_persistent && profile == AgentProfile::Coder {
         target_msg.push_str(persist_instructions_block());
     }
     if directives.force_search {
@@ -563,10 +564,10 @@ pub async fn run_agent_on_sink<S: SessionSink>(
         .to_string_lossy()
         .to_string();
     let registry = PluginRegistry::new();
-    let directives = registry.parse_directives(&prompt);
+    let directives = registry.parse_directives_for_profile(&prompt, config.profile);
     let cleaned_prompt = directives.cleaned_prompt.clone();
 
-    let persist_active = directives.activate_persistent;
+    let persist_active = config.profile == AgentProfile::Coder && directives.activate_persistent;
 
     let mut saved_session = resumed.unwrap_or_else(|| {
         SavedSession::new(
@@ -645,10 +646,11 @@ pub async fn run_agent_on_sink<S: SessionSink>(
         }
     }
 
-    let mut guard = PolicyGuard::new_with_profile(
+    let mut guard = PolicyGuard::new_with_policy(
         cleaned_prompt.clone(),
         profile.install_backends(),
         config.profile == AgentProfile::Coder,
+        config.approval_mode,
         Some(std::path::PathBuf::from(&cwd)),
     );
 
@@ -672,7 +674,7 @@ pub async fn run_agent_on_sink<S: SessionSink>(
             plugin_preamble.join("\n\n")
         ));
     }
-    apply_directive_notes(&directives, &mut initial_user_msg);
+    apply_directive_notes(&directives, config.profile, &mut initial_user_msg);
 
     let mut messages = saved_session.messages.clone();
     repair_orphan_tool_calls(&mut messages);
@@ -708,7 +710,7 @@ pub async fn run_agent_on_sink<S: SessionSink>(
         ui.set_session_title(session_title.clone());
     }
     ui.set_voice_config(config.voice.clone());
-    let sub_lbl = if rt.persist_active {
+    let sub_lbl = if rt.persist_active && config.profile == AgentProfile::Coder {
         "persistent"
     } else {
         match config.profile {
@@ -726,6 +728,13 @@ pub async fn run_agent_on_sink<S: SessionSink>(
     loop {
         let turn_started = std::time::Instant::now();
         let steps_before = ui.done_step_count();
+        let turn_msg_start = messages.len().saturating_sub(1);
+        let turn_changes_start = all_changes.len();
+        let exec_before_len = session_log.executed_commands().len();
+        let undo_before_ids: std::collections::HashSet<String> = crate::undo::load_journal()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
         let outcome = run_loop(
             ui,
             &llm,
@@ -773,6 +782,26 @@ pub async fn run_agent_on_sink<S: SessionSink>(
                     last_turn.steps_count = turn_steps;
                     last_turn.interrupted = false;
                 }
+                let turn_undo_ids: Vec<String> = crate::undo::load_journal()
+                    .into_iter()
+                    .filter(|e| !e.restored && !undo_before_ids.contains(&e.id))
+                    .map(|e| e.id)
+                    .collect();
+                let turn_shell_cmds: Vec<String> = session_log
+                    .executed_commands()
+                    .iter()
+                    .skip(exec_before_len)
+                    .map(|(c, _)| c.clone())
+                    .collect();
+                let cp_turn_idx = saved_session.checkpoints.len();
+                saved_session.checkpoints.push(crate::session::TurnCheckpoint {
+                    turn_index: cp_turn_idx,
+                    user_prompt_raw: active_prompt.clone(),
+                    message_start_idx: turn_msg_start,
+                    changes_start_idx: turn_changes_start,
+                    undo_entry_ids: turn_undo_ids,
+                    shell_commands: turn_shell_cmds,
+                });
                 saved_session.messages = messages.clone();
                 saved_session.turns = chat_turns.clone();
                 saved_session.interrupted = false;
@@ -786,13 +815,93 @@ pub async fn run_agent_on_sink<S: SessionSink>(
                 }
 
                 ui.set_todos(None, Vec::new());
-                match ui
-                    .ask_followup(final_msg.summary, final_msg.next_tip, final_msg.is_error)
-                    .await
-                {
+                let mut followup_summary = final_msg.summary;
+                let mut followup_tip = final_msg.next_tip;
+                let mut followup_err = final_msg.is_error;
+                let mut followup_prefill: Option<String> = None;
+                let accepted_followup = loop {
+                    match ui
+                        .ask_followup(
+                            followup_summary.clone(),
+                            followup_tip.clone(),
+                            followup_err,
+                            followup_prefill.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(Some(raw)) => {
+                            let trimmed = raw.trim();
+                            if trimmed == "/revert" || trimmed.starts_with("/revert ") {
+                                if let Some(cp) = saved_session.checkpoints.pop() {
+                                    let mut parts = Vec::new();
+                                    if !cp.undo_entry_ids.is_empty() {
+                                        let needs_sudo_revert = crate::undo::load_journal()
+                                            .iter()
+                                            .any(|e| cp.undo_entry_ids.contains(&e.id) && e.needs_sudo);
+                                        if needs_sudo_revert && !sudo_session.ensure_authenticated(ui).await? {
+                                            parts.push("sudo auth cancelled".to_string());
+                                        } else {
+                                            match crate::undo::restore_entries_lifo(&cp.undo_entry_ids) {
+                                                Ok(rep) => {
+                                                    if !rep.restored.is_empty() {
+                                                        parts.push(format!("{} restored", rep.restored.len()));
+                                                    }
+                                                    if !rep.deleted.is_empty() {
+                                                        parts.push(format!("{} deleted", rep.deleted.len()));
+                                                    }
+                                                    if !rep.missing.is_empty() {
+                                                        parts.push(format!("{} missing backup", rep.missing.len()));
+                                                    }
+                                                }
+                                                Err(e) => parts.push(format!("restore error: {e}")),
+                                            }
+                                        }
+                                    } else {
+                                        parts.push("no tracked file edits".to_string());
+                                    }
+                                    messages.truncate(cp.message_start_idx);
+                                    all_changes.truncate(cp.changes_start_idx);
+                                    chat_turns.pop();
+                                    last_summary = chat_turns
+                                        .last()
+                                        .and_then(|t| t.assistant_summary.clone())
+                                        .unwrap_or_default();
+                                    saved_session.messages = messages.clone();
+                                    saved_session.turns = chat_turns.clone();
+                                    saved_session.changes = all_changes.clone();
+                                    saved_session.summary = last_summary.clone();
+                                    let _ = SessionStore::save(&saved_session);
+                                    ui.set_chat_history(chat_turns.clone(), false);
+                                    let mut note = format!("Reverted last turn ({}).", parts.join(", "));
+                                    if !cp.shell_commands.is_empty() {
+                                        note.push_str(&format!(
+                                            " Warning: {} shell command(s) ran and were not auto-reverted.",
+                                            cp.shell_commands.len()
+                                        ));
+                                    }
+                                    session_log.log_event("revert", &note);
+                                    ui.push_note(StepKind::Edit, StepStatus::Warn, note.clone());
+                                    followup_summary = note;
+                                    followup_tip = Some("Edit and press enter to re-run, or Esc to exit.".to_string());
+                                    followup_err = false;
+                                    followup_prefill = Some(cp.user_prompt_raw);
+                                } else {
+                                    followup_summary = "Nothing to revert in this session.".to_string();
+                                    followup_tip = None;
+                                    followup_err = false;
+                                    followup_prefill = None;
+                                }
+                                continue;
+                            }
+                            break Ok(Some(raw));
+                        }
+                        other => break other,
+                    }
+                };
+                match accepted_followup {
                     Ok(Some(followup)) => {
                         session_log.log_event("followup", &followup);
-                        let fd = rt.registry.parse_directives(&followup);
+                        let fd = rt.registry.parse_directives_for_profile(&followup, config.profile);
                         let clean_f = fd.cleaned_prompt.clone();
                         let mut f_msg = clean_f.clone();
                         for pid in &fd.activate_plugins {
@@ -805,8 +914,8 @@ pub async fn run_agent_on_sink<S: SessionSink>(
                                 }
                             }
                         }
-                        apply_directive_notes(&fd, &mut f_msg);
-                        if fd.activate_persistent {
+                        apply_directive_notes(&fd, config.profile, &mut f_msg);
+                        if fd.activate_persistent && config.profile == AgentProfile::Coder {
                             rt.persist_active = true;
                             ui.set_profile_badge(config.profile, "persistent");
                         }
@@ -1151,7 +1260,8 @@ async fn execute_parallel_readonly_batch<S: SessionSink>(
     if !set.is_empty() {
         ui.set_mood(pick_mood(&active_kinds));
         let _ = ui.render();
-        let mut ticker = tokio::time::interval(Duration::from_millis(75));
+        let mut ticker = tokio::time::interval(Duration::from_millis(80));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         while !set.is_empty() {
             tokio::select! {
@@ -1225,7 +1335,8 @@ async fn run_loop<S: SessionSink>(
     let mut empty_reply_retried = false;
     let mut bg_research = BackgroundResearchPool::default();
 
-    let is_deep = rt.depth == AssistantDepth::Deep || rt.persist_active;
+    let is_deep = rt.depth == AssistantDepth::Deep
+        || (rt.agent_profile == AgentProfile::Coder && rt.persist_active);
     let deep_max_tokens = if is_deep || rt.agent_profile == AgentProfile::Coder {
         Some(4096)
     } else {
@@ -1368,7 +1479,7 @@ async fn run_loop<S: SessionSink>(
                 let fb = compact_fallback_title(user_prompt, 28);
                 apply_llm_title(&fb, ui, session_log, session_title, title_set_by_llm);
             }
-            if rt.persist_active {
+            if rt.agent_profile == AgentProfile::Coder && rt.persist_active {
                 if let Some(nudge) = check_persistent_gates(
                     rt,
                     config,
@@ -2092,9 +2203,69 @@ async fn run_loop<S: SessionSink>(
                     }
                     match guard.validate_file_edit(&path_str, &impact) {
                         GuardDecision::AllowAuto => {
+                            let needs_sudo = requires_sudo
+                                || path_str.starts_with("/etc/")
+                                || path_str.starts_with("/boot/")
+                                || path_str.starts_with("/usr/");
+                            if needs_sudo {
+                                if pair.len() > 1 {
+                                    messages.push(Message::tool_result(
+                                        call.id,
+                                        call.name,
+                                        format!(
+                                            "edit_file error: `{path_str}` requires sudo and does not support multiple `edits` in one call."
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                                if !sudo_session.ensure_authenticated(ui).await? {
+                                    ui.push_note(StepKind::Edit, StepStatus::Warn, "skipped: sudo auth cancelled");
+                                    messages.push(Message::tool_result(
+                                        call.id,
+                                        call.name,
+                                        "User cancelled sudo auth for edit_file. Do NOT retry.",
+                                    ));
+                                    continue;
+                                }
+                                let (eff_old, eff_new) = &pair[0];
+                                let target = if Path::new(&path_str).is_absolute() {
+                                    std::path::PathBuf::from(&path_str)
+                                } else {
+                                    Path::new(&rt.cwd).join(&path_str)
+                                };
+                                match undo::apply_file_edit(&target, eff_old, eff_new, &label, true) {
+                                    Ok((entry, diff_lines)) => {
+                                        rt.edits_since_verify = true;
+                                        session_log.log_event("edit", &format!("{path_str} (+{} -{})", entry.added, entry.removed));
+                                        all_changes.push(format!("edited {path_str} (+{} -{})", entry.added, entry.removed));
+                                        ui.push_completed_step_with_output(
+                                            StepKind::Edit,
+                                            StepStatus::Done,
+                                            label,
+                                            Some(path_str),
+                                            Some(format!("+{} -{}", entry.added, entry.removed)),
+                                            Some(undo::format_diff_plain(&diff_lines)),
+                                        );
+                                        messages.push(Message::tool_result(
+                                            call.id,
+                                            call.name,
+                                            format!("Applied edit (+{} -{}, backup id `{}`).", entry.added, entry.removed, entry.id),
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        messages.push(Message::tool_result(
+                                            call.id,
+                                            call.name,
+                                            format!("edit_file error: {e}"),
+                                        ));
+                                    }
+                                }
+                                continue;
+                            }
                             match coder_tools::edit_file_multi(&rt.cwd, &path_str, &pair, &label) {
                                 Ok((msg, add, rem)) => {
                                     rt.edits_since_verify = true;
+                                    session_log.log_event("edit", &format!("{path_str} (+{add} -{rem})"));
                                     all_changes.push(format!("edited {path_str}"));
                                     ui.push_completed_step(
                                         StepKind::Edit,
@@ -2306,40 +2477,108 @@ async fn run_loop<S: SessionSink>(
 
                     match guard.validate_mutation(&cmd, &impact) {
                         GuardDecision::AllowAuto => {
-                            let res = ui
-                                .run_with_spinner(
-                                    MascotMood::Working,
-                                    StepKind::Run,
-                                    label.clone(),
-                                    Some(cmd.clone()),
-                                    coder_tools::run_code_exec("bash", &cmd, &rt.cwd, 90),
-                                )
-                                .await?;
-                            let idx = ui.step_count().saturating_sub(1);
-                            match res {
-                                Ok((out, code)) => {
-                                    let lower_c = cmd.to_lowercase();
-                                    if ["cargo test", "cargo check", "cargo build", "pytest", "npm test", "npm run build", "go test", "ruff", "tsc"]
-                                        .iter()
-                                        .any(|k| lower_c.contains(k))
-                                    {
-                                        rt.edits_since_verify = false;
+                            if needs_interactive_tty(&cmd, requires_sudo) {
+                                let code = ui.run_native_command(&cmd).await?;
+                                session_log.record_command(&cmd, code);
+                                let status = if code == 0 {
+                                    last_fail_sig = None;
+                                    consecutive_same_fail = 0;
+                                    StepStatus::Done
+                                } else {
+                                    let sig = format!("cmd:{cmd}:{code}");
+                                    if last_fail_sig.as_deref() == Some(sig.as_str()) {
+                                        consecutive_same_fail += 1;
+                                    } else {
+                                        last_fail_sig = Some(sig);
+                                        consecutive_same_fail = 1;
                                     }
-                                    session_log.record_command(&cmd, code);
-                                    let trimmed = trim::trim_and_store_shell(output_store, &cmd, &out, user_prompt, 2400);
-                                    ui.update_step_with_output(
-                                        idx,
-                                        if code == 0 { StepStatus::Done } else { StepStatus::Warn },
-                                        Some(label),
-                                        Some(if code == 0 { "ok".into() } else { format!("exit {code}") }),
-                                        Some(out.chars().take(12_000).collect()),
-                                    );
-                                    messages.push(Message::tool_result(call.id, call.name, format!("exit {code}\n{trimmed}")));
+                                    StepStatus::Error
+                                };
+                                ui.push_completed_step(
+                                    StepKind::Run,
+                                    status,
+                                    label,
+                                    Some(cmd.clone()),
+                                    Some(if code == 0 { "ok".into() } else { format!("exit {code}") }),
+                                );
+                                messages.push(Message::tool_result(
+                                    call.id,
+                                    call.name,
+                                    format!("Executed `{cmd}`. Exit code: {code}."),
+                                ));
+                            } else {
+                                if (requires_sudo || command_uses_sudo(&cmd))
+                                    && !sudo_session.ensure_authenticated(ui).await?
+                                {
+                                    session_log.log_event("skip", &format!("sudo auth cancelled :: {cmd}"));
+                                    ui.push_note(StepKind::Run, StepStatus::Warn, "skipped: sudo auth cancelled");
+                                    messages.push(Message::tool_result(
+                                        call.id,
+                                        call.name,
+                                        format!("User cancelled sudo authentication for `{cmd}`. Do NOT retry without asking."),
+                                    ));
+                                    continue;
                                 }
-                                Err(e) => {
-                                    ui.update_step(idx, StepStatus::Error, Some(label), Some("err".into()));
-                                    messages.push(Message::tool_result(call.id, call.name, format!("Error: {e}")));
+                                let res = ui
+                                    .run_with_spinner(
+                                        MascotMood::Working,
+                                        StepKind::Run,
+                                        label.clone(),
+                                        Some(cmd.clone()),
+                                        coder_tools::run_code_exec("bash", &cmd, &rt.cwd, 90),
+                                    )
+                                    .await?;
+                                let idx = ui.step_count().saturating_sub(1);
+                                match res {
+                                    Ok((out, code)) => {
+                                        let lower_c = cmd.to_lowercase();
+                                        if ["cargo test", "cargo check", "cargo build", "pytest", "npm test", "npm run build", "go test", "ruff", "tsc"]
+                                            .iter()
+                                            .any(|k| lower_c.contains(k))
+                                        {
+                                            rt.edits_since_verify = false;
+                                        }
+                                        if code == 0 {
+                                            last_fail_sig = None;
+                                            consecutive_same_fail = 0;
+                                        } else {
+                                            let sig = format!("cmd:{cmd}:{code}");
+                                            if last_fail_sig.as_deref() == Some(sig.as_str()) {
+                                                consecutive_same_fail += 1;
+                                            } else {
+                                                last_fail_sig = Some(sig);
+                                                consecutive_same_fail = 1;
+                                            }
+                                        }
+                                        session_log.record_command(&cmd, code);
+                                        let trimmed = trim::trim_and_store_shell(output_store, &cmd, &out, user_prompt, 2400);
+                                        ui.update_step_with_output(
+                                            idx,
+                                            if code == 0 { StepStatus::Done } else { StepStatus::Warn },
+                                            Some(label),
+                                            Some(if code == 0 { "ok".into() } else { format!("exit {code}") }),
+                                            Some(out.chars().take(12_000).collect()),
+                                        );
+                                        messages.push(Message::tool_result(call.id, call.name, format!("exit {code}\n{trimmed}")));
+                                    }
+                                    Err(e) => {
+                                        ui.update_step(idx, StepStatus::Error, Some(label), Some("err".into()));
+                                        messages.push(Message::tool_result(call.id, call.name, format!("Error: {e}")));
+                                    }
                                 }
+                            }
+                            if consecutive_same_fail >= LOOP_GUARD_IDENTICAL_FAILS {
+                                fill_remaining_tool_results(
+                                    messages,
+                                    &sibling_calls,
+                                    "skipped: stopped after repeated command failures",
+                                );
+                                return Ok(FinalSummary {
+                                    summary: "Stopped after the same command failed repeatedly.".to_string(),
+                                    changes: Vec::new(),
+                                    next_tip: None,
+                                    is_error: true,
+                                });
                             }
                             continue;
                         }
@@ -2571,7 +2810,7 @@ async fn run_loop<S: SessionSink>(
                         continue 'step;
                     }
                     let summary = str_arg_or(args, "summary", "All done!");
-                    if rt.persist_active {
+                    if rt.agent_profile == AgentProfile::Coder && rt.persist_active {
                         if let Some(nudge) = check_persistent_gates(
                             rt,
                             config,
@@ -2684,14 +2923,88 @@ async fn run_loop<S: SessionSink>(
                     let p = str_arg(args, "path");
                     let content = str_arg(args, "content");
                     let lbl = str_arg_or(args, "label", &format!("writing {p}"));
-                    let sb_res = rt.sandbox.resolve_path(Path::new(&rt.cwd), &p, true);
-                    let write_res = match sb_res {
-                        Ok(safe_p) => coder_tools::write_file_atomic(&rt.cwd, &safe_p.to_string_lossy(), &content, &lbl),
-                        Err(e) => Err(e),
+                    let impact = str_arg_or(args, "impact", "normal");
+                    let safe_p = match rt.sandbox.resolve_path(Path::new(&rt.cwd), &p, true) {
+                        Ok(sp) => sp,
+                        Err(e) => {
+                            messages.push(Message::tool_result(call.id, call.name, format!("Error: {e}")));
+                            continue;
+                        }
+                    };
+                    match guard.validate_file_edit(&p, &impact) {
+                        GuardDecision::RejectToLlm(msg) => {
+                            messages.push(Message::tool_result(call.id, call.name, msg));
+                            continue;
+                        }
+                        GuardDecision::RequireConfirm { effective_impact, .. } => {
+                            let existing = std::fs::read_to_string(&safe_p).unwrap_or_default();
+                            let (diff_lines, added, removed) = undo::compute_unified_diff(&existing, &content, 2);
+                            match ui
+                                .confirm_diff(
+                                    p.clone(),
+                                    lbl.clone(),
+                                    effective_impact,
+                                    diff_lines,
+                                    added,
+                                    removed,
+                                )
+                                .await?
+                            {
+                                ConfirmAction::Run(_) => {}
+                                ConfirmAction::Edit(feedback) => {
+                                    ui.push_note(StepKind::Edit, StepStatus::Warn, format!("edit feedback: {feedback}"));
+                                    messages.push(Message::tool_result(
+                                        call.id,
+                                        call.name,
+                                        format!("User requested revision to write_file on `{p}`: {feedback}"),
+                                    ));
+                                    continue;
+                                }
+                                ConfirmAction::Skip => {
+                                    ui.push_note(StepKind::Edit, StepStatus::Warn, format!("skipped write: {p}"));
+                                    messages.push(Message::tool_result(
+                                        call.id,
+                                        call.name,
+                                        "User chose to SKIP this file write. Do NOT retry it automatically.",
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                        GuardDecision::AllowAuto => {}
+                    }
+                    let needs_sudo = p.starts_with("/etc/") || p.starts_with("/boot/") || p.starts_with("/usr/");
+                    if needs_sudo && !sudo_session.ensure_authenticated(ui).await? {
+                        ui.push_note(StepKind::Edit, StepStatus::Warn, "skipped: sudo auth cancelled");
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            "User cancelled sudo auth for write_file. Do NOT retry.",
+                        ));
+                        continue;
+                    }
+                    let write_res = if needs_sudo {
+                        undo::write_file_with_backup_maybe_sudo(&safe_p, &content, &lbl, true).map(
+                            |(entry, add, rem)| {
+                                (
+                                    format!(
+                                        "wrote {} ({} lines, backup id `{}`)",
+                                        safe_p.display(),
+                                        content.lines().count(),
+                                        entry.id
+                                    ),
+                                    add,
+                                    rem,
+                                )
+                            },
+                        )
+                    } else {
+                        coder_tools::write_file_atomic(&rt.cwd, &safe_p.to_string_lossy(), &content, &lbl)
                     };
                     match write_res {
                         Ok((msg, add, rem)) => {
                             rt.edits_since_verify = true;
+                            session_log.log_event("edit", &format!("wrote {p} (+{add} -{rem})"));
                             all_changes.push(format!("wrote {p}"));
                             ui.push_completed_step(StepKind::Edit, StepStatus::Done, lbl, Some(p), Some(format!("+{add} -{rem}")));
                             messages.push(Message::tool_result(call.id, call.name, msg));
@@ -2704,26 +3017,102 @@ async fn run_loop<S: SessionSink>(
                     let patch = str_arg(args, "patch");
                     let lbl = str_arg_or(args, "label", "applying patch");
                     let mut sandbox_err: Option<String> = None;
+                    let mut targets: Vec<(String, bool)> = Vec::new();
+                    let mut last_old_path: Option<String> = None;
                     for line in patch.lines() {
+                        if let Some(rest) = line.strip_prefix("--- ") {
+                            let raw_path = rest.split('\t').next().unwrap_or("").trim();
+                            let cleaned = raw_path.strip_prefix("a/").unwrap_or(raw_path);
+                            last_old_path = if cleaned.is_empty() || cleaned == "/dev/null" {
+                                None
+                            } else {
+                                Some(cleaned.to_string())
+                            };
+                            continue;
+                        }
                         if let Some(rest) = line.strip_prefix("+++ ") {
                             let raw_path = rest.split('\t').next().unwrap_or("").trim();
-                            if raw_path.is_empty() || raw_path == "/dev/null" {
+                            let (target, is_del) = if raw_path == "/dev/null" {
+                                match last_old_path.take() {
+                                    Some(p) => (p, true),
+                                    None => continue,
+                                }
+                            } else if raw_path.is_empty() {
                                 continue;
-                            }
-                            let target = raw_path.strip_prefix("b/").unwrap_or(raw_path);
-                            if let Err(e) = rt.sandbox.resolve_path(Path::new(&rt.cwd), target, true) {
+                            } else {
+                                last_old_path = None;
+                                (raw_path.strip_prefix("b/").unwrap_or(raw_path).to_string(), false)
+                            };
+                            if let Err(e) = rt.sandbox.resolve_path(Path::new(&rt.cwd), &target, true) {
                                 sandbox_err = Some(e.to_string());
                                 break;
                             }
+                            targets.push((target, is_del));
                         }
                     }
                     if let Some(err) = sandbox_err {
                         messages.push(Message::tool_result(call.id, call.name, format!("Error: {err}")));
                         continue;
                     }
+                    let mut confirm_impact: Option<ImpactLevel> = None;
+                    let mut reject_msg: Option<String> = None;
+                    for (t, is_del) in &targets {
+                        let imp_str = if *is_del { "destructive" } else { "normal" };
+                        match guard.validate_file_edit(t, imp_str) {
+                            GuardDecision::RejectToLlm(m) => {
+                                reject_msg = Some(m);
+                                break;
+                            }
+                            GuardDecision::RequireConfirm { effective_impact, .. } => {
+                                confirm_impact = Some(match (confirm_impact, effective_impact) {
+                                    (Some(ImpactLevel::Destructive), _) | (_, ImpactLevel::Destructive) => ImpactLevel::Destructive,
+                                    (Some(ImpactLevel::Hardware), _) | (_, ImpactLevel::Hardware) => ImpactLevel::Hardware,
+                                    _ => ImpactLevel::Normal,
+                                });
+                            }
+                            GuardDecision::AllowAuto => {}
+                        }
+                    }
+                    if let Some(msg) = reject_msg {
+                        messages.push(Message::tool_result(call.id, call.name, msg));
+                        continue;
+                    }
+                    if let Some(imp) = confirm_impact {
+                        let t_names: Vec<&str> = targets.iter().map(|(t, _)| t.as_str()).collect();
+                        let preview = if t_names.is_empty() {
+                            "apply unified patch".to_string()
+                        } else {
+                            format!("apply patch to: {}", t_names.join(", "))
+                        };
+                        match ui
+                            .confirm_command(preview, imp, Some(lbl.clone()), None)
+                            .await?
+                        {
+                            ConfirmAction::Run(_) => {}
+                            ConfirmAction::Edit(feedback) => {
+                                ui.push_note(StepKind::Edit, StepStatus::Warn, format!("patch feedback: {feedback}"));
+                                messages.push(Message::tool_result(
+                                    call.id,
+                                    call.name,
+                                    format!("User requested revision to apply_patch: {feedback}"),
+                                ));
+                                continue;
+                            }
+                            ConfirmAction::Skip => {
+                                ui.push_note(StepKind::Edit, StepStatus::Warn, "skipped patch");
+                                messages.push(Message::tool_result(
+                                    call.id,
+                                    call.name,
+                                    "User chose to SKIP this patch. Do NOT retry it automatically.",
+                                ));
+                                continue;
+                            }
+                        }
+                    }
                     match coder_tools::apply_unified_patch(&rt.cwd, &patch, &lbl) {
                         Ok(summary) => {
                             rt.edits_since_verify = true;
+                            session_log.log_event("edit", &summary.join(", "));
                             all_changes.extend(summary.clone());
                             ui.push_completed_step(StepKind::Edit, StepStatus::Done, lbl, None, Some(format!("{} files", summary.len())));
                             messages.push(Message::tool_result(call.id, call.name, summary.join("\n")));
@@ -2792,9 +3181,44 @@ async fn run_loop<S: SessionSink>(
                     let script = str_arg(args, "script");
                     let tout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(45);
                     let lbl = str_arg_or(args, "label", &format!("code_exec ({lang})"));
+                    let impact = str_arg_or(args, "impact", "normal");
                     if let Err(sb_err) = rt.sandbox.check_shell(&script) {
                         messages.push(Message::tool_result(call.id, call.name, format!("Error: {sb_err}")));
                         continue;
+                    }
+                    match guard.validate_mutation(&script, &impact) {
+                        GuardDecision::RejectToLlm(msg) => {
+                            messages.push(Message::tool_result(call.id, call.name, msg));
+                            continue;
+                        }
+                        GuardDecision::RequireConfirm { effective_impact, warning } => {
+                            let preview = format!("[{lang}] {}", script.lines().take(6).collect::<Vec<_>>().join(" ; "));
+                            match ui
+                                .confirm_command(preview, effective_impact, Some(lbl.clone()), warning)
+                                .await?
+                            {
+                                ConfirmAction::Run(_) => {}
+                                ConfirmAction::Edit(feedback) => {
+                                    ui.push_note(StepKind::Run, StepStatus::Warn, format!("code_exec feedback: {feedback}"));
+                                    messages.push(Message::tool_result(
+                                        call.id,
+                                        call.name,
+                                        format!("User requested revision to code_exec: {feedback}"),
+                                    ));
+                                    continue;
+                                }
+                                ConfirmAction::Skip => {
+                                    ui.push_note(StepKind::Run, StepStatus::Warn, format!("skipped: {lbl}"));
+                                    messages.push(Message::tool_result(
+                                        call.id,
+                                        call.name,
+                                        "User chose to SKIP this code_exec call. Do NOT retry it automatically.",
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                        GuardDecision::AllowAuto => {}
                     }
                     let res = ui
                         .run_with_spinner(
@@ -2808,6 +3232,7 @@ async fn run_loop<S: SessionSink>(
                     let idx = ui.step_count().saturating_sub(1);
                     match res {
                         Ok((out, code)) => {
+                            session_log.record_command(&format!("code_exec:{lang}"), code);
                             let trimmed = trim::trim_and_store_shell(output_store, &lbl, &out, user_prompt, 3200);
                             ui.update_step_with_output(
                                 idx,
@@ -2864,17 +3289,34 @@ async fn run_loop<S: SessionSink>(
                             let mut report = Vec::new();
                             for sc in servers {
                                 let cmd_preview = format!("{} {}", sc.command, sc.args.join(" "));
-                                let decision = ui
-                                    .confirm_command(
-                                        cmd_preview.trim().to_string(),
-                                        ImpactLevel::Normal,
-                                        Some(format!("connect MCP server '{}'", sc.name)),
-                                        Some("Spawns an external stdio MCP process".to_string()),
-                                    )
-                                    .await?;
-                                if !matches!(decision, ConfirmAction::Run(_)) {
-                                    report.push(format!("{}: skipped by user", sc.name));
+                                let cmd_trimmed = cmd_preview.trim().to_string();
+                                if let Err(sb_err) = rt.sandbox.check_shell(&cmd_trimmed) {
+                                    report.push(format!("{}: blocked by sandbox ({sb_err})", sc.name));
                                     continue;
+                                }
+                                let decision = guard.validate_mutation(&cmd_trimmed, "normal");
+                                if let GuardDecision::RejectToLlm(msg) = decision {
+                                    report.push(format!("{}: blocked ({msg})", sc.name));
+                                    continue;
+                                }
+                                // External stdio MCP processes always confirm unless ApprovalMode::Turbo.
+                                if guard.approval_mode != crate::config::ApprovalMode::Turbo {
+                                    let (eff_imp, warn) = match decision {
+                                        GuardDecision::RequireConfirm { effective_impact, warning } => (effective_impact, warning),
+                                        _ => (ImpactLevel::Normal, None),
+                                    };
+                                    let confirm = ui
+                                        .confirm_command(
+                                            cmd_trimmed,
+                                            eff_imp,
+                                            Some(format!("connect MCP server '{}'", sc.name)),
+                                            warn.or_else(|| Some("Spawns an external stdio MCP process".to_string())),
+                                        )
+                                        .await?;
+                                    if !matches!(confirm, ConfirmAction::Run(_)) {
+                                        report.push(format!("{}: skipped by user", sc.name));
+                                        continue;
+                                    }
                                 }
                                 match rt.connect_single_mcp(&sc).await {
                                     Ok(n) => {

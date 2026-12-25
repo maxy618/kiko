@@ -25,47 +25,47 @@ struct Cli {
     query: Option<String>,
 
     /// Override the configured model for this run
-    #[arg(short, long)]
+    #[arg(short, long, help_heading = "Options")]
     model: Option<String>,
 
     /// Resume a saved local session by ID, prefix, or `last`
-    #[arg(short = 's', long)]
+    #[arg(short = 's', long, help_heading = "Options")]
     session: Option<String>,
 
     /// Override top-level profile (assistant, coder)
-    #[arg(long)]
+    #[arg(long, hide = true)]
     profile: Option<String>,
 
     /// Override mode (auto, fast, deep, build, architect)
-    #[arg(long)]
+    #[arg(long, hide = true)]
     mode: Option<String>,
 
     /// Enable automatic web search for this run
-    #[arg(long)]
+    #[arg(long, hide = true)]
     search: bool,
 
     /// Disable automatic web search for this run
-    #[arg(long)]
+    #[arg(long, hide = true)]
     no_search: bool,
 
     /// Override reasoning effort for this run (default, none, minimal, low, medium, high, xhigh, max)
-    #[arg(long)]
+    #[arg(long, help_heading = "Options")]
     effort: Option<String>,
 
     /// Hide the animated mascot for this run
-    #[arg(long)]
+    #[arg(long, help_heading = "Options")]
     no_mascot: bool,
 
     /// Connect TUI client to a remote kiko-server (ws://host:port/v1/ws or unix socket path)
-    #[arg(long)]
+    #[arg(long, help_heading = "Connection")]
     connect: Option<String>,
 
     /// Bearer token for remote kiko-server authentication (falls back to KIKO_SERVER_TOKEN env var)
-    #[arg(long)]
+    #[arg(long, help_heading = "Connection")]
     token: Option<String>,
 
     /// Run agent in-process instead of using the background kiko daemon
-    #[arg(long)]
+    #[arg(long, help_heading = "Connection")]
     local: bool,
 
     /// Optional query text (e.g. `cmd | kiko "explain this"`)
@@ -92,6 +92,12 @@ enum DaemonAction {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Start kiko in coding workspace mode (`coder` profile)
+    Code {
+        /// Optional coding task query
+        #[arg(trailing_var_arg = true)]
+        prompt: Vec<String>,
+    },
     /// Manage the local kiko background server daemon
     Daemon {
         #[command(subcommand)]
@@ -370,7 +376,18 @@ async fn main() -> Result<()> {
                         AgentProfile::Coder => cfg.coder_mode.display_name(),
                     });
                     println!("Effort   : {}", cfg.reasoning_effort.display_name());
+                    println!("Approval : {} ({})", cfg.approval_mode.display_name(), cfg.approval_mode.hint());
                     println!("Search   : {} ({})", cfg.search.provider.display_name(), if cfg.search.enabled { "auto on" } else { "off" });
+                    println!(
+                        "Context7 : {}",
+                        if cfg.search.context7_api_key.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                            "key configured"
+                        } else if std::env::var("CONTEXT7_API_KEY").is_ok_and(|s| !s.trim().is_empty()) {
+                            "from CONTEXT7_API_KEY env"
+                        } else {
+                            "public tier (no key)"
+                        }
+                    );
                     println!("Updates  : {}", if cfg.auto_check_updates { "auto-check on" } else { "off" });
                     println!("Memory   : {} core, {} notes, {} history", mem.core.len(), mem.notes.len(), mem.episodic.len());
                     println!("MCP      : {} server(s)", cfg.mcp_servers.len());
@@ -418,23 +435,85 @@ async fn main() -> Result<()> {
             showcase,
             complex,
         }) => tui::demo::run_demo(profile, !cli.no_mascot, prompt, showcase, complex).await,
-        None => {
-            let piped_stdin = read_piped_stdin();
-            let pipe_lines = piped_stdin.as_ref().map(|s| s.lines().count().max(1));
-
-            let mut cfg = load_or_setup_config(&profile).await?;
-            apply_cli_overrides(
-                &mut cfg,
+        Some(Commands::Code { prompt: code_prompt }) => {
+            run_interactive_or_oneshot(
+                &profile,
+                AgentProfile::Coder,
                 cli.model,
+                cli.session,
                 cli.profile,
                 cli.mode,
                 cli.effort,
                 cli.search,
                 cli.no_search,
                 cli.no_mascot,
+                cli.connect,
+                cli.token,
+                cli.local,
+                cli.query,
+                code_prompt,
+            )
+            .await
+        }
+        None => {
+            run_interactive_or_oneshot(
+                &profile,
+                AgentProfile::Assistant,
+                cli.model,
+                cli.session,
+                cli.profile,
+                cli.mode,
+                cli.effort,
+                cli.search,
+                cli.no_search,
+                cli.no_mascot,
+                cli.connect,
+                cli.token,
+                cli.local,
+                cli.query,
+                cli.prompt,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_interactive_or_oneshot(
+    profile: &SystemProfile,
+    default_profile: AgentProfile,
+    model_arg: Option<String>,
+    session_arg: Option<String>,
+    profile_arg: Option<String>,
+    mode_arg: Option<String>,
+    effort_arg: Option<String>,
+    search: bool,
+    no_search: bool,
+    no_mascot: bool,
+    connect: Option<String>,
+    token: Option<String>,
+    local: bool,
+    query_arg: Option<String>,
+    trailing_prompt: Vec<String>,
+) -> Result<()> {
+            let piped_stdin = read_piped_stdin();
+            let pipe_lines = piped_stdin.as_ref().map(|s| s.lines().count().max(1));
+
+            let mut cfg = load_or_setup_config(profile).await?;
+            // Always start in Assistant for `kiko` / `kiko <query>`, and Coder for `kiko code`.
+            cfg.profile = default_profile;
+            apply_cli_overrides(
+                &mut cfg,
+                model_arg,
+                profile_arg,
+                mode_arg,
+                effort_arg,
+                search,
+                no_search,
+                no_mascot,
             )?;
 
-            let resumed_session = match cli.session.as_deref() {
+            let resumed_session = match session_arg.as_deref() {
                 Some(id) => match SessionStore::load(id)? {
                     Some(s) => {
                         cfg.profile = s.profile;
@@ -451,7 +530,7 @@ async fn main() -> Result<()> {
             };
 
             if cfg.model.trim().is_empty() {
-                match tui::settings::run_model_switcher(&profile, &mut cfg).await {
+                match tui::settings::run_model_switcher(profile, &mut cfg).await {
                     Ok(_) if !cfg.model.trim().is_empty() => {}
                     Ok(_) => return Ok(()),
                     Err(UiError::Cancelled) => std::process::exit(130),
@@ -488,8 +567,8 @@ async fn main() -> Result<()> {
                 }
             }
 
-            let trailing = cli.prompt.join(" ").trim().to_string();
-            let direct_query = cli.query.or_else(|| {
+            let trailing = trailing_prompt.join(" ").trim().to_string();
+            let direct_query = query_arg.or_else(|| {
                 if trailing.is_empty() {
                     None
                 } else {
@@ -504,7 +583,7 @@ async fn main() -> Result<()> {
                 }
                 (trimmed, None)
             } else if let Some(ref rs) = resumed_session {
-                match open_resumed_session_lobby(&profile, &cfg, rs).await {
+                match open_resumed_session_lobby(profile, &cfg, rs).await {
                     Some(q) => (q, None),
                     None => return Ok(()),
                 }
@@ -516,13 +595,14 @@ async fn main() -> Result<()> {
                         &mut cfg,
                         bar_origin_y,
                         pipe_lines,
+                        None,
                     )
                     .await
                     {
                         Ok(PromptBarAction::Query(res)) => break (res.query, Some(res.origin_y)),
                         Ok(PromptBarAction::OpenSettings(oy)) => {
                             bar_origin_y = Some(oy);
-                            match tui::settings::run_settings_menu_inline(&profile, &mut cfg, oy)
+                            match tui::settings::run_settings_menu_inline(profile, &mut cfg, oy)
                                 .await
                             {
                                 Ok(_) => continue,
@@ -532,7 +612,7 @@ async fn main() -> Result<()> {
                         }
                         Ok(PromptBarAction::OpenModel(oy)) => {
                             bar_origin_y = Some(oy);
-                            match tui::settings::run_model_switcher_inline(&profile, &mut cfg, oy)
+                            match tui::settings::run_model_switcher_inline(profile, &mut cfg, oy)
                                 .await
                             {
                                 Ok(_) => continue,
@@ -546,11 +626,11 @@ async fn main() -> Result<()> {
                 }
             };
 
-            if cli.local {
+            if local {
                 agent::runner::run_agent(
                     prompt,
                     cfg,
-                    profile,
+                    profile.clone(),
                     anchor_origin_y,
                     piped_stdin,
                     resumed_session,
@@ -558,8 +638,8 @@ async fn main() -> Result<()> {
                 .await
             } else {
                 let env_tok = std::env::var("KIKO_SERVER_TOKEN").ok();
-                let c = if let Some(ref ep) = cli.connect {
-                    client::KikoClient::connect_endpoint(ep, cli.token.as_deref().or(env_tok.as_deref())).await?
+                let c = if let Some(ref ep) = connect {
+                    client::KikoClient::connect_endpoint(ep, token.as_deref().or(env_tok.as_deref())).await?
                 } else {
                     let sock = client::ensure_local_daemon().await?;
                     client::KikoClient::connect_uds(&sock).await?
@@ -575,6 +655,7 @@ async fn main() -> Result<()> {
                             profile: Some(cfg.profile.display_name().to_string()),
                             depth: Some(cfg.assistant_depth.display_name().to_string()),
                             coder_sub_mode: Some(cfg.coder_mode.display_name().to_string()),
+                            approval_mode: Some(cfg.approval_mode.display_name().to_string()),
                             model: Some(cfg.model.clone()),
                             effort: Some(cfg.reasoning_effort.display_name().to_string()),
                             search_enabled: Some(cfg.search.enabled),
@@ -607,8 +688,6 @@ async fn main() -> Result<()> {
                 }
                 Ok(())
             }
-        }
-    }
 }
 
 async fn load_or_setup_config(profile: &SystemProfile) -> Result<Config> {
@@ -715,7 +794,7 @@ async fn open_resumed_session_lobby(
     } else {
         Some(format!("session {} · type a follow-up or press enter to exit", sess.id))
     };
-    let ans = ui.ask_followup(last_summary, next_tip, false).await.ok().flatten();
+    let ans = ui.ask_followup(last_summary, next_tip, false, None).await.ok().flatten();
     ui.cancel_and_restore();
     ans
 }

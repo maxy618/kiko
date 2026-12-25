@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/kiko-hero.gif" alt="kiko v2.4.0" width="760" />
+  <img src="assets/kiko-hero.gif" alt="kiko v2.5.0" width="760" />
 
   <p>Linux terminal assistant, coding agent, and local client-server daemon in Rust.</p>
 
@@ -43,9 +43,9 @@
       <sub>Recursive web and local research with scrollable <code>Ctrl+O</code> trace</sub>
     </td>
     <td align="center" width="33%">
-      <img src="assets/coder-demo.gif" alt="coder build, architect, and /persistent" width="100%" /><br />
-      <b>Coder + /persistent</b><br />
-      <sub>Read-only <code>architect</code>, diff confirm, self-check Q&amp;A, and blind verifier</sub>
+      <img src="assets/coder-demo.gif" alt="coder chat workspace, diff confirm, and /revert" width="100%" /><br />
+      <b>Coder workspace + /revert</b><br />
+      <sub>Persistent chat history while thinking, diff confirm, and per-turn undo</sub>
     </td>
     <td align="center" width="33%">
       <img src="assets/swarm-demo.gif" alt="swarm multi-agent board" width="100%" /><br />
@@ -61,7 +61,7 @@
 curl -fsSL https://raw.githubusercontent.com/maxy618/kiko/main/install.sh | sh
 ```
 
-The installer places `kiko` in `~/.local/bin`, updates your shell `PATH` (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, or `~/.profile`), and runs `kiko setup` on first install. Setup asks for your provider, API key, and model from a searchable live list, then writes `~/.config/kiko/config.toml` with mode `0600`.
+The installer places `kiko` in `~/.local/bin`, updates your shell `PATH` (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, or `~/.profile`), and runs `kiko setup` on first install. The guided 7-step setup walks through Provider, Model (searchable live list), Approval Mode (`review`/`auto`/`turbo`), Web Search, Context7 API key, Voice Dictation, and optional MCP servers, writing `~/.config/kiko/config.toml` with mode `0600`. Press `Esc` to step back or `Enter` to keep defaults.
 
 <details>
 <summary><b>Build from source</b></summary>
@@ -88,12 +88,20 @@ makepkg -si
 
 ## Profiles
 
-Switch profiles with <kbd>Tab</kbd> and cycle modes with <kbd>Ctrl</kbd>+<kbd>G</kbd>.
+`kiko` always starts in `assistant`. Launch `kiko code` (or `kiko code "<task>"`) to start directly in `coder`. Switch profiles for the current session with <kbd>Tab</kbd>, cycle modes with <kbd>Ctrl</kbd>+<kbd>G</kbd>, and cycle approval policy with <kbd>Alt</kbd>+<kbd>A</kbd>.
 
 | Profile | Modes | Purpose |
 | --- | --- | --- |
 | `assistant` | `auto` (default), `fast`, `deep` | Inspect Linux hosts, install packages, read logs, and run web research. In `auto`, the model picks depth on Turn 1. |
-| `coder` | `build`, `architect` | `build` edits, builds, and tests code. `architect` stays read-only for design plans and code audits. Add `/persistent` to run autonomous self-check and blind verification gates. |
+| `coder` | `build`, `architect` | `build` keeps prior chat turns visible while thinking, edits files, runs tests, and supports `/revert`. `architect` stays read-only for design plans and code audits. Add `/persistent` (coder-only) to run autonomous self-check and blind verification gates. |
+
+### Approval modes (`Alt+A` or Settings)
+
+| Mode | Behavior |
+| --- | --- |
+| `review` | Prompts before every file edit, write, patch, shell command, `code_exec`, and MCP spawn. |
+| `auto` (default) | Auto-allows safe workspace edits and dev/build/test commands in `coder`; prompts on system paths, destructive deletes, high-risk commands, and MCP spawns. |
+| `turbo` | Runs actions without prompts, while still blocking catastrophic commands (`rm -rf /`, `mkfs`, raw disk writes, fork bombs, `shutil.rmtree("/")`). |
 
 ## Commands and plugins
 
@@ -103,12 +111,13 @@ Manage plugins, MCP servers, color schemes, context pruning, and auto-update ins
 
 ### `/` commands
 
-| Command | Action |
-| --- | --- |
-| `/persistent <task>` | Runs completion gates before stopping: open-task check, real build/test verification, ephemeral self-check Q&A (kept out of main context), and a read-only blind verifier subagent. Full transcripts appear in `Ctrl+O`. |
-| `/remember <text>` | Distills a rule from your note and the prior turn, saves it to memory, and prints what it stored. |
-| `/research <topic>` | Runs multi-round search across the web, Context7, GitHub, StackExchange, ArchWiki, and local files or logs. |
-| `/swarm <task>` | Spawns a coordinator and parallel workers on a shared `@mention` board with git worktree isolation (`Ctrl+B` opens the board). |
+| Command | Scope | Action |
+| --- | --- | --- |
+| `/persistent <task>` | Coder | Runs completion gates before stopping: open-task check, real build/test verification, ephemeral self-check Q&A (kept out of main context), and a read-only blind verifier subagent. Full transcripts appear in `Ctrl+O`. |
+| `/revert` | Coder / follow-up | Restores all files edited in the last turn (LIFO backup unwind), deletes newly created files, rewinds chat history by one turn, and prefills your previous prompt (warns if shell commands ran). |
+| `/remember <text>` | All | Distills a rule from your note and the prior turn, saves it to memory, and prints what it stored. |
+| `/research <topic>` | All | Runs multi-round search across the web, Context7, GitHub, StackExchange, ArchWiki, and local files or logs. |
+| `/swarm <task>` | All | Spawns a coordinator and parallel workers on a shared `@mention` board with git worktree isolation (`Ctrl+B` opens the board). |
 
 ### `@` plugins
 
@@ -164,14 +173,14 @@ REST routes (`/v1/health`, `/v1/info`, `/v1/sessions`, `/v1/sessions/{id}`, `/v1
 ## CLI
 
 ```sh
-kiko                         # open full-screen prompt
+kiko                         # open full-screen prompt (assistant)
+kiko "check disk space"      # run one request in assistant
+kiko code                    # open coder workspace
+kiko code "fix auth tests"   # start directly in coder
 cmd | kiko "explain this"    # pipe command output into context
-kiko --profile coder         # override profile (assistant, coder)
-kiko --mode build            # override mode (auto, fast, deep, build, architect)
 kiko --session last          # resume a saved session by ID, prefix, or `last`
 kiko -m provider/model       # override model for one run
 kiko --effort xhigh          # default, none, minimal, low, medium, high, xhigh, max
-kiko --search / --no-search  # override web search for one run
 kiko --no-mascot             # hide animated mascot
 kiko --local                 # run in-process instead of local daemon
 kiko --connect <endpoint>    # attach to ws:// or unix socket kiko-server
@@ -179,6 +188,7 @@ kiko --token <token>         # bearer token for remote kiko-server
 kiko sessions                # list saved local sessions
 kiko fix                     # diagnose last shell command
 kiko undo                    # pick and restore saved file edits
+kiko setup                   # run 7-step setup wizard
 kiko settings                # alias: kiko s
 kiko model                   # alias: kiko m
 kiko info                    # show host profile, memory, and paths
@@ -193,13 +203,15 @@ kiko demo                    # offline TUI preview
 
 | Key | Action |
 | --- | --- |
-| <kbd>Tab</kbd> | Switch between `assistant` and `coder`. |
+| <kbd>Tab</kbd> | Switch between `assistant` and `coder` for the current session. |
 | <kbd>Ctrl</kbd>+<kbd>G</kbd> | Cycle mode (`auto`/`fast`/`deep` or `build`/`architect`). |
+| <kbd>Alt</kbd>+<kbd>A</kbd> | Cycle approval policy (`review`/`auto`/`turbo`). |
 | <kbd>Ctrl</kbd>+<kbd>K</kbd> | Open searchable model picker (EN and RU layouts). |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> | Cycle reasoning efforts supported by the active model. |
 | <kbd>Ctrl</kbd>+<kbd>U</kbd> | Start local voice dictation (`Enter` transcribes, `Esc` or `Ctrl+U` cancels). |
-| <kbd>Ctrl</kbd>+<kbd>P</kbd> | Open Settings (model, profile, theme, plugins & MCP, memory, context pruning, auto-update). |
+| <kbd>Ctrl</kbd>+<kbd>P</kbd> | Open Settings (model, profile, approval mode, theme, plugins & MCP, memory, context pruning, auto-update). |
 | <kbd>Ctrl</kbd>+<kbd>E</kbd> | Jump cursor to end of input line. |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Cancel active voice, clear non-empty input, or exit on empty input. |
 | <kbd>↑</kbd>/<kbd>↓</kbd>, <kbd>Enter</kbd> | Navigate and insert items in the `/` or `@` autocomplete popup. |
 
 ### Active session and resumed lobby
@@ -210,7 +222,7 @@ kiko demo                    # offline TUI preview
 | <kbd>Ctrl</kbd>+<kbd>B</kbd> | Open Swarm Board with worker states and `@mention` messages. |
 | <kbd>Ctrl</kbd>+<kbd>R</kbd> | Continue an interrupted session. |
 | <kbd>←</kbd>/<kbd>→</kbd> | Pick `Run`/`Apply`, `Edit`, or `Skip` on confirmations. |
-| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Stop the active server turn and kill running child commands, or exit on follow-up. |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Close open overlay, clear non-empty input, stop active server turn, or exit when idle and empty. |
 
 ## Architecture
 

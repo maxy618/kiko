@@ -392,7 +392,7 @@ pub async fn run_demo(
         Ok(final_msg) => {
             ui.set_todos(None, Vec::new());
             let _ = ui
-                .ask_followup(final_msg.summary.clone(), final_msg.next_tip, final_msg.is_error)
+                .ask_followup(final_msg.summary.clone(), final_msg.next_tip, final_msg.is_error, None)
                 .await;
             let done_steps = ui.done_step_count();
             ui.finish_session_log(&ExitLogData {

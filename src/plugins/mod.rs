@@ -148,14 +148,29 @@ impl PluginRegistry {
             .into_iter()
             .map(|p| format!("@{}", p.id))
             .collect();
+        let cmds = if profile == AgentProfile::Coder {
+            "/persistent, /revert, /swarm, /research, /remember"
+        } else {
+            "/swarm, /research, /remember"
+        };
         format!(
-            "Lazy plugins (@): {} | Commands: /persistent, /swarm, /research, /remember",
+            "Lazy plugins (@): {} | Commands: {cmds}",
             names.join(" ")
         )
     }
 
     /// Parses `/` workflow commands and `@` lazy-loaded plugins from user input.
     pub fn parse_directives(&self, input: &str) -> ParsedInputDirectives {
+        self.parse_directives_for_profile(input, AgentProfile::Coder)
+    }
+
+    /// Parses `/` workflow commands and `@` plugins scoped to `profile`.
+    /// `/persistent` only activates inside `AgentProfile::Coder`.
+    pub fn parse_directives_for_profile(
+        &self,
+        input: &str,
+        profile: AgentProfile,
+    ) -> ParsedInputDirectives {
         let mut out = ParsedInputDirectives::default();
         let mut seen = HashSet::new();
         let mut kept_words = Vec::new();
@@ -165,7 +180,11 @@ impl PluginRegistry {
             let clean = lower.trim_end_matches([',', '.', ';', ':']);
             if let Some(cmd) = clean.strip_prefix('/') {
                 if cmd == "persistent" {
-                    out.activate_persistent = true;
+                    if profile == AgentProfile::Coder {
+                        out.activate_persistent = true;
+                        continue;
+                    }
+                    kept_words.push(tok);
                     continue;
                 }
                 if cmd == "remember" {
@@ -469,9 +488,15 @@ mod tests {
         assert!(cat.len() < 260, "catalog too verbose: {cat}");
         assert!(cat.contains("@xlsx"));
         assert!(cat.contains("@mcp"));
-        assert!(cat.contains("/persistent"));
+        assert!(!cat.contains("/persistent"), "assistant catalog must not include /persistent: {cat}");
         assert!(cat.contains("/swarm"));
         assert!(cat.contains("/research"));
         assert!(cat.contains("/remember"));
+
+        let coder_cat = reg.compact_catalog_for_profile(AgentProfile::Coder);
+        assert!(coder_cat.contains("/persistent"));
+        assert!(coder_cat.contains("/revert"));
+        assert!(!reg.parse_directives_for_profile("/persistent fix", AgentProfile::Assistant).activate_persistent);
+        assert!(reg.parse_directives_for_profile("/persistent fix", AgentProfile::Coder).activate_persistent);
     }
 }
