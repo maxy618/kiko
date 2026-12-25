@@ -419,7 +419,8 @@ pub async fn run_code_exec(
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let out = tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(5, 120)), cmd.output())
         .await

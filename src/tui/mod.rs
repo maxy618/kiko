@@ -1,5 +1,8 @@
+pub mod demo;
+pub mod local_sink;
 pub mod mascot;
 pub mod prompt_bar;
+pub mod remote;
 pub mod settings;
 pub mod setup;
 
@@ -591,6 +594,8 @@ pub struct KikoUi {
     swarm_board: Option<Arc<Mutex<SwarmBoard>>>,
     swarm_view_open: bool,
     swarm_scroll: usize,
+    chat_turns: Vec<kiko_protocol::ChatTurnDto>,
+    session_interrupted: bool,
     tick: usize,
     selection_age: usize,
     trace_age: usize,
@@ -675,6 +680,8 @@ impl KikoUi {
             swarm_board: None,
             swarm_view_open: false,
             swarm_scroll: 0,
+            chat_turns: Vec::new(),
+            session_interrupted: false,
             tick: 0,
             selection_age: 0,
             trace_age: 0,
@@ -714,10 +721,16 @@ impl KikoUi {
         self.profile_tag = Some(profile.display_name().to_string());
         self.mode_tag = Some(sub_mode.to_string());
         self.mascot_profile = match (profile, sub_mode) {
-            (AgentProfile::Coder, "persistent") => MascotProfile::Persistent,
-            (AgentProfile::Coder, _) => MascotProfile::Coder,
+            (AgentProfile::Coder, "plan") => MascotProfile::CoderPlan,
+            (AgentProfile::Coder, "review") => MascotProfile::CoderReview,
+            (AgentProfile::Coder, _) => MascotProfile::CoderBuild,
             _ => MascotProfile::Assistant,
         };
+    }
+
+    pub fn set_chat_history(&mut self, turns: Vec<kiko_protocol::ChatTurnDto>, interrupted: bool) {
+        self.chat_turns = turns;
+        self.session_interrupted = interrupted;
     }
 
     #[allow(dead_code)]
@@ -2242,6 +2255,8 @@ impl KikoUi {
     ) -> UiResult<Option<String>> {
         self.mood = if is_error {
             MascotMood::Error
+        } else if self.session_interrupted {
+            MascotMood::Idle
         } else {
             MascotMood::Success
         };
@@ -2315,6 +2330,7 @@ impl KikoUi {
             let mut trigger_voice = false;
             let mut did_scroll = false;
             let max_scroll = self.followup_max_scroll;
+            let is_interrupted = self.session_interrupted;
             let v_hotkey = self.voice_cfg.hotkey.clone();
             if let ActivePanel::FollowUp {
                 summary_scroll,
@@ -2322,7 +2338,9 @@ impl KikoUi {
                 ..
             } = &mut self.panel
             {
-                if matches_hotkey(&v_hotkey, &key) {
+                if is_interrupted && is_ctrl(&key, 'r') {
+                    done = Some(Some("continue".to_string()));
+                } else if matches_hotkey(&v_hotkey, &key) {
                     trigger_voice = true;
                 } else {
                     match key.code {
@@ -2832,6 +2850,8 @@ impl KikoUi {
             swarm_snapshot: self.swarm_board.as_ref().and_then(|b| b.lock().ok().map(|g| g.clone())),
             swarm_view_open: self.swarm_view_open,
             swarm_scroll: self.swarm_scroll,
+            chat_turns: self.chat_turns.clone(),
+            session_interrupted: self.session_interrupted,
             tick: self.tick,
             sel_age: self.selection_age,
             trace_age: self.trace_age,
@@ -2894,6 +2914,8 @@ struct DrawState {
     swarm_snapshot: Option<SwarmBoard>,
     swarm_view_open: bool,
     swarm_scroll: usize,
+    chat_turns: Vec<kiko_protocol::ChatTurnDto>,
+    session_interrupted: bool,
     tick: usize,
     sel_age: usize,
     trace_age: usize,
@@ -4118,37 +4140,98 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         }
                         "try again or ask something else..."
                     } else {
-                        let plain_sum = strip_markdown_plain(summary);
+                        let mut all_lines: Vec<Line<'static>> = Vec::new();
                         let wrap_w = left_w.saturating_sub(3).max(10);
-                        let wrapped = wrap_words(&plain_sum, wrap_w);
+                        // Show prior completed/interrupted turns cleanly separated from the active reply.
+                        let prior_count = state.chat_turns.len().saturating_sub(usize::from(!summary.trim().is_empty()));
+                        for turn in state.chat_turns.iter().take(prior_count) {
+                            let u_wrap = wrap_words(&turn.user_text, wrap_w.saturating_sub(4).max(8));
+                            for (ui_idx, ul) in u_wrap.iter().take(3).enumerate() {
+                                let prefix = if ui_idx == 0 { "▌ you › " } else { "▌       " };
+                                all_lines.push(Line::from(vec![
+                                    Span::styled(prefix, Style::default().fg(ACCENT).bg(SURFACE_CARD)),
+                                    Span::styled(ul.clone(), Style::default().fg(TEXT_BRIGHT).bg(SURFACE_CARD)),
+                                ]));
+                            }
+                            if let Some(ref ans) = turn.assistant_summary {
+                                let status_line = if turn.worked_secs > 0 || turn.steps_count > 0 {
+                                    format!("✓ worked for {}s · {} steps", turn.worked_secs, turn.steps_count)
+                                } else {
+                                    "✓ replied".to_string()
+                                };
+                                all_lines.push(Line::from(Span::styled(status_line, Style::default().fg(TEXT_DIM))));
+                                let a_plain = strip_markdown_plain(ans);
+                                for al in wrap_words(&a_plain, wrap_w).into_iter().take(6) {
+                                    all_lines.push(Line::from(vec![
+                                        Span::raw("  "),
+                                        Span::styled(al, Style::default().fg(TEXT_MUTED)),
+                                    ]));
+                                }
+                            } else if turn.interrupted {
+                                all_lines.push(Line::from(Span::styled(
+                                    format!("⏸ interrupted after {}s · {} steps", turn.worked_secs, turn.steps_count),
+                                    Style::default().fg(AMBER),
+                                )));
+                            }
+                            all_lines.push(Line::default());
+                        }
+                        if !summary.trim().is_empty() {
+                            let plain_sum = strip_markdown_plain(summary);
+                            let wrapped = wrap_words(&plain_sum, wrap_w);
+                            if let Some(last_t) = state.chat_turns.last() {
+                                if !last_t.user_text.trim().is_empty() {
+                                    let uw = wrap_words(&last_t.user_text, wrap_w.saturating_sub(4).max(8));
+                                    if let Some(first_u) = uw.first() {
+                                        all_lines.push(Line::from(vec![
+                                            Span::styled("▌ you › ", Style::default().fg(ACCENT).bg(SURFACE_CARD)),
+                                            Span::styled(first_u.clone(), Style::default().fg(TEXT_BRIGHT).bg(SURFACE_CARD)),
+                                        ]));
+                                    }
+                                    if last_t.worked_secs > 0 || last_t.steps_count > 0 {
+                                        let st_lbl = if last_t.interrupted {
+                                            format!("⏸ interrupted after {}s · {} steps", last_t.worked_secs, last_t.steps_count)
+                                        } else {
+                                            format!("✓ worked for {}s · {} steps", last_t.worked_secs, last_t.steps_count)
+                                        };
+                                        all_lines.push(Line::from(Span::styled(
+                                            st_lbl,
+                                            Style::default().fg(if last_t.interrupted { AMBER } else { TEXT_DIM }),
+                                        )));
+                                    }
+                                }
+                            }
+                            for (offset, wline) in wrapped.iter().enumerate() {
+                                if offset == 0 {
+                                    all_lines.push(Line::from(vec![
+                                        Span::styled("✓ ", Style::default().fg(GREEN)),
+                                        Span::styled(wline.clone(), Style::default().fg(TEXT_BRIGHT)),
+                                    ]));
+                                } else {
+                                    all_lines.push(Line::from(vec![
+                                        Span::raw("  "),
+                                        Span::styled(wline.clone(), Style::default().fg(TEXT_MAIN)),
+                                    ]));
+                                }
+                            }
+                        }
                         let show_tip = next_tip
                             .as_deref()
                             .filter(|t| !t.trim().is_empty())
-                            .filter(|_| wrapped.len() < max_summary_rows);
-                        let reserve = usize::from(show_tip.is_some());
+                            .filter(|_| all_lines.len() < max_summary_rows);
+                        let reserve = usize::from(show_tip.is_some()) + usize::from(state.session_interrupted);
                         let take_n = max_summary_rows.saturating_sub(reserve).max(1);
-                        let overflow = wrapped.len() > take_n;
-                        let max_scroll = wrapped.len().saturating_sub(take_n);
+                        let overflow = all_lines.len() > take_n;
+                        let max_scroll = all_lines.len().saturating_sub(take_n);
                         captured_max_scroll = max_scroll;
                         let start = (*summary_scroll).min(max_scroll);
-                        let end = (start + take_n).min(wrapped.len());
+                        let end = (start + take_n).min(all_lines.len());
                         is_scrollable = overflow;
 
-                        for (offset, wline) in wrapped[start..end].iter().enumerate() {
-                            if start == 0 && offset == 0 {
-                                lines.push(Line::from(vec![
-                                    Span::styled("✓ ", Style::default().fg(GREEN)),
-                                    Span::styled(wline.clone(), Style::default().fg(TEXT_BRIGHT)),
-                                ]));
-                            } else {
-                                lines.push(Line::from(vec![
-                                    Span::raw("  "),
-                                    Span::styled(wline.clone(), Style::default().fg(TEXT_MAIN)),
-                                ]));
-                            }
+                        for l in &all_lines[start..end] {
+                            lines.push(l.clone());
                         }
                         if overflow {
-                            active_scrollbar = Some((take_n, wrapped.len(), take_n, start, false));
+                            active_scrollbar = Some((take_n, all_lines.len(), take_n, start, false));
                         }
                         if let Some(tip) = show_tip {
                             let clean_tip = tip.trim().replace('`', "");
@@ -4157,7 +4240,22 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                 Style::default().fg(DISTRO_BG),
                             )));
                         }
-                        "anything else?"
+                        if state.session_interrupted {
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    " ▸ Continue ",
+                                    Style::default()
+                                        .fg(INK_DARK)
+                                        .bg(AMBER)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    "  interrupted · press ctrl+r to resume",
+                                    Style::default().fg(AMBER),
+                                ),
+                            ]));
+                        }
+                        "ask anything..."
                     };
 
                     // Pin breathing space + unified follow-up input cleanly to bottom of body (no horizontal rule)
@@ -5172,14 +5270,20 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
         }
     }
     out.push(Line::from(header));
-    out.push(Line::from(Span::styled(
-        fit_single_line(&step.label, width),
-        Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
-    )));
+    let safe_w = width.max(12);
+    let label_wrapped = wrap_words(&step.label, safe_w);
+    let label_had_wrap = label_wrapped.len() > 1;
+    for lline in label_wrapped {
+        out.push(Line::from(Span::styled(
+            lline,
+            Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
+        )));
+    }
+    let has_inv = step.invocation.as_deref().is_some_and(|s| !s.trim().is_empty());
     if let Some(ref inv) = step.invocation {
         if !inv.trim().is_empty() {
             out.push(Line::default());
-            for line in wrap_words(inv, width.saturating_sub(2).max(10)) {
+            for line in wrap_words(inv, safe_w.saturating_sub(2).max(10)) {
                 out.push(Line::from(vec![
                     Span::styled("▌ ", Style::default().fg(ACCENT).bg(SURFACE_CARD)),
                     Span::styled(line, Style::default().fg(TEXT_MAIN).bg(SURFACE_CARD)),
@@ -5188,6 +5292,7 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
         }
     }
 
+    let has_full = step.full_output.as_deref().is_some_and(|s| !s.trim().is_empty());
     if let Some(ref raw) = step.full_output {
         if !raw.trim().is_empty() {
             out.push(Line::default());
@@ -5196,7 +5301,7 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
                     out.push(Line::default());
                     continue;
                 }
-                for wl in wrap_words(line, width.max(12)) {
+                for wl in wrap_words(line, safe_w) {
                     let style = if wl.starts_with("+ ") {
                         Style::default().fg(Color::Rgb(187, 247, 208)).bg(Color::Rgb(20, 48, 36))
                     } else if wl.starts_with("- ") {
@@ -5219,19 +5324,26 @@ fn build_trace_detail_lines(step: &StepEntry, todos: &[TodoItem], width: usize) 
                 TodoStatus::Skipped => ("-", TEXT_DIM),
                 TodoStatus::Pending => ("○", TEXT_MUTED),
             };
-            out.push(Line::from(vec![
-                Span::styled(format!("{g} {}. ", i + 1), Style::default().fg(col)),
-                Span::styled(
-                    fit_single_line(&t.text, width.saturating_sub(6)),
-                    Style::default().fg(if t.status == TodoStatus::Done {
-                        TEXT_DIM
-                    } else {
-                        TEXT_BRIGHT
-                    }),
-                ),
-            ]));
+            for (li, wl) in wrap_words(&t.text, safe_w.saturating_sub(6).max(8)).into_iter().enumerate() {
+                let pfx = if li == 0 {
+                    format!("{g} {}. ", i + 1)
+                } else {
+                    "     ".to_string()
+                };
+                out.push(Line::from(vec![
+                    Span::styled(pfx, Style::default().fg(col)),
+                    Span::styled(
+                        wl,
+                        Style::default().fg(if t.status == TodoStatus::Done {
+                            TEXT_DIM
+                        } else {
+                            TEXT_BRIGHT
+                        }),
+                    ),
+                ]));
+            }
         }
-    } else {
+    } else if !has_full && !has_inv && !label_had_wrap {
         out.push(Line::default());
         out.push(Line::from(Span::styled(
             "(no extra output captured)",
@@ -5953,6 +6065,8 @@ mod tests {
             swarm_snapshot: None,
             swarm_view_open: false,
             swarm_scroll: 0,
+            chat_turns: Vec::new(),
+            session_interrupted: false,
             tick: 0,
             sel_age: 0,
             trace_age: 0,
@@ -6331,7 +6445,7 @@ mod tests {
         assert!(m.followup_max_scroll > 0);
         let txt = buf_text(&buf);
         assert!(txt.contains("▲") && txt.contains("▼"));
-        assert!(txt.contains("anything else?"));
+        assert!(txt.contains("ask anything..."));
 
         let mut err_st = make_draw_state(ActivePanel::FollowUp {
             summary: "OpenRouter HTTP 429 (rate limit hit): quota exceeded".into(),
@@ -6549,6 +6663,8 @@ mod tests {
             swarm_board: None,
             swarm_view_open: false,
             swarm_scroll: 0,
+            chat_turns: Vec::new(),
+            session_interrupted: false,
             tick: 0,
             selection_age: 0,
             trace_age: 0,
@@ -6697,15 +6813,38 @@ mod tests {
         // Ultrawide stretches full 180x45 (no 86-col cap!)
         let mut st = make_draw_state(ActivePanel::None);
         st.profile_tag = Some("coder".into());
-        st.mode_tag = Some("persistent".into());
-        st.mascot_profile = MascotProfile::Persistent;
+        st.mode_tag = Some("plan".into());
+        st.mascot_profile = MascotProfile::CoderPlan;
         let (buf, _) = render_buf(&mut st, 180, 45);
         assert_eq!(buf[(0, 0)].symbol(), "╭");
         assert_eq!(buf[(179, 0)].symbol(), "╮");
         assert_eq!(buf[(179, 44)].symbol(), "╯");
         let txt = buf_text(&buf);
         assert!(txt.contains("coder"));
-        assert!(txt.contains("persistent"));
+        assert!(txt.contains("plan"));
+
+        // Trace detail wraps long multi-paragraph think entries and scrolls cleanly.
+        let mut t_st = make_draw_state(ActivePanel::None);
+        t_st.expanded = true;
+        t_st.trace_detail_open = true;
+        t_st.steps.push(StepEntry {
+            kind: StepKind::Think,
+            status: StepStatus::Done,
+            label: "The user is describing a laptop issue where the screen blanks but cursor stays visible on lockscreen".into(),
+            detail: None,
+            invocation: None,
+            full_output: Some((0..20).map(|i| format!("Paragraph {i}: checking logind, gnome screensaver, and suspend logs.")).collect::<Vec<_>>().join("\n\n")),
+            started_at: Instant::now(),
+            elapsed_ms: Some(120),
+        });
+        let (dbuf, dm) = render_buf(&mut t_st, 72, 16);
+        let dtxt = buf_text(&dbuf);
+        assert!(!dtxt.contains("(no extra output captured)"));
+        assert!(dtxt.contains("Paragraph 0"));
+        assert!(dm.trace_detail_max_scroll > 0);
+        t_st.trace_detail_scroll = dm.trace_detail_max_scroll;
+        let (dbuf2, _) = render_buf(&mut t_st, 72, 16);
+        assert!(buf_text(&dbuf2).contains("Paragraph 19"));
 
         // Swarm Board view across desktop & narrow
         let mut board = SwarmBoard::default();

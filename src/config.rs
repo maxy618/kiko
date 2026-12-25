@@ -390,39 +390,56 @@ impl AssistantDepth {
 #[serde(rename_all = "snake_case")]
 pub enum CoderSubMode {
     #[default]
-    Normal,
-    #[serde(alias = "goal")]
-    Persistent,
+    #[serde(alias = "normal", alias = "persistent", alias = "goal")]
+    Build,
+    #[serde(alias = "architect", alias = "readonly")]
+    Plan,
+    #[serde(alias = "audit", alias = "reviewer", alias = "test")]
+    Review,
 }
 
 impl CoderSubMode {
+    pub const ALL: &'static [CoderSubMode] = &[
+        CoderSubMode::Build,
+        CoderSubMode::Plan,
+        CoderSubMode::Review,
+    ];
+
     pub fn display_name(self) -> &'static str {
         match self {
-            CoderSubMode::Normal => "normal",
-            CoderSubMode::Persistent => "persistent",
+            CoderSubMode::Build => "build",
+            CoderSubMode::Plan => "plan",
+            CoderSubMode::Review => "review",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            CoderSubMode::Normal => CoderSubMode::Persistent,
-            CoderSubMode::Persistent => CoderSubMode::Normal,
+            CoderSubMode::Build => CoderSubMode::Plan,
+            CoderSubMode::Plan => CoderSubMode::Review,
+            CoderSubMode::Review => CoderSubMode::Build,
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            CoderSubMode::Normal => "standard edit, build & verify loop",
-            CoderSubMode::Persistent => "long-running /goal autonomy with multi-angle checks",
+            CoderSubMode::Build => "edit code, build, run tests & verify",
+            CoderSubMode::Plan => "read-only architect: inspect & draft file-by-line plan",
+            CoderSubMode::Review => "audit diffs, edge cases, security & tests (read-only)",
         }
     }
 
     pub fn from_cli_str(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
-            "normal" | "default" => Some(CoderSubMode::Normal),
-            "persistent" | "goal" | "loop" => Some(CoderSubMode::Persistent),
+            "build" | "normal" | "default" | "persistent" | "goal" => Some(CoderSubMode::Build),
+            "plan" | "architect" | "readonly" => Some(CoderSubMode::Plan),
+            "review" | "audit" | "reviewer" | "test" => Some(CoderSubMode::Review),
             _ => None,
         }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        Self::from_cli_str(s).unwrap_or(CoderSubMode::Build)
     }
 }
 
@@ -674,6 +691,7 @@ pub fn hotkey_display(spec: &str) -> String {
     spec.trim().to_string()
 }
 
+#[cfg(feature = "tui")]
 pub fn format_captured_key(key: &crossterm::event::KeyEvent) -> Option<String> {
     use crossterm::event::{KeyCode, KeyModifiers};
     match key.code {
@@ -694,6 +712,7 @@ pub fn format_captured_key(key: &crossterm::event::KeyEvent) -> Option<String> {
     }
 }
 
+#[cfg(feature = "tui")]
 pub(crate) fn cyrillic_to_latin_qwerty(c: char) -> char {
     match c.to_ascii_lowercase() {
         'й' => 'q',
@@ -726,6 +745,7 @@ pub(crate) fn cyrillic_to_latin_qwerty(c: char) -> char {
     }
 }
 
+#[cfg(feature = "tui")]
 pub fn matches_hotkey(spec: &str, key: &crossterm::event::KeyEvent) -> bool {
     use crossterm::event::{KeyCode, KeyModifiers};
     let s = spec.trim().to_lowercase();
@@ -966,7 +986,7 @@ mod tests {
             model: model.into(),
             profile: AgentProfile::Assistant,
             assistant_depth: AssistantDepth::Auto,
-            coder_mode: CoderSubMode::Normal,
+            coder_mode: CoderSubMode::Build,
             mode: AgentMode::Auto,
             always_search: true,
             auto_check_updates: true,
@@ -989,7 +1009,7 @@ mod tests {
         let mut cfg = test_cfg(ProviderKind::Groq, "llama-3.3-70b-versatile");
         cfg.profile = AgentProfile::Coder;
         cfg.set_assistant_depth(AssistantDepth::Deep);
-        cfg.coder_mode = CoderSubMode::Persistent;
+        cfg.coder_mode = CoderSubMode::Plan;
         cfg.always_search = false;
         cfg.reasoning_effort = ReasoningEffort::Medium;
         cfg.api_key = Some("gsk_test1234567890".into());
@@ -1002,7 +1022,7 @@ mod tests {
         assert_eq!(decoded.provider, ProviderKind::Groq);
         assert_eq!(decoded.profile, AgentProfile::Coder);
         assert_eq!(decoded.assistant_depth, AssistantDepth::Deep);
-        assert_eq!(decoded.coder_mode, CoderSubMode::Persistent);
+        assert_eq!(decoded.coder_mode, CoderSubMode::Plan);
         assert_eq!(decoded.mode, AgentMode::Deep);
         assert!(!decoded.search.enabled);
         assert_eq!(decoded.search.context7_api_key.as_deref(), Some("c7_key"));
@@ -1018,14 +1038,16 @@ mod tests {
         assert_eq!(decoded.reasoning_effort, ReasoningEffort::Default);
         assert_eq!(decoded.profile, AgentProfile::Assistant);
         assert_eq!(decoded.assistant_depth, AssistantDepth::Auto);
-        assert_eq!(decoded.coder_mode, CoderSubMode::Normal);
+        assert_eq!(decoded.coder_mode, CoderSubMode::Build);
         assert_eq!(decoded.mode, AgentMode::Auto);
         assert!(decoded.search.enabled);
         assert!(decoded.auto_check_updates);
         assert_eq!(AgentProfile::Assistant.toggle(), AgentProfile::Coder);
         assert_eq!(AssistantDepth::Auto.next(), AssistantDepth::Fast);
         assert_eq!(AssistantDepth::Deep.next(), AssistantDepth::Auto);
-        assert_eq!(CoderSubMode::Normal.next(), CoderSubMode::Persistent);
+        assert_eq!(CoderSubMode::Build.next(), CoderSubMode::Plan);
+        assert_eq!(CoderSubMode::Plan.next(), CoderSubMode::Review);
+        assert_eq!(CoderSubMode::Review.next(), CoderSubMode::Build);
         assert_eq!(AgentMode::Auto.next(), AgentMode::Fast);
         assert_eq!(AgentMode::Fast.next(), AgentMode::Normal);
         assert_eq!(AgentMode::Normal.next(), AgentMode::Deep);
@@ -1048,6 +1070,7 @@ mod tests {
         assert_eq!(cycle_effort_in(ReasoningEffort::High, &allowed), ReasoningEffort::Default);
     }
 
+    #[cfg(feature = "tui")]
     #[test]
     fn voice_config_defaults_and_hotkey_matching() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1128,14 +1151,16 @@ mod tests {
         assert_eq!(AgentMode::from_cli_str("bogus"), None);
         assert_eq!(AgentProfile::from_cli_str("coder"), Some(AgentProfile::Coder));
         assert_eq!(AgentProfile::from_cli_str("assistant"), Some(AgentProfile::Assistant));
-        assert_eq!(CoderSubMode::from_cli_str("persistent"), Some(CoderSubMode::Persistent));
-        assert_eq!(CoderSubMode::from_cli_str("goal"), Some(CoderSubMode::Persistent));
+        assert_eq!(CoderSubMode::from_cli_str("plan"), Some(CoderSubMode::Plan));
+        assert_eq!(CoderSubMode::from_cli_str("review"), Some(CoderSubMode::Review));
+        assert_eq!(CoderSubMode::from_cli_str("persistent"), Some(CoderSubMode::Build));
         for raw in ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"] {
             assert!(ReasoningEffort::from_cli_str(raw).is_some(), "failed for {raw}");
         }
         assert_eq!(ReasoningEffort::from_cli_str("ultra"), None);
     }
 
+    #[cfg(feature = "tui")]
     #[test]
     fn effort_cache_clamps_invalid_levels_and_cycles_strictly_inside_allowed() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

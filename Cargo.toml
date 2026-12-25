@@ -1,27 +1,44 @@
+[workspace]
+members = [".", "crates/kiko-protocol"]
+
 [package]
 name = "kiko"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
-description = "Small, distro-aware Linux terminal assistant"
+description = "Small, distro-aware Linux terminal assistant with client-server architecture"
 license = "CC-BY-NC-ND-4.0"
 repository = "https://github.com/maxy618/kiko"
 readme = "README.md"
 keywords = ["cli", "ai", "linux", "tui", "assistant"]
 categories = ["command-line-utilities"]
 
+[features]
+default = ["tui"]
+tui = ["dep:ratatui", "dep:crossterm"]
+
+[lib]
+name = "kiko"
+path = "src/lib.rs"
+
 [[bin]]
 name = "kiko"
 path = "src/main.rs"
+required-features = ["tui"]
+
+[[bin]]
+name = "kiko-server"
+path = "src/bin/kiko_server.rs"
 
 [dependencies]
-tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time", "process", "sync", "net", "io-util"] }
+kiko-protocol = { path = "crates/kiko-protocol" }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time", "process", "sync", "net", "io-util", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 clap = { version = "4", features = ["derive"] }
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = { version = "0.29", optional = true }
+crossterm = { version = "0.28", optional = true }
 dirs = "6"
 anyhow = "1"
 urlencoding = "2"

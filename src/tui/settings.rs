@@ -859,27 +859,25 @@ async fn pick_submode_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult
             Ok(false)
         }
         AgentProfile::Coder => {
-            let opts = vec![
-                PollOption {
-                    label: "normal".to_string(),
-                    hint: Some(CoderSubMode::Normal.hint().to_string()),
-                },
-                PollOption {
-                    label: "persistent".to_string(),
-                    hint: Some(CoderSubMode::Persistent.hint().to_string()),
-                },
-            ];
-            let cur = usize::from(cfg.coder_mode == CoderSubMode::Persistent);
+            let opts: Vec<PollOption> = CoderSubMode::ALL
+                .iter()
+                .map(|m| PollOption {
+                    label: m.display_name().to_string(),
+                    hint: Some(m.hint().to_string()),
+                })
+                .collect();
+            let cur = CoderSubMode::ALL
+                .iter()
+                .position(|&m| m == cfg.coder_mode)
+                .unwrap_or(0);
             if let Some(PollAnswer::Selected(idx, _)) = ui
-                .ask_menu_backable("Coder sub-mode".to_string(), opts, cur)
+                .ask_menu_backable("Coder mode".to_string(), opts, cur)
                 .await?
             {
-                cfg.coder_mode = if idx == 1 {
-                    CoderSubMode::Persistent
-                } else {
-                    CoderSubMode::Normal
-                };
-                return Ok(true);
+                if let Some(&chosen) = CoderSubMode::ALL.get(idx) {
+                    cfg.coder_mode = chosen;
+                    return Ok(true);
+                }
             }
             Ok(false)
         }

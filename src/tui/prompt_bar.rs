@@ -442,17 +442,35 @@ pub enum WalkerMode {
 
 /// Calm, lifelike buddy state below the prompt bar.
 /// Roams across the full terminal width (even when stretched), pauses peacefully to watch the
+/// Restrained reaction triggered solely when the user switches a control button.
+#[derive(Debug, Clone)]
+pub struct MascotReaction {
+    pub quip: &'static str,
+    pub eyes: &'static str,
+    pub ticks_left: usize,
+}
+
 /// cursor, glance around, wink, chill, or do playful single/double micro-hops.
 #[derive(Debug, Clone)]
 pub struct WalkerState {
     pub x: isize,
     pub mode: WalkerMode,
     pub hopping: bool,
+    pub reaction: Option<MascotReaction>,
     pose_elapsed: usize,
     rng: u64,
 }
 
 impl WalkerState {
+    pub fn trigger_reaction(&mut self, quip: &'static str) {
+        self.reaction = Some(MascotReaction {
+            quip,
+            eyes: "▾_▾",
+            ticks_left: 20,
+        });
+        self.hopping = true;
+    }
+
     pub fn new(seed: u64, start_x: isize, total_cols: usize) -> Self {
         let max_x = (total_cols as isize - 10).max(1);
         let x = start_x.clamp(1, max_x);
@@ -464,6 +482,7 @@ impl WalkerState {
                 double_hop: false,
             },
             hopping: false,
+            reaction: None,
             pose_elapsed: 0,
             rng: seed | 1,
         };
@@ -570,6 +589,17 @@ impl WalkerState {
 
     pub fn step(&mut self, total_cols: usize, tick: usize) {
         self.clamp_to_width(total_cols);
+        if let Some(ref mut rx) = self.reaction {
+            if rx.ticks_left > 1 {
+                rx.ticks_left -= 1;
+                // Keep a tiny single-hop burst on the first 4 ticks only.
+                self.hopping = rx.ticks_left > 16;
+                return;
+            } else {
+                self.reaction = None;
+                self.hopping = false;
+            }
+        }
         match self.mode {
             WalkerMode::Stroll {
                 goal_x,
@@ -755,7 +785,7 @@ pub async fn read_inline_action(
 ) -> UiResult<PromptBarAction> {
     let mut profile = AgentProfile::Assistant;
     let mut depth = AssistantDepth::Auto;
-    let mut coder_mode = CoderSubMode::Normal;
+    let mut coder_mode = CoderSubMode::Build;
     let mut effort = ReasoningEffort::Default;
     read_inline_action_with_toggles(
         distro_tag,
@@ -1118,12 +1148,20 @@ async fn read_inline_action_with_toggles(
                         }
                         if key.code == KeyCode::Tab || key.code == KeyCode::BackTab {
                             *profile = profile.toggle();
+                            walker.trigger_reaction(profile.display_name());
                             persist_toggles(*profile, *depth, *coder_mode, *effort);
                         } else if is_ctrl(&key, 'g') || is_alt(&key, 'm') {
-                            match *profile {
-                                AgentProfile::Assistant => *depth = depth.next(),
-                                AgentProfile::Coder => *coder_mode = coder_mode.next(),
-                            }
+                            let quip = match *profile {
+                                AgentProfile::Assistant => {
+                                    *depth = depth.next();
+                                    depth.display_name()
+                                }
+                                AgentProfile::Coder => {
+                                    *coder_mode = coder_mode.next();
+                                    coder_mode.display_name()
+                                }
+                            };
+                            walker.trigger_reaction(quip);
                             persist_toggles(*profile, *depth, *coder_mode, *effort);
                         } else if is_ctrl(&key, 't') || is_alt(&key, 'e') {
                             if allowed_efforts.len() <= 1 {
@@ -1134,6 +1172,7 @@ async fn read_inline_action_with_toggles(
                                 ));
                             } else {
                                 *effort = cycle_effort_in(*effort, &allowed_efforts);
+                                walker.trigger_reaction(effort.display_name());
                                 persist_toggles(*profile, *depth, *coder_mode, *effort);
                             }
                         } else if is_voice_key {
@@ -1266,10 +1305,11 @@ fn draw_fullscreen_prompt(
     h: u16,
     tick: usize,
 ) {
-    let mut stdout = io::stdout();
-    let _ = write!(stdout, "\x1b[?2026h");
+    use std::fmt::Write as _;
+    let mut buf = String::with_capacity((w as usize) * (h as usize) + 2048);
+    let _ = write!(buf, "\x1b[?2026h\x1b[0m");
+
     if w < 34 || h < 9 {
-        let _ = execute!(stdout, Clear(ClearType::All));
         let l1: String = "terminal too small".chars().take(w as usize).collect();
         let l2_raw = format!("{w}x{h} · min 34x9");
         let l2: String = l2_raw.chars().take(w as usize).collect();
@@ -1277,56 +1317,78 @@ fn draw_fullscreen_prompt(
         let y2 = (y1 + 1).min(h.saturating_sub(1));
         let x1 = (w as usize).saturating_sub(l1.width()) / 2;
         let x2 = (w as usize).saturating_sub(l2.width()) / 2;
-        let _ = execute!(stdout, MoveTo(x1 as u16, y1));
-        let _ = write!(stdout, "\x1b[1;38;2;245;158;11m{l1}\x1b[0m");
-        if y2 != y1 {
-            let _ = execute!(stdout, MoveTo(x2 as u16, y2));
-            let _ = write!(stdout, "\x1b[38;2;148;163;184m{l2}\x1b[0m");
+        for row in 0..h {
+            let _ = write!(buf, "\x1b[{};1H\x1b[2K", row + 1);
+            if row == y1 {
+                let _ = write!(buf, "\x1b[{};{}H\x1b[1;38;2;245;158;11m{l1}\x1b[0m", row + 1, x1 + 1);
+            } else if row == y2 && y2 != y1 {
+                let _ = write!(buf, "\x1b[{};{}H\x1b[38;2;148;163;184m{l2}\x1b[0m", row + 1, x2 + 1);
+            }
         }
-        let _ = write!(stdout, "\x1b[?2026l");
+        let _ = write!(buf, "\x1b[?2026l");
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(buf.as_bytes());
         let _ = stdout.flush();
         return;
     }
 
-    let inner_w = (w as usize).saturating_sub(4);
-    let inner_x = 2u16;
+    let w_us = w as usize;
+    let inner_w = w_us.saturating_sub(4);
     let border_col = "\x1b[38;2;58;62;86m";
     let reset = "\x1b[0m";
 
-    // Layout rows computed upfront so header only shows inline mini-face when walker scene is hidden.
+    let mascot_prof = match (profile, coder_mode) {
+        (AgentProfile::Assistant, _) => crate::tui::mascot::MascotProfile::Assistant,
+        (AgentProfile::Coder, CoderSubMode::Build) => crate::tui::mascot::MascotProfile::CoderBuild,
+        (AgentProfile::Coder, CoderSubMode::Plan) => crate::tui::mascot::MascotProfile::CoderPlan,
+        (AgentProfile::Coder, CoderSubMode::Review) => crate::tui::mascot::MascotProfile::CoderReview,
+    };
+    let (body_rgb, eye_rgb, feet_rgb) = mascot_prof.rgb_tuple();
+    let cap_glyph = match mascot_prof {
+        crate::tui::mascot::MascotProfile::CoderBuild => "▪▄▄▄▄▄▪",
+        crate::tui::mascot::MascotProfile::CoderPlan => "┌▄▄▄▄▄┐",
+        crate::tui::mascot::MascotProfile::CoderReview => "◆▄▄▄▄▄◆",
+        _ => " ▄▄▄▄▄ ",
+    };
+
     let dock_rows: u16 = if inner_w >= 72 { 2 } else if inner_w >= 44 { 3 } else { 2 };
     let input_y = h.saturating_sub(2 + dock_rows + 1);
     let ground_y = input_y.saturating_sub(1);
     let sky_top_y = 2u16;
     let show_walker = show_mascot && ground_y >= sky_top_y + 4;
 
-    // Draw full-screen rounded outer frame border
-    let top_line = format!("{border_col}╭{}╮{reset}", "─".repeat((w as usize).saturating_sub(2)));
-    let bot_line = format!("{border_col}╰{}╯{reset}", "─".repeat((w as usize).saturating_sub(2)));
-    let _ = execute!(stdout, MoveTo(0, 0));
-    let _ = write!(stdout, "{top_line}");
-    for y in 1..h.saturating_sub(1) {
-        let _ = execute!(stdout, MoveTo(0, y));
-        let _ = write!(stdout, "{border_col}│{reset}{}{border_col}│{reset}", " ".repeat((w as usize).saturating_sub(2)));
-    }
-    let _ = execute!(stdout, MoveTo(0, h.saturating_sub(1)));
-    let _ = write!(stdout, "{bot_line}");
+    let push_framed_row = |buf: &mut String, y: u16, content: &str, content_cols: usize| {
+        let pad_r = inner_w.saturating_sub(content_cols);
+        let _ = write!(
+            buf,
+            "\x1b[{};1H{border_col}│{reset} {content}{} {border_col}│{reset}",
+            y + 1,
+            " ".repeat(pad_r)
+        );
+    };
 
-    // Header row inside frame (y = 1)
-    let prof_bg = if profile == AgentProfile::Coder { "56;189;248" } else { "167;139;250" };
+    // Row 0: top rounded border
+    let _ = write!(
+        buf,
+        "\x1b[1;1H{border_col}╭{}╮{reset}",
+        "─".repeat(w_us.saturating_sub(2))
+    );
+
+    // Row 1: header
     let sub_lbl = match profile {
         AgentProfile::Assistant => depth.display_name(),
         AgentProfile::Coder => coder_mode.display_name(),
     };
-    let sub_fg = match (profile, sub_lbl) {
-        (AgentProfile::Coder, "persistent") => "245;158;11",
-        (_, "deep") | (_, "auto") => "196;181;253",
-        (_, "fast") => "103;232;249",
+    let sub_fg = match (profile, coder_mode, depth) {
+        (AgentProfile::Coder, CoderSubMode::Build, _) => "125;211;252",
+        (AgentProfile::Coder, CoderSubMode::Plan, _) => "94;234;212",
+        (AgentProfile::Coder, CoderSubMode::Review, _) => "253;186;116",
+        (AgentProfile::Assistant, _, AssistantDepth::Fast) => "103;232;249",
+        (AgentProfile::Assistant, _, AssistantDepth::Deep | AssistantDepth::Auto) => "196;181;253",
         _ => "148;163;184",
     };
-    let _ = execute!(stdout, MoveTo(inner_x, 1));
     let mut header = format!(
-        "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko {reset} \x1b[1;38;2;15;23;42;48;2;56;189;248m {distro_tag} {reset} \x1b[1;38;2;15;23;42;48;2;{prof_bg}m {} {reset} \x1b[1;38;2;{sub_fg};48;2;34;37;54m {sub_lbl} {reset}",
+        "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko {reset} \x1b[1;38;2;15;23;42;48;2;56;189;248m {distro_tag} {reset} \x1b[1;38;2;15;23;42;48;2;{body_rgb}m {} {reset} \x1b[1;38;2;{sub_fg};48;2;34;37;54m {sub_lbl} {reset}",
         profile.display_name()
     );
     let mut used_h = 6 + 1 + distro_tag.width() + 2 + 1 + profile.display_name().len() + 2 + 1 + sub_lbl.len() + 2;
@@ -1340,7 +1402,7 @@ fn draw_fullscreen_prompt(
     if show_mascot && !show_walker {
         let face = if profile == AgentProfile::Coder { "▪•‿•▪" } else { "▐•‿•▌" };
         if used_h + 7 <= inner_w {
-            header.push_str(&format!(" \x1b[38;2;{prof_bg}m{face}{reset}"));
+            header.push_str(&format!(" \x1b[38;2;{body_rgb}m{face}{reset}"));
             used_h += 6;
         }
     }
@@ -1349,91 +1411,120 @@ fn draw_fullscreen_prompt(
     if inner_w > used_h + m_pill_w + 2 {
         let gap = inner_w - used_h - m_pill_w;
         header.push_str(&format!("{}\x1b[38;2;148;163;184;48;2;34;37;54m {m_short} {reset}", " ".repeat(gap)));
+        used_h = inner_w;
     }
-    let _ = write!(stdout, "{header}");
+    push_framed_row(&mut buf, 1, &header, used_h);
 
-    // Starry sky + roaming Kiko walker centered cleanly above ground
-    if show_walker {
-        for sy in sky_top_y..ground_y {
-            let _ = execute!(stdout, MoveTo(inner_x, sy));
-            let row_sky = format_sky_row(sy as usize, inner_w, tick, seed, None);
-            let _ = write!(stdout, "{row_sky}");
-        }
-        let max_pad = inner_w.saturating_sub(10);
-        let pad = (walker.x.max(0) as usize).min(max_pad);
-        let listening = matches!(voice_state, BarVoiceState::Recording { .. });
-        let (eyes, feet) = if listening {
-            ("◉‿◉", "▀▘ ▝▀")
+    // Prepare walker coordinates & optional restrained reaction bubble
+    let max_pad = inner_w.saturating_sub(10);
+    let pad = (walker.x.max(0) as usize).min(max_pad);
+    let listening = matches!(voice_state, BarVoiceState::Recording { .. });
+    let (eyes, feet) = if listening {
+        ("◉‿◉", "▀▘ ▝▀")
+    } else if let Some(ref rx) = walker.reaction {
+        (rx.eyes, if walker.hopping { "▘   ▝" } else { "▀▘ ▝▀" })
+    } else {
+        walker_expression(walker, (inner_w / 2).min(pad + 4), tick)
+    };
+    let hop_off: u16 = if !listening && walker.hopping && ground_y >= sky_top_y + 5 { 1 } else { 0 };
+    let base_y = ground_y.saturating_sub(3 + hop_off);
+    let quip_row: Option<(u16, usize, String, usize)> = if show_walker {
+        walker.reaction.as_ref().and_then(|rx| {
+            let qy = base_y.checked_sub(1)?;
+            if qy < sky_top_y {
+                return None;
+            }
+            let bubble = format!("‹ {} ›", rx.quip);
+            let bw = bubble.width();
+            let bx = pad.saturating_add(4usize.saturating_sub(bw / 2)).min(inner_w.saturating_sub(bw));
+            Some((qy, bx, bubble, bw))
+        })
+    } else {
+        None
+    };
+
+    // Sky rows painted ATOMICALLY with inline mascot & bubble (zero pre-clear, zero flicker!)
+    for sy in sky_top_y..ground_y {
+        let mut row_s = String::with_capacity(inner_w * 2);
+        let overlay: Option<(usize, usize, String)> = if show_walker {
+            if let Some((qy, bx, ref bubble, bw)) = quip_row {
+                if sy == qy {
+                    Some((bx, bw, format!("\x1b[38;2;{eye_rgb}m{bubble}{reset}")))
+                } else if sy == base_y {
+                    Some((pad, 8, format!(" \x1b[38;2;{body_rgb}m{cap_glyph}{reset}")))
+                } else if sy == base_y + 1 {
+                    Some((pad, 8, format!(" \x1b[38;2;{body_rgb}m▐\x1b[1;38;2;{eye_rgb};48;2;28;31;46m {eyes} {reset}\x1b[38;2;{body_rgb}m▌{reset}")))
+                } else if sy == base_y + 2 {
+                    Some((pad, 7, format!("  \x1b[38;2;{feet_rgb}m{feet}{reset}")))
+                } else if hop_off == 1 && sy == ground_y.saturating_sub(1) {
+                    Some((pad, 7, "  \x1b[38;2;58;64;92m·····{reset}".replace("{reset}", reset)))
+                } else {
+                    None
+                }
+            } else if sy == base_y {
+                Some((pad, 8, format!(" \x1b[38;2;{body_rgb}m{cap_glyph}{reset}")))
+            } else if sy == base_y + 1 {
+                Some((pad, 8, format!(" \x1b[38;2;{body_rgb}m▐\x1b[1;38;2;{eye_rgb};48;2;28;31;46m {eyes} {reset}\x1b[38;2;{body_rgb}m▌{reset}")))
+            } else if sy == base_y + 2 {
+                Some((pad, 7, format!("  \x1b[38;2;{feet_rgb}m{feet}{reset}")))
+            } else if hop_off == 1 && sy == ground_y.saturating_sub(1) {
+                Some((pad, 7, format!("  \x1b[38;2;58;64;92m·····{reset}")))
+            } else {
+                None
+            }
         } else {
-            walker_expression(walker, (inner_w / 2).min(pad + 4), tick)
+            None
         };
-        let body_rgb = if profile == AgentProfile::Coder && coder_mode == CoderSubMode::Persistent {
-            "245;158;11"
-        } else if profile == AgentProfile::Coder {
-            "56;189;248"
+
+        if let Some((ox, ow, sprite)) = overlay {
+            let left = format_sky_row(sy as usize, ox, tick, seed, None);
+            let left_pad = ox.saturating_sub(strip_ansi_width(&left));
+            let right_start = (ox + ow).min(inner_w);
+            let right_w = inner_w.saturating_sub(right_start);
+            let right = if right_w > 0 {
+                format_sky_row(sy as usize, right_w, tick, seed.wrapping_add(57), None)
+            } else {
+                String::new()
+            };
+            let right_pad = right_w.saturating_sub(strip_ansi_width(&right));
+            row_s.push_str(&left);
+            if left_pad > 0 {
+                row_s.push_str(&" ".repeat(left_pad));
+            }
+            row_s.push_str(&sprite);
+            row_s.push_str(&right);
+            if right_pad > 0 {
+                row_s.push_str(&" ".repeat(right_pad));
+            }
+            push_framed_row(&mut buf, sy, &row_s, ox + ow + right_w);
         } else {
-            "167;139;250"
-        };
-        let feet_rgb = if profile == AgentProfile::Coder { "52;211;153" } else { "129;140;248" };
-        let cap_glyph = if profile == AgentProfile::Coder { "▪▄▄▄▄▄▪" } else { " ▄▄▄▄▄ " };
-        let hop_off: u16 = if !listening && walker.hopping && ground_y >= sky_top_y + 5 { 1 } else { 0 };
-        let base_y = ground_y.saturating_sub(3 + hop_off);
-        let _ = execute!(stdout, MoveTo(inner_x + pad as u16, base_y));
-        let _ = write!(stdout, " \x1b[38;2;{body_rgb}m{cap_glyph}{reset}");
-        let _ = execute!(stdout, MoveTo(inner_x + pad as u16, base_y + 1));
-        let _ = write!(stdout, " \x1b[38;2;{body_rgb}m▐\x1b[1;38;2;{body_rgb};48;2;28;31;46m {eyes} {reset}\x1b[38;2;{body_rgb}m▌{reset}");
-        let _ = execute!(stdout, MoveTo(inner_x + pad as u16, base_y + 2));
-        let _ = write!(stdout, "  \x1b[38;2;{feet_rgb}m{feet}{reset}");
-        if hop_off == 1 {
-            let _ = execute!(stdout, MoveTo(inner_x + pad as u16, ground_y.saturating_sub(1)));
-            let _ = write!(stdout, "  \x1b[38;2;58;64;92m·····{reset}");
+            let sky = format_sky_row(sy as usize, inner_w, tick, seed, None);
+            let sw = strip_ansi_width(&sky);
+            push_framed_row(&mut buf, sy, &sky, sw);
         }
     }
 
-    // Live `/` workflow or `@` plugin hint strip on ground_y when typing a directive
+    // Live `/` workflow or `@` plugin hint strip on ground_y
     let directive_hints: Option<Vec<&'static str>> = if matches!(voice_state, BarVoiceState::Idle) {
         let raw = state.text();
         let trimmed = raw.trim_start();
         if trimmed.starts_with('/') && !trimmed.contains(' ') {
             const SLASH_CMDS: &[&str] = &[
-                "/teamwork",
-                "/deep_research",
-                "/goal",
-                "/sessions",
-                "/plugins",
-                "/settings",
-                "/model",
-                "/undo",
-                "/remember",
-                "/update",
+                "/teamwork", "/deep_research", "/goal", "/sessions", "/plugins",
+                "/settings", "/model", "/undo", "/remember", "/update",
             ];
             let q = trimmed.to_ascii_lowercase();
-            let hits: Vec<&'static str> = SLASH_CMDS
-                .iter()
-                .copied()
-                .filter(|c| c.starts_with(&q))
-                .collect();
+            let hits: Vec<&'static str> = SLASH_CMDS.iter().copied().filter(|c| c.starts_with(&q)).collect();
             if hits.is_empty() { None } else { Some(hits) }
         } else {
             let last_tok = raw.split_whitespace().last().unwrap_or("");
             if last_tok.starts_with('@') && !raw.ends_with(' ') {
                 const AT_PLUGINS: &[&str] = &[
-                    "@xlsx",
-                    "@docx",
-                    "@pptx",
-                    "@pdf",
-                    "@docs",
-                    "@playtest",
-                    "@reviewer",
-                    "@search",
-                    "@mcp",
+                    "@xlsx", "@docx", "@pptx", "@pdf", "@docs",
+                    "@playtest", "@reviewer", "@search", "@mcp",
                 ];
                 let q = last_tok.to_ascii_lowercase();
-                let hits: Vec<&'static str> = AT_PLUGINS
-                    .iter()
-                    .copied()
-                    .filter(|p| p.starts_with(&q))
-                    .collect();
+                let hits: Vec<&'static str> = AT_PLUGINS.iter().copied().filter(|p| p.starts_with(&q)).collect();
                 if hits.is_empty() { None } else { Some(hits) }
             } else {
                 None
@@ -1443,9 +1534,7 @@ fn draw_fullscreen_prompt(
         None
     };
 
-    // Moonlit ground line, or live `/` / `@` completion strip when typing a directive
     if ground_y > 1 && ground_y < input_y {
-        let _ = execute!(stdout, MoveTo(inner_x, ground_y));
         if let Some(hits) = directive_hints {
             let accent_rgb = if hits[0].starts_with('/') { "196;181;253" } else { "103;232;249" };
             let mut used = 0usize;
@@ -1465,7 +1554,7 @@ fn draw_fullscreen_prompt(
                 }
                 used += sep + h_item.len();
             }
-            let _ = write!(stdout, "{strip}");
+            push_framed_row(&mut buf, ground_y, &strip, used);
         } else {
             let mut g = String::with_capacity(inner_w * 2);
             for col in 0..inner_w {
@@ -1477,67 +1566,77 @@ fn draw_fullscreen_prompt(
                     g.push_str("\x1b[38;2;46;50;74m─\x1b[0m");
                 }
             }
-            let _ = write!(stdout, "{g}");
+            push_framed_row(&mut buf, ground_y, &g, inner_w);
         }
     }
 
-    // Input bar line inside frame
-    let _ = execute!(stdout, MoveTo(inner_x, input_y));
-    match voice_state {
+    // Input row
+    let (in_str, in_w) = match voice_state {
         BarVoiceState::Downloading { progress, .. } => {
             let (stage, dl, tot, pct) = progress.snapshot();
             let filled = (pct.min(100) as usize * 10) / 100;
             let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
-            let _ = write!(stdout, "\x1b[1;38;2;244;114;182m↓ {stage}{reset} \x1b[38;2;196;181;253m{bar}{reset} {pct}% ({:.1}/{:.1} MB)", dl as f64 / 1e6, tot as f64 / 1e6);
+            let s = format!("\x1b[1;38;2;244;114;182m↓ {stage}{reset} \x1b[38;2;196;181;253m{bar}{reset} {pct}% ({:.1}/{:.1} MB)", dl as f64 / 1e6, tot as f64 / 1e6);
+            let w_est = strip_ansi_width(&s);
+            (s, w_est)
         }
         BarVoiceState::Recording { recorder, started_at } => {
             let bars = recorder.equalizer_bars();
             let eq = render_waveform_ansi(&bars, tick);
             let secs = started_at.elapsed().as_secs();
-            let _ = write!(stdout, "\x1b[1;38;2;244;114;182m● {}:{:02}{reset} {eq} \x1b[38;2;148;163;184mlistening...{reset}", secs / 60, secs % 60);
+            let s = format!("\x1b[1;38;2;244;114;182m● {}:{:02}{reset} {eq} \x1b[38;2;148;163;184mlistening...{reset}", secs / 60, secs % 60);
+            let w_est = strip_ansi_width(&s);
+            (s, w_est)
         }
         BarVoiceState::Transcribing { .. } => {
-            let _ = write!(stdout, "\x1b[38;2;192;132;252mtranscribing...{reset}");
+            (format!("\x1b[38;2;192;132;252mtranscribing...{reset}"), 15)
         }
         BarVoiceState::Idle => {
             let placeholder = if profile == AgentProfile::Coder {
-                "ask, /goal <task>, /teamwork, or @playtest..."
+                "ask anything, /goal <task>, /teamwork, or @playtest..."
             } else {
                 "ask anything, /deep_research, or @xlsx..."
             };
             let p_avail = inner_w.saturating_sub(12);
             if let Some(n) = notice {
-                let _ = write!(stdout, "\x1b[1;38;2;{prof_bg}m»{reset} \x1b[38;2;245;158;11m{}{reset}", n.chars().take(p_avail).collect::<String>());
+                let ns: String = n.chars().take(p_avail).collect();
+                let nw = 2 + ns.width();
+                (format!("\x1b[1;38;2;{body_rgb}m»{reset} \x1b[38;2;245;158;11m{ns}{reset}"), nw)
             } else if state.is_empty() {
                 let cur = if (tick / 7) % 2 == 0 { "\x1b[38;2;192;132;252m▏\x1b[0m" } else { " " };
                 let ph: String = placeholder.chars().take(p_avail.saturating_sub(1)).collect();
-                let _ = write!(stdout, "\x1b[1;38;2;{prof_bg}m»{reset} {cur}\x1b[38;2;100;116;139m{ph}{reset}");
+                let pw = 3 + ph.width();
+                (format!("\x1b[1;38;2;{body_rgb}m»{reset} {cur}\x1b[38;2;100;116;139m{ph}{reset}"), pw)
             } else {
                 let segs = state.visible_segments(p_avail.max(4));
-                let _ = write!(stdout, "\x1b[1;38;2;{prof_bg}m»{reset} ");
+                let mut s = format!("\x1b[1;38;2;{body_rgb}m»{reset} ");
+                let mut uw = 2usize;
                 for seg in &segs.0 {
                     match seg {
-                        DisplaySegment::Text(s) => {
-                            let _ = write!(stdout, "\x1b[38;2;248;250;252m{s}{reset}");
+                        DisplaySegment::Text(t) => {
+                            uw += t.width();
+                            s.push_str(&format!("\x1b[38;2;248;250;252m{t}{reset}"));
                         }
                         DisplaySegment::PasteBadge(b) => {
-                            let _ = write!(stdout, "\x1b[38;2;103;232;249;48;2;24;54;66m{b}{reset}");
+                            uw += b.width();
+                            s.push_str(&format!("\x1b[38;2;103;232;249;48;2;24;54;66m{b}{reset}"));
                         }
                     }
                 }
-                let _ = write!(stdout, "\x1b[38;2;192;132;252m▏{reset}");
+                s.push_str(&format!("\x1b[38;2;{eye_rgb}m▏{reset}"));
+                (s, uw + 1)
             }
         }
-    }
+    };
+    push_framed_row(&mut buf, input_y, &in_str, in_w);
 
-    // Responsive controls dock (NO ctrl+f web toggle!)
+    // Controls dock rows
     let eff_lbl = if effort_supported { effort.display_name() } else { "n/a" };
     let y1 = input_y + 1;
     let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
     if inner_w >= 72 {
-        let col1_w = 20usize; // "ctrl+g " (7) + value (<=10) + 3 gutter
+        let col1_w = 20usize;
         let model_max = inner_w.saturating_sub(54).clamp(16, 30);
-        let m_lbl = short_model_label(model_tag, model_max);
         let voice_key_pad = format!("{voice_badge:<6}");
         let right1_w = voice_key_pad.width() + 1 + "voice".len();
         let right2_w = 6 + 1 + "settings".len();
@@ -1546,7 +1645,6 @@ fn draw_fullscreen_prompt(
         let ver_reserve = if show_ver { ver.len() + 2 } else { 0 };
         let col2_w = inner_w.saturating_sub(col1_w + right_col_w + ver_reserve + 2);
         let m_shown = short_model_label(model_tag, col2_w.saturating_sub(8).clamp(12, model_max));
-        let _ = m_lbl;
 
         let p_lbl = profile.display_name();
         let used1_c1 = 7 + p_lbl.len();
@@ -1560,47 +1658,80 @@ fn draw_fullscreen_prompt(
         };
         let gap1_r = right1_target.saturating_sub(left1_plain).max(2);
         let r1 = format!(
-            "\x1b[38;2;148;163;184mtab{reset}    \x1b[1;38;2;{prof_bg}m{p_lbl}{reset}{}\x1b[38;2;148;163;184mctrl+k{reset}  \x1b[38;2;226;232;240m{m_shown}{reset}{}\x1b[38;2;244;114;182m{voice_key_pad}{reset} \x1b[38;2;100;116;139mvoice{reset}",
+            "\x1b[38;2;148;163;184mtab{reset}    \x1b[1;38;2;{body_rgb}m{p_lbl}{reset}{}\x1b[38;2;148;163;184mctrl+k{reset}  \x1b[38;2;226;232;240m{m_shown}{reset}{}\x1b[38;2;244;114;182m{voice_key_pad}{reset} \x1b[38;2;100;116;139mvoice{reset}",
             " ".repeat(gap1_c1),
             " ".repeat(gap1_r),
         );
+        push_framed_row(&mut buf, y1, &r1, left1_plain + gap1_r + right1_w);
 
         let used2_c1 = 7 + sub_lbl.len();
         let gap2_c1 = col1_w.saturating_sub(used2_c1).max(2);
         let used2_c2 = 8 + eff_lbl.len();
         let left2_plain = used2_c1 + gap2_c1 + used2_c2;
         let gap2_r = right1_target.saturating_sub(left2_plain).max(2);
-        let r2 = format!(
+        let mut r2 = format!(
             "\x1b[38;2;148;163;184mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}{}\x1b[38;2;148;163;184mctrl+t{reset}  \x1b[38;2;196;181;253m{eff_lbl}{reset}{}\x1b[38;2;148;163;184mctrl+p{reset} \x1b[38;2;100;116;139msettings{reset}",
             " ".repeat(gap2_c1),
             " ".repeat(gap2_r),
         );
-
-        let _ = execute!(stdout, MoveTo(inner_x, y1));
-        let _ = write!(stdout, "{r1}");
-        let _ = execute!(stdout, MoveTo(inner_x, y1 + 1));
-        let _ = write!(stdout, "{r2}");
+        let mut r2_w = left2_plain + gap2_r + right2_w;
         if show_ver {
-            let ver_x = inner_x + inner_w.saturating_sub(ver.len()) as u16;
-            let _ = execute!(stdout, MoveTo(ver_x, y1 + 1));
-            let _ = write!(stdout, "\x1b[38;2;71;85;105m{ver}{reset}");
+            let vgap = inner_w.saturating_sub(r2_w + ver.len());
+            r2.push_str(&format!("{}\x1b[38;2;71;85;105m{ver}{reset}", " ".repeat(vgap)));
+            r2_w = inner_w;
         }
+        push_framed_row(&mut buf, y1 + 1, &r2, r2_w);
     } else if inner_w >= 44 {
-        let _ = execute!(stdout, MoveTo(inner_x, y1));
-        let _ = write!(stdout, "\x1b[38;2;148;163;184mtab{reset} \x1b[1;38;2;{prof_bg}m{}{reset}  \x1b[38;2;148;163;184mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}", profile.display_name());
-        let _ = execute!(stdout, MoveTo(inner_x, y1 + 1));
-        let _ = write!(stdout, "\x1b[38;2;148;163;184mctrl+k{reset} model  \x1b[38;2;148;163;184mctrl+t{reset} {eff_lbl}");
-        let _ = execute!(stdout, MoveTo(inner_x, y1 + 2));
-        let _ = write!(stdout, "\x1b[38;2;244;114;182m{voice_badge}{reset} voice  \x1b[38;2;148;163;184mctrl+p{reset} settings  \x1b[38;2;71;85;105m{ver}{reset}");
+        let r1 = format!("\x1b[38;2;148;163;184mtab{reset} \x1b[1;38;2;{body_rgb}m{}{reset}  \x1b[38;2;148;163;184mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}", profile.display_name());
+        let r2 = format!("\x1b[38;2;148;163;184mctrl+k{reset} model  \x1b[38;2;148;163;184mctrl+t{reset} {eff_lbl}");
+        let r3 = format!("\x1b[38;2;244;114;182m{voice_badge}{reset} voice  \x1b[38;2;148;163;184mctrl+p{reset} settings  \x1b[38;2;71;85;105m{ver}{reset}");
+        push_framed_row(&mut buf, y1, &r1, strip_ansi_width(&r1));
+        push_framed_row(&mut buf, y1 + 1, &r2, strip_ansi_width(&r2));
+        push_framed_row(&mut buf, y1 + 2, &r3, strip_ansi_width(&r3));
     } else {
-        let _ = execute!(stdout, MoveTo(inner_x, y1));
-        let _ = write!(stdout, "\x1b[38;2;148;163;184mtab{reset} {} \x1b[38;2;148;163;184m^g{reset} {sub_lbl}", profile.display_name());
-        let _ = execute!(stdout, MoveTo(inner_x, y1 + 1));
-        let _ = write!(stdout, "\x1b[38;2;148;163;184m^k{reset} mdl \x1b[38;2;148;163;184m^p{reset} cfg \x1b[38;2;71;85;105m{ver}{reset}");
+        let r1 = format!("\x1b[38;2;148;163;184mtab{reset} {} \x1b[38;2;148;163;184m^g{reset} {sub_lbl}", profile.display_name());
+        let r2 = format!("\x1b[38;2;148;163;184m^k{reset} mdl \x1b[38;2;148;163;184m^p{reset} cfg \x1b[38;2;71;85;105m{ver}{reset}");
+        push_framed_row(&mut buf, y1, &r1, strip_ansi_width(&r1));
+        push_framed_row(&mut buf, y1 + 1, &r2, strip_ansi_width(&r2));
     }
 
-    let _ = write!(stdout, "\x1b[?2026l");
+    // Padding row between dock and bottom border (if any)
+    for py in (y1 + dock_rows)..h.saturating_sub(1) {
+        push_framed_row(&mut buf, py, "", 0);
+    }
+
+    // Bottom rounded border
+    let _ = write!(
+        buf,
+        "\x1b[{};1H{border_col}╰{}╯{reset}\x1b[?2026l",
+        h,
+        "─".repeat(w_us.saturating_sub(2))
+    );
+
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(buf.as_bytes());
     let _ = stdout.flush();
+}
+
+fn strip_ansi_width(s: &str) -> usize {
+    let mut w = 0usize;
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if let Some(next) = chars.next() {
+                if next == '[' {
+                    for c2 in chars.by_ref() {
+                        if ('@'..='~').contains(&c2) {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            w += ch.width().unwrap_or(1);
+        }
+    }
+    w
 }
 
 #[allow(dead_code)]
@@ -2316,6 +2447,7 @@ mod tests {
                 double_hop: false,
             },
             hopping: true,
+            reaction: None,
             pose_elapsed: 5,
             rng: 1,
         };
@@ -2329,6 +2461,7 @@ mod tests {
                 double_hop: false,
             },
             hopping: false,
+            reaction: None,
             pose_elapsed: 8,
             rng: 1,
         };
@@ -2342,6 +2475,7 @@ mod tests {
                 walked_steps: 0,
             },
             hopping: false,
+            reaction: None,
             pose_elapsed: 0,
             rng: 1,
         };

@@ -1,4 +1,4 @@
-use super::guard::{GuardDecision, ImpactLevel, PolicyGuard};
+use super::guard::{GuardDecision, PolicyGuard};
 use super::prompt::{build_system_prompt_v2, build_tools_v2};
 use super::trim::{self, OutputStore};
 use crate::browser_test::BrowserSession;
@@ -14,11 +14,12 @@ use crate::search::{format_results_for_llm, WebSearcher};
 use crate::session::{SavedSession, SessionStore};
 use crate::swarm::SwarmRuntime;
 use crate::sysprobe::SystemProfile;
-use crate::tui::mascot::MascotMood;
-use crate::tui::{
-    compact_fallback_title, ConfirmAction, ExitLogData, KikoUi, PollAnswer, PollOption,
-    PollQuestion, StepKind, StepStatus, TodoItem, TodoStatus, UiError,
+use crate::agent::format::compact_fallback_title;
+use crate::agent::sink::{
+    ConfirmAction, ExitLogData, MascotMood, PollAnswer, PollOption, PollQuestion, SessionSink,
+    SinkError as UiError, StepKind, StepStatus, TodoItem, TodoStatus,
 };
+use crate::sandbox::SandboxEnforcer;
 use crate::undo;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -62,7 +63,7 @@ impl BackgroundResearchPool {
         !self.jobs.is_empty()
     }
 
-    fn spawn(
+    fn spawn<S: SessionSink>(
         &mut self,
         searcher: &WebSearcher,
         topic: String,
@@ -71,7 +72,7 @@ impl BackgroundResearchPool {
         scope: ResearchScope,
         cwd: Option<String>,
         label: String,
-        ui: &mut KikoUi,
+        ui: &mut S,
         is_bg: bool,
     ) -> String {
         self.next_id += 1;
@@ -91,9 +92,7 @@ impl BackgroundResearchPool {
             label.clone(),
             Some(format!("deep:\"{topic}\"")),
         );
-        if let Some(step) = ui.steps.get_mut(step_idx) {
-            step.detail = Some(init_pill);
-        }
+        ui.set_step_detail(step_idx, init_pill);
 
         let handle = tokio::spawn(async move {
             crate::research::run_deep_research_scoped(
@@ -124,7 +123,7 @@ impl BackgroundResearchPool {
         id
     }
 
-    fn sync_live_stages(&self, ui: &mut KikoUi, prefix_bg: bool) {
+    fn sync_live_stages<S: SessionSink>(&self, ui: &mut S, prefix_bg: bool) {
         let mut dirty = false;
         for job in &self.jobs {
             let txt = job
@@ -137,21 +136,17 @@ impl BackgroundResearchPool {
             } else {
                 txt
             };
-            if let Some(step) = ui.steps.get_mut(job.step_idx) {
-                if step.detail.as_deref() != Some(pill.as_str()) {
-                    step.detail = Some(pill);
-                    dirty = true;
-                }
-            }
+            ui.set_step_detail(job.step_idx, pill);
+            dirty = true;
         }
         if dirty {
             let _ = ui.render();
         }
     }
 
-    async fn drain_finished(
+    async fn drain_finished<S: SessionSink>(
         &mut self,
-        ui: &mut KikoUi,
+        ui: &mut S,
         output_store: &mut OutputStore,
         session_log: &mut SessionLog,
     ) -> Vec<String> {
@@ -203,11 +198,11 @@ impl BackgroundResearchPool {
         completed
     }
 
-    async fn wait_for(
+    async fn wait_for<S: SessionSink>(
         &mut self,
         target_id: Option<&str>,
         prefix_bg: bool,
-        ui: &mut KikoUi,
+        ui: &mut S,
         output_store: &mut OutputStore,
         session_log: &mut SessionLog,
     ) -> std::result::Result<String, UiError> {
@@ -239,9 +234,7 @@ impl BackgroundResearchPool {
                 } else {
                     txt
                 };
-                if let Some(step) = ui_mut.steps.get_mut(job.step_idx) {
-                    step.detail = Some(pill);
-                }
+                ui_mut.set_step_detail(job.step_idx, pill);
             }
             match target_owned.as_deref() {
                 Some(tid) => jobs_ref
@@ -264,7 +257,7 @@ impl BackgroundResearchPool {
 }
 
 #[derive(Default)]
-pub(crate) struct SudoSession {
+pub struct SudoSession {
     keepalive: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -295,7 +288,7 @@ impl SudoSession {
         }));
     }
 
-    pub(crate) async fn ensure_authenticated(&mut self, ui: &mut KikoUi) -> std::result::Result<bool, UiError> {
+    pub async fn ensure_authenticated<S: SessionSink>(&mut self, ui: &mut S) -> std::result::Result<bool, UiError> {
         let already = Command::new("sudo")
             .args(["-n", "true"])
             .stdin(Stdio::null())
@@ -381,11 +374,13 @@ struct SessionRuntime {
     browser: Option<BrowserSession>,
     session_id: String,
     cwd: String,
+    sandbox: SandboxEnforcer,
     edits_since_verify: bool,
     verify_nudged: bool,
     agent_profile: AgentProfile,
     depth: AssistantDepth,
     coder_mode: CoderSubMode,
+    persistent_goal: bool,
     search_enabled: bool,
     force_search: bool,
     activate_deep_research: bool,
@@ -446,6 +441,7 @@ impl SessionRuntime {
     fn current_tools(&self) -> Vec<ToolDef> {
         build_tools_v2(
             self.agent_profile,
+            self.coder_mode,
             self.search_enabled,
             &self.active_plugins,
             &self.mcp_tools,
@@ -454,24 +450,82 @@ impl SessionRuntime {
     }
 }
 
+#[cfg(feature = "tui")]
 pub async fn run_agent(
     prompt: String,
-    mut config: Config,
+    config: Config,
     profile: SystemProfile,
     anchor_origin_y: Option<u16>,
     piped_stdin: Option<String>,
     resumed: Option<SavedSession>,
 ) -> Result<()> {
+    let ui = crate::tui::KikoUi::new_anchored(
+        profile.short_distro(),
+        config.model.clone(),
+        config.ui.show_mascot,
+        anchor_origin_y,
+        None,
+    )
+    .map_err(|e| anyhow!(e))?;
+    let mut sink = crate::tui::local_sink::LocalTuiSink::new(ui);
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| ".".to_string());
+    match run_agent_on_sink(
+        &mut sink,
+        prompt,
+        config,
+        profile,
+        piped_stdin,
+        resumed,
+        Some(cwd),
+        SandboxEnforcer::default(),
+        false,
+    )
+    .await
+    {
+        Ok(cancelled) => {
+            if cancelled {
+                std::process::exit(130);
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Core UI-agnostic agent session runner shared by the headless `kiko-server`
+/// daemon (`SessionEventSink`) and local `--local` TUI mode (`LocalTuiSink`).
+/// Returns `Ok(true)` if cancelled by user, `Ok(false)` on clean finish.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agent_on_sink<S: SessionSink>(
+    ui: &mut S,
+    prompt: String,
+    mut config: Config,
+    profile: SystemProfile,
+    piped_stdin: Option<String>,
+    resumed: Option<SavedSession>,
+    cwd_override: Option<String>,
+    sandbox: SandboxEnforcer,
+    return_on_cancel: bool,
+) -> Result<bool> {
+    let raw_cwd = cwd_override.unwrap_or_else(|| {
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| ".".to_string())
+    });
+    let cwd = sandbox
+        .effective_cwd(Path::new(&raw_cwd))
+        .to_string_lossy()
+        .to_string();
     let registry = PluginRegistry::new();
     let directives = registry.parse_directives(&prompt);
     let cleaned_prompt = directives.cleaned_prompt.clone();
 
-    if directives.activate_persistent_goal {
+    let persistent_goal = directives.activate_persistent_goal;
+    if persistent_goal {
         config.profile = AgentProfile::Coder;
-        config.coder_mode = CoderSubMode::Persistent;
+        config.coder_mode = CoderSubMode::Build;
     }
 
     let mut saved_session = resumed.unwrap_or_else(|| {
@@ -491,12 +545,17 @@ pub async fn run_agent(
     let searcher = WebSearcher::new(config.search.clone());
     let mut memory_store = MemoryStore::load();
     let mut output_store = OutputStore::new();
-    let recall_block = memory_store.to_recall_block(&cleaned_prompt, Some(&cwd));
+    let is_resumed_session = !saved_session.messages.is_empty();
+    let recall_block = if is_resumed_session {
+        None
+    } else {
+        memory_store.to_recall_block(&cleaned_prompt, Some(&cwd))
+    };
     let _ = memory_store.auto_extract_from_turn(&cleaned_prompt, &cwd);
     let _ = memory_store.save();
 
     let plugin_catalog = registry.compact_catalog_for_profile(config.profile);
-    let system_prompt = build_system_prompt_v2(
+    let mut system_prompt = build_system_prompt_v2(
         &profile,
         config.profile,
         config.assistant_depth,
@@ -504,6 +563,17 @@ pub async fn run_agent(
         config.search.enabled,
         &plugin_catalog,
     );
+    if persistent_goal {
+        system_prompt.push_str(
+            "\n\n## Autonomous Goal Active (/goal)\n\
+             Work persistently until the objective is complete and verified from multiple angles:\n\
+             1. Plan concrete milestones with `update_todo`.\n\
+             2. Read relevant code and docs (`web_search` / Context7) before editing.\n\
+             3. Run builds, tests, linters, and runtime checks after edits.\n\
+             4. Load `@reviewer` (`review_work`) for non-trivial changes or `@playtest` for web UIs.\n\
+             5. Fix every defect found and re-verify. Never use dummy `sleep` loops."
+        );
+    }
 
     let mut rt = SessionRuntime {
         registry,
@@ -515,11 +585,13 @@ pub async fn run_agent(
         browser: None,
         session_id: saved_session.id.clone(),
         cwd: cwd.clone(),
+        sandbox,
         edits_since_verify: false,
         verify_nudged: false,
         agent_profile: config.profile,
         depth: config.assistant_depth,
         coder_mode: config.coder_mode,
+        persistent_goal,
         search_enabled: config.search.enabled,
         force_search: directives.force_search,
         activate_deep_research: directives.activate_deep_research,
@@ -572,7 +644,23 @@ pub async fn run_agent(
     }
 
     let mut messages = saved_session.messages.clone();
+    // Avoid stacking consecutive user messages when resuming an interrupted session.
+    if messages.last().is_some_and(|m| m.role == crate::llm::Role::User) {
+        messages.push(Message::assistant("[previous turn interrupted by user]".to_string(), Vec::new()));
+    }
     messages.push(Message::user(initial_user_msg));
+    let mut chat_turns = saved_session.effective_turns();
+    if !cleaned_prompt.trim().is_empty() {
+        chat_turns.push(kiko_protocol::ChatTurnDto {
+            user_text: cleaned_prompt.clone(),
+            assistant_summary: None,
+            worked_secs: 0,
+            steps_count: 0,
+            interrupted: false,
+        });
+    }
+    saved_session.interrupted = false;
+    saved_session.turns = chat_turns.clone();
     let mut session_log = SessionLog::start(&profile.short_distro(), &config.model, &cleaned_prompt);
     let mut session_title = saved_session.title.clone();
     let mut title_set_by_llm = !session_title.is_empty();
@@ -582,14 +670,7 @@ pub async fn run_agent(
     let mut last_summary = saved_session.summary.clone();
     let mut last_is_error;
 
-    let mut ui = KikoUi::new_anchored(
-        profile.short_distro(),
-        config.model.clone(),
-        config.ui.show_mascot,
-        anchor_origin_y,
-        None,
-    )
-    .map_err(|e| anyhow!(e))?;
+    ui.set_chat_history(chat_turns.clone(), false);
     ui.set_title_pending(!title_set_by_llm);
     if title_set_by_llm {
         ui.set_session_title(session_title.clone());
@@ -613,8 +694,10 @@ pub async fn run_agent(
     }
 
     loop {
+        let turn_started = std::time::Instant::now();
+        let steps_before = ui.done_step_count();
         let outcome = run_loop(
-            &mut ui,
+            ui,
             &llm,
             &searcher,
             &config,
@@ -633,6 +716,8 @@ pub async fn run_agent(
         )
         .await;
 
+        let worked_secs = turn_started.elapsed().as_secs();
+        let turn_steps = ui.done_step_count().saturating_sub(steps_before);
         saved_session.title = session_title.clone();
         saved_session.messages = messages.clone();
         saved_session.changes = all_changes.clone();
@@ -647,11 +732,24 @@ pub async fn run_agent(
                         all_changes.push(c.clone());
                     }
                 }
+                if !final_msg.summary.trim().is_empty() {
+                    messages.push(Message::assistant(final_msg.summary.clone(), Vec::new()));
+                }
                 last_summary = final_msg.summary.clone();
                 last_is_error = final_msg.is_error;
+                if let Some(last_turn) = chat_turns.last_mut() {
+                    last_turn.assistant_summary = Some(last_summary.clone());
+                    last_turn.worked_secs = worked_secs;
+                    last_turn.steps_count = turn_steps;
+                    last_turn.interrupted = false;
+                }
+                saved_session.messages = messages.clone();
+                saved_session.turns = chat_turns.clone();
+                saved_session.interrupted = false;
                 saved_session.summary = last_summary.clone();
                 saved_session.changes = all_changes.clone();
                 let _ = SessionStore::save(&saved_session);
+                ui.set_chat_history(chat_turns.clone(), false);
                 if !last_is_error {
                     memory_store.record_episode(&session_title, &last_summary, &cwd, &all_changes);
                     let _ = memory_store.save();
@@ -689,7 +787,20 @@ pub async fn run_agent(
                         let _ = memory_store.auto_extract_from_turn(&clean_f, &cwd);
                         let _ = memory_store.save();
                         active_prompt = clean_f.clone();
+                        if messages.last().is_some_and(|m| m.role == crate::llm::Role::User) {
+                            messages.push(Message::assistant("[previous turn interrupted by user]".to_string(), Vec::new()));
+                        }
                         messages.push(Message::user(f_msg));
+                        chat_turns.push(kiko_protocol::ChatTurnDto {
+                            user_text: clean_f.clone(),
+                            assistant_summary: None,
+                            worked_secs: 0,
+                            steps_count: 0,
+                            interrupted: false,
+                        });
+                        saved_session.turns = chat_turns.clone();
+                        saved_session.interrupted = false;
+                        ui.set_chat_history(chat_turns.clone(), false);
                         guard.begin_followup(clean_f);
                         ui.set_todos(None, Vec::new());
                     }
@@ -706,7 +817,7 @@ pub async fn run_agent(
                             cancelled: false,
                             done_steps,
                         });
-                        return Ok(());
+                        return Ok(false);
                     }
                     Err(UiError::Io(msg)) => {
                         ui.cancel_and_restore();
@@ -715,7 +826,17 @@ pub async fn run_agent(
                 }
             }
             Err(UiError::Cancelled) => {
+                if let Some(last_turn) = chat_turns.last_mut() {
+                    if last_turn.assistant_summary.is_none() {
+                        last_turn.interrupted = true;
+                        last_turn.worked_secs = worked_secs;
+                        last_turn.steps_count = turn_steps;
+                    }
+                }
+                saved_session.turns = chat_turns.clone();
+                saved_session.interrupted = true;
                 let _ = SessionStore::save(&saved_session);
+                ui.set_chat_history(chat_turns.clone(), true);
                 session_log.log_event("status", "cancelled by user");
                 let done_steps = ui.done_step_count();
                 let display_title = if session_title.is_empty() {
@@ -734,6 +855,9 @@ pub async fn run_agent(
                     cancelled: true,
                     done_steps,
                 });
+                if return_on_cancel {
+                    return Ok(true);
+                }
                 std::process::exit(130);
             }
             Err(UiError::Io(msg)) => {
@@ -817,8 +941,8 @@ enum BatchOutcome {
 /// Runs multiple read-only inspections/searches/fetches concurrently while keeping the TUI
 /// lively at ~13 FPS and updating each individual row the instant it completes.
 #[allow(clippy::too_many_arguments)]
-async fn execute_parallel_readonly_batch(
-    ui: &mut KikoUi,
+async fn execute_parallel_readonly_batch<S: SessionSink>(
+    ui: &mut S,
     searcher: &WebSearcher,
     guard: &mut PolicyGuard,
     output_store: &mut OutputStore,
@@ -1034,8 +1158,8 @@ async fn execute_parallel_readonly_batch(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_loop(
-    ui: &mut KikoUi,
+async fn run_loop<S: SessionSink>(
+    ui: &mut S,
     llm: &LlmClient,
     searcher: &WebSearcher,
     config: &Config,
@@ -1055,9 +1179,10 @@ async fn run_loop(
     let mut next_llm_mood = MascotMood::Thinking;
     let mut last_fail_sig: Option<String> = None;
     let mut consecutive_same_fail = 0usize;
+    let mut empty_reply_retried = false;
     let mut bg_research = BackgroundResearchPool::default();
 
-    let is_deep = rt.depth == AssistantDepth::Deep || rt.coder_mode == CoderSubMode::Persistent;
+    let is_deep = rt.depth == AssistantDepth::Deep || rt.persistent_goal;
     let deep_max_tokens = if is_deep || rt.agent_profile == AgentProfile::Coder {
         Some(4096)
     } else {
@@ -1112,13 +1237,11 @@ async fn run_loop(
             .await?;
         next_llm_mood = MascotMood::Thinking;
 
-        let last_idx = ui.steps.len().saturating_sub(1);
+        let last_idx = ui.step_count().saturating_sub(1);
         let resp = match resp {
             Ok(r) => {
                 // Remove transient spinner placeholder; record concise reasoning in trace instead.
-                if ui.steps.get(last_idx).map(|s| s.label.as_str()) == Some(wait_label) {
-                    ui.steps.pop();
-                }
+                ui.pop_step_if_label(wait_label);
                 r
             }
             Err(err) => {
@@ -1162,10 +1285,18 @@ async fn run_loop(
                 }
             });
         if let Some(raw) = thought {
-            let one_line = first_sentence(raw, 120);
+            let trimmed_raw = raw.trim();
+            let one_line = first_sentence(trimmed_raw, 120);
             if !one_line.is_empty() {
                 session_log.log_event("think", &one_line);
-                ui.push_trace(StepKind::Think, StepStatus::Done, one_line, None);
+                let full: String = trimmed_raw.chars().take(16_000).collect();
+                ui.push_trace_with_output(
+                    StepKind::Think,
+                    StepStatus::Done,
+                    one_line,
+                    None,
+                    if full.is_empty() { None } else { Some(full) },
+                );
             }
         }
 
@@ -1185,7 +1316,15 @@ async fn run_loop(
                 apply_llm_title(&fb, ui, session_log, session_title, title_set_by_llm);
             }
             let text = if clean_text.trim().is_empty() {
-                "Done.".to_string()
+                if !empty_reply_retried {
+                    empty_reply_retried = true;
+                    messages.push(Message::user(
+                        "You returned an empty response. Answer the user's latest question directly using the conversation history and tool outputs gathered so far."
+                            .to_string(),
+                    ));
+                    continue 'step;
+                }
+                "No response returned by the model. Press Ctrl+R to retry.".to_string()
             } else {
                 clean_text.trim().to_string()
             };
@@ -1511,7 +1650,7 @@ async fn run_loop(
                             run_readonly_shell(&cmd),
                         )
                         .await?;
-                    let idx = ui.steps.len().saturating_sub(1);
+                    let idx = ui.step_count().saturating_sub(1);
                     let detail = summarize_check_pill(&out);
                     ui.update_step_with_output(
                         idx,
@@ -1546,7 +1685,7 @@ async fn run_loop(
                             searcher.search_recursive(&query, Some(scope)),
                         )
                         .await?;
-                    let idx = ui.steps.len().saturating_sub(1);
+                    let idx = ui.step_count().saturating_sub(1);
                     match res {
                         Ok((compact, full, count)) => {
                             let handle = output_store.store(&format!("search:{query}"), full.clone());
@@ -1669,7 +1808,7 @@ async fn run_loop(
                             searcher.fetch_url(&url),
                         )
                         .await?;
-                    let idx = ui.steps.len().saturating_sub(1);
+                    let idx = ui.step_count().saturating_sub(1);
                     match res {
                         Ok(text) => {
                             ui.update_step_with_output(
@@ -2009,7 +2148,7 @@ async fn run_loop(
                                     coder_tools::run_code_exec("bash", &cmd, &rt.cwd, 90),
                                 )
                                 .await?;
-                            ui.steps.pop();
+                            ui.pop_last_step();
                             match res {
                                 Ok((out, code)) => {
                                     let lower_c = cmd.to_lowercase();
@@ -2078,7 +2217,7 @@ async fn run_loop(
                             {
                                 ConfirmAction::Run(approved_cmd) => {
                                     if needs_interactive_tty(&approved_cmd, requires_sudo) {
-                                        let code = ui.run_native_command(&approved_cmd)?;
+                                        let code = ui.run_native_command(&approved_cmd).await?;
                                         session_log.record_command(&approved_cmd, code);
                                         let status = if code == 0 {
                                             last_fail_sig = None;
@@ -2144,7 +2283,7 @@ async fn run_loop(
                                             )
                                             .await?;
                                         session_log.record_command(&approved_cmd, code);
-                                        let idx = ui.steps.len().saturating_sub(1);
+                                        let idx = ui.step_count().saturating_sub(1);
                                         let status = if code == 0 {
                                             last_fail_sig = None;
                                             consecutive_same_fail = 0;
@@ -2254,7 +2393,7 @@ async fn run_loop(
                         }
                         continue 'step;
                     }
-                    if rt.coder_mode == CoderSubMode::Persistent && rt.edits_since_verify && !rt.verify_nudged {
+                    if rt.persistent_goal && rt.edits_since_verify && !rt.verify_nudged {
                         rt.verify_nudged = true;
                         messages.push(Message::tool_result(
                             call.id,
@@ -2336,7 +2475,12 @@ async fn run_loop(
                     let s = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
                     let e = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
                     let lbl = str_arg_or(args, "label", &format!("reading {p}"));
-                    match coder_tools::read_file_lines(&rt.cwd, &p, s, e) {
+                    let sb_res = rt.sandbox.resolve_path(Path::new(&rt.cwd), &p, false);
+                    let read_res = match sb_res {
+                        Ok(safe_p) => coder_tools::read_file_lines(&rt.cwd, &safe_p.to_string_lossy(), s, e),
+                        Err(e) => Err(e),
+                    };
+                    match read_res {
                         Ok((content, total)) => {
                             let handle = output_store.store(&format!("file:{p}"), content.clone());
                             let shown = if content.chars().count() > 5000 {
@@ -2355,7 +2499,12 @@ async fn run_loop(
                     let p = str_arg(args, "path");
                     let content = str_arg(args, "content");
                     let lbl = str_arg_or(args, "label", &format!("writing {p}"));
-                    match coder_tools::write_file_atomic(&rt.cwd, &p, &content, &lbl) {
+                    let sb_res = rt.sandbox.resolve_path(Path::new(&rt.cwd), &p, true);
+                    let write_res = match sb_res {
+                        Ok(safe_p) => coder_tools::write_file_atomic(&rt.cwd, &safe_p.to_string_lossy(), &content, &lbl),
+                        Err(e) => Err(e),
+                    };
+                    match write_res {
                         Ok((msg, add, rem)) => {
                             rt.edits_since_verify = true;
                             all_changes.push(format!("wrote {p}"));
@@ -2428,6 +2577,10 @@ async fn run_loop(
                     let script = str_arg(args, "script");
                     let tout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(45);
                     let lbl = str_arg_or(args, "label", &format!("code_exec ({lang})"));
+                    if let Err(sb_err) = rt.sandbox.check_shell(&script) {
+                        messages.push(Message::tool_result(call.id, call.name, format!("Error: {sb_err}")));
+                        continue;
+                    }
                     let res = ui
                         .run_with_spinner(
                             MascotMood::Working,
@@ -2437,7 +2590,7 @@ async fn run_loop(
                             coder_tools::run_code_exec(&lang, &script, &rt.cwd, tout),
                         )
                         .await?;
-                    let idx = ui.steps.len().saturating_sub(1);
+                    let idx = ui.step_count().saturating_sub(1);
                     match res {
                         Ok((out, code)) => {
                             let trimmed = trim::trim_and_store_shell(output_store, &lbl, &out, user_prompt, 3200);
@@ -2562,7 +2715,7 @@ async fn run_loop(
                             run_readonly_subagent(config.clone(), rt.cwd.clone(), prompt_txt),
                         )
                         .await?;
-                    let idx = ui.steps.len().saturating_sub(1);
+                    let idx = ui.step_count().saturating_sub(1);
                     if is_review {
                         rt.edits_since_verify = false;
                     }
@@ -2689,408 +2842,6 @@ async fn run_readonly_subagent(cfg: Config, cwd: String, task: String) -> String
 }
 
 /// Offline showcase supporting simple mode (no todo) and complex mode (planning -> 5-step sliding todo).
-pub async fn run_demo(
-    profile: SystemProfile,
-    show_mascot: bool,
-    interactive_prompt: bool,
-    showcase: bool,
-    complex: bool,
-) -> Result<()> {
-    let default_query = if complex {
-        "disable cpu turbo boost"
-    } else {
-        "install telegram"
-    };
-
-    let (anchor_origin_y, demo_prompt) = if interactive_prompt {
-        match crate::tui::prompt_bar::read_inline_query(
-            &profile.short_distro(),
-            "demo",
-            Some(default_query),
-            show_mascot,
-        )
-        .await
-        {
-            Ok(res) => (Some(res.origin_y), res.query),
-            Err(UiError::Cancelled) => std::process::exit(130),
-            Err(UiError::Io(e)) => return Err(anyhow!(e)),
-        }
-    } else {
-        (None, default_query.to_string())
-    };
-
-    let mut ui = KikoUi::new_anchored(
-        profile.short_distro(),
-        "demo".to_string(),
-        show_mascot,
-        anchor_origin_y,
-        if showcase || complex {
-            None
-        } else {
-            Some(demo_prompt.clone())
-        },
-    )
-    .map_err(|e| anyhow!(e))?;
-    if showcase || complex {
-        ui.set_title_pending(true);
-    }
-
-    let flow: std::result::Result<FinalSummary, UiError> = if complex {
-        async {
-            // Phase 1: visible `planning...` state + scrambling title before checklist appears
-            let _ = ui
-                .run_with_spinner(
-                    MascotMood::Planning,
-                    StepKind::Think,
-                    "planning...",
-                    None,
-                    tokio::time::sleep(Duration::from_millis(2200)),
-                )
-                .await?;
-            if ui.steps.last().map(|s| s.label.as_str()) == Some("planning...") {
-                ui.steps.pop();
-            }
-            ui.set_session_title("disable turbo boost".to_string());
-
-            let make_plan = |active: usize| -> Vec<TodoItem> {
-                ["Audit", "Search", "Method", "Service", "Verify"]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, lbl)| TodoItem {
-                        text: (*lbl).to_string(),
-                        status: if i < active {
-                            TodoStatus::Done
-                        } else if i == active {
-                            TodoStatus::InProgress
-                        } else {
-                            TodoStatus::Pending
-                        },
-                    })
-                    .collect()
-            };
-
-            // Phase 2: step 1 — Audit
-            ui.set_todos(None, make_plan(0));
-            ui.push_trace_with_output(
-                StepKind::Todo,
-                StepStatus::Done,
-                "5 steps",
-                Some("multi-step turbo boost change".to_string()),
-                Some("● 1. Audit — inspect sysfs driver\n○ 2. Search — verify persistence\n○ 3. Method — pick backend\n○ 4. Service — propose config\n○ 5. Verify — check result".to_string()),
-            );
-            let audit_cmd = "ls /sys/devices/system/cpu/intel_pstate/no_turbo /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || echo 'acpi-cpufreq'";
-            let audit_out = ui
-                .run_with_spinner(
-                    MascotMood::Working,
-                    StepKind::Check,
-                    "checking cpu pstate driver",
-                    Some(audit_cmd.to_string()),
-                    run_readonly_shell(audit_cmd),
-                )
-                .await?;
-            let idx = ui.steps.len().saturating_sub(1);
-            ui.update_step_with_output(
-                idx,
-                StepStatus::Done,
-                Some("checking cpu pstate driver".to_string()),
-                summarize_check_pill(&audit_out),
-                Some(audit_out),
-            );
-
-            // Phase 3: step 2 — Search & Read
-            ui.set_todos(None, make_plan(1));
-            let _ = ui
-                .run_with_spinner(
-                    MascotMood::Searching,
-                    StepKind::Search,
-                    "searching turbo boost persistence",
-                    Some("archwiki:\"cpu frequency scaling\"".to_string()),
-                    tokio::time::sleep(Duration::from_millis(1200)),
-                )
-                .await?;
-            let idx = ui.steps.len().saturating_sub(1);
-            ui.update_step_with_output(
-                idx,
-                StepStatus::Done,
-                Some("searching turbo boost persistence".to_string()),
-                Some("archwiki · 3".to_string()),
-                Some("1. CPU frequency scaling (ArchWiki)\n   URL: https://wiki.archlinux.org/title/CPU_frequency_scaling\n   Disable intel_pstate turbo via /sys/devices/system/cpu/intel_pstate/no_turbo.".to_string()),
-            );
-            let _ = ui
-                .run_with_spinner(
-                    MascotMood::Reading,
-                    StepKind::Fetch,
-                    "reading archwiki scaling docs",
-                    Some("https://wiki.archlinux.org/title/CPU_frequency_scaling".to_string()),
-                    tokio::time::sleep(Duration::from_millis(1000)),
-                )
-                .await?;
-            let idx = ui.steps.len().saturating_sub(1);
-            ui.update_step_with_output(
-                idx,
-                StepStatus::Done,
-                Some("reading archwiki scaling docs".to_string()),
-                Some("read".to_string()),
-                Some("Write 1 to /sys/devices/system/cpu/intel_pstate/no_turbo using systemd-tmpfiles or a oneshot service.".to_string()),
-            );
-
-            // Phase 4: step 3 — Method (slides `2. Search` crossed-out left, `● 3. Method` active)
-            ui.set_todos(None, make_plan(2));
-            let answers = ui
-                .ask_poll_batch(vec![
-                    PollQuestion {
-                        question: "How should Turbo Boost be disabled?".to_string(),
-                        options: vec![
-                            PollOption {
-                                label: "tmpfiles.d rule".to_string(),
-                                hint: Some("writes no_turbo on boot".to_string()),
-                            },
-                            PollOption {
-                                label: "systemd service".to_string(),
-                                hint: Some("oneshot unit on multi-user".to_string()),
-                            },
-                            PollOption {
-                                label: "One-shot until reboot".to_string(),
-                                hint: Some("temporary sysfs write".to_string()),
-                            },
-                        ],
-                        allow_custom: true,
-                        is_question: true,
-                    },
-                    PollQuestion {
-                        question: "Apply immediately or only on next boot?".to_string(),
-                        options: vec![
-                            PollOption {
-                                label: "Apply now".to_string(),
-                                hint: Some("immediate + boot".to_string()),
-                            },
-                            PollOption {
-                                label: "Next boot only".to_string(),
-                                hint: Some("safer test".to_string()),
-                            },
-                        ],
-                        allow_custom: false,
-                        is_question: true,
-                    },
-                ])
-                .await?;
-            let choice = match &answers[0] {
-                PollAnswer::Selected(_, l) => l.clone(),
-                PollAnswer::Custom(c) => c.clone(),
-            };
-            ui.push_note(StepKind::Ask, StepStatus::Done, format!("chose {choice}"));
-
-            // Phase 5: step 4 — Service (slides `3. Method` crossed-out left, `● 4. Service` active)
-            ui.set_todos(None, make_plan(3));
-            let demo_cmd = if choice.to_lowercase().contains("systemd") {
-                "sudo systemctl enable --now disable-turbo.service".to_string()
-            } else if choice.to_lowercase().contains("one-shot") {
-                "echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo".to_string()
-            } else {
-                "sudo systemd-tmpfiles --create /etc/tmpfiles.d/no-turbo.conf".to_string()
-            };
-
-            let action = ui
-                .confirm_command(
-                    demo_cmd,
-                    ImpactLevel::Hardware,
-                    Some("enable turbo boost policy".to_string()),
-                    None,
-                )
-                .await?;
-
-            Ok(match action {
-                ConfirmAction::Run(_) => FinalSummary {
-                    summary: "Dry-run complete: turbo boost plan ready (no changes made).".to_string(),
-                    changes: Vec::new(),
-                    next_tip: Some("kiko".to_string()),
-                    is_error: false,
-                },
-                ConfirmAction::Edit(fb) => FinalSummary {
-                    summary: format!("Dry-run edit noted: {fb} (no changes made)."),
-                    changes: Vec::new(),
-                    next_tip: Some("kiko".to_string()),
-                    is_error: false,
-                },
-                ConfirmAction::Skip => FinalSummary {
-                    summary: "Skipped — no changes made.".to_string(),
-                    changes: Vec::new(),
-                    next_tip: Some("kiko".to_string()),
-                    is_error: false,
-                },
-            })
-        }
-        .await
-    } else {
-        async {
-            // Simple mode: NO todo list!
-            ui.push_trace(
-                StepKind::Think,
-                StepStatus::Done,
-                "Check if Telegram is already installed, then offer backends.",
-                None,
-            );
-
-            if showcase {
-                let _ = ui
-                    .run_with_spinner(
-                        MascotMood::Thinking,
-                        StepKind::Think,
-                        "thinking...",
-                        None,
-                        tokio::time::sleep(Duration::from_millis(2200)),
-                    )
-                    .await?;
-                if ui.steps.last().map(|s| s.label.as_str()) == Some("thinking...") {
-                    ui.steps.pop();
-                }
-                ui.set_session_title(compact_fallback_title(&demo_prompt, 28));
-            }
-
-            let check_cmd = "command -v telegram-desktop || flatpak list 2>/dev/null | grep -i telegram || echo 'not installed'";
-            let check_out = ui
-                .run_with_spinner(
-                    MascotMood::Working,
-                    StepKind::Check,
-                    "checking telegram",
-                    Some(check_cmd.to_string()),
-                    run_readonly_shell(check_cmd),
-                )
-                .await?;
-            let idx = ui.steps.len().saturating_sub(1);
-            ui.update_step(
-                idx,
-                StepStatus::Done,
-                Some("checking telegram".to_string()),
-                summarize_check_pill(&check_out),
-            );
-
-            let primary_pm = profile
-                .package_managers
-                .first()
-                .map(String::as_str)
-                .unwrap_or("dnf");
-            let native_cmd = match primary_pm {
-                "pacman" => "sudo pacman -S telegram-desktop",
-                "apt" => "sudo apt install telegram-desktop",
-                "zypper" => "sudo zypper install telegram-desktop",
-                _ => "sudo dnf install telegram-desktop",
-            };
-
-            let options = vec![
-                PollOption {
-                    label: "Flatpak".to_string(),
-                    hint: Some("sandboxed · flathub".to_string()),
-                },
-                PollOption {
-                    label: format!("Native ({primary_pm})"),
-                    hint: Some("system repo".to_string()),
-                },
-                PollOption {
-                    label: "Tarball".to_string(),
-                    hint: Some("telegram.org".to_string()),
-                },
-            ];
-
-            let choice = match ui
-                .ask_poll("How should Telegram be installed?".to_string(), options, true)
-                .await?
-            {
-                PollAnswer::Selected(_, l) => l,
-                PollAnswer::Custom(c) => c,
-            };
-            ui.push_note(StepKind::Ask, StepStatus::Done, format!("chose {choice}"));
-            let _ = ui
-                .run_with_spinner(
-                    MascotMood::Thinking,
-                    StepKind::Think,
-                    "preparing command",
-                    None,
-                    tokio::time::sleep(Duration::from_millis(750)),
-                )
-                .await?;
-            if ui.steps.last().map(|s| s.label.as_str()) == Some("preparing command") {
-                ui.steps.pop();
-            }
-
-            let demo_cmd = if choice.to_lowercase().contains("flatpak") {
-                "flatpak install -y flathub org.telegram.desktop".to_string()
-            } else if choice.to_lowercase().contains("tarball") {
-                "curl -L https://telegram.org/dl/desktop/linux -o ~/Downloads/tsetup.tar.xz".to_string()
-            } else {
-                native_cmd.to_string()
-            };
-
-            let action = ui
-                .confirm_command(
-                    demo_cmd.clone(),
-                    ImpactLevel::Normal,
-                    Some("install telegram".to_string()),
-                    None,
-                )
-                .await?;
-
-            Ok(match action {
-                ConfirmAction::Run(cmd) => FinalSummary {
-                    summary: format!(
-                        "Dry-run complete: selected `{choice}`, command `{cmd}` (no changes made)."
-                    ),
-                    changes: Vec::new(),
-                    next_tip: Some("kiko".to_string()),
-                    is_error: false,
-                },
-                ConfirmAction::Edit(fb) => FinalSummary {
-                    summary: format!("Dry-run edit noted: {fb} (no changes made)."),
-                    changes: Vec::new(),
-                    next_tip: Some("kiko".to_string()),
-                    is_error: false,
-                },
-                ConfirmAction::Skip => FinalSummary {
-                    summary: "Skipped — no changes made.".to_string(),
-                    changes: Vec::new(),
-                    next_tip: Some("kiko".to_string()),
-                    is_error: false,
-                },
-            })
-        }
-        .await
-    };
-
-    match flow {
-        Ok(final_msg) => {
-            ui.set_todos(None, Vec::new());
-            let _ = ui
-                .ask_followup(final_msg.summary.clone(), final_msg.next_tip, final_msg.is_error)
-                .await;
-            let done_steps = ui.done_step_count();
-            ui.finish_session_log(&ExitLogData {
-                title: if complex {
-                    "disable turbo boost"
-                } else {
-                    "install telegram"
-                },
-                summary: &final_msg.summary,
-                changes: &final_msg.changes,
-                executed: &[],
-                log_path: "",
-                session_id: "kdemo001",
-                is_error: final_msg.is_error,
-                cancelled: false,
-                done_steps,
-            });
-            Ok(())
-        }
-        Err(UiError::Cancelled) => {
-            ui.finish_cancelled();
-            std::process::exit(130);
-        }
-        Err(UiError::Io(e)) => {
-            ui.cancel_and_restore();
-            Err(anyhow!(e))
-        }
-    }
-}
-
 /// Returns true when a command invokes `sudo` (or the LLM set `requires_sudo`).
 pub fn command_uses_sudo(cmd: &str, requires_sudo: bool) -> bool {
     if requires_sudo {
@@ -3183,6 +2934,7 @@ async fn run_captured_command(cmd: &str) -> (i32, String) {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .output();
 
     match tokio::time::timeout(Duration::from_secs(300), fut).await {
@@ -3202,12 +2954,13 @@ async fn run_captured_command(cmd: &str) -> (i32, String) {
     }
 }
 
-async fn run_readonly_shell(cmd: &str) -> String {
+pub(crate) async fn run_readonly_shell(cmd: &str) -> String {
     let fut = Command::new("sh")
         .arg("-c")
         .arg(cmd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .output();
 
     match tokio::time::timeout(Duration::from_secs(15), fut).await {
@@ -3227,7 +2980,7 @@ async fn run_readonly_shell(cmd: &str) -> String {
 }
 
 /// Produces a crisp, tiny pill label instead of ugly truncated filesystem paths.
-fn summarize_check_pill(raw: &str) -> Option<String> {
+pub(crate) fn summarize_check_pill(raw: &str) -> Option<String> {
     let stdout_lines: Vec<&str> = raw
         .lines()
         .skip_while(|l| !l.starts_with("stdout:"))
@@ -3281,9 +3034,9 @@ fn summarize_check_pill(raw: &str) -> Option<String> {
     }
 }
 
-fn apply_llm_title(
+fn apply_llm_title<S: SessionSink>(
     raw: &str,
-    ui: &mut KikoUi,
+    ui: &mut S,
     session_log: &mut SessionLog,
     session_title: &mut String,
     title_set_by_llm: &mut bool,

@@ -798,6 +798,7 @@ pub fn render_waveform_ansi(history: &[u8; 12], tick: usize) -> String {
 }
 
 /// Sleek spaced multi-tone Ratatui waveform spans for in-frame VoiceDictation overlay.
+#[cfg(feature = "tui")]
 pub fn render_waveform_spans(
     history: &[u8; 12],
     tick: usize,

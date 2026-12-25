@@ -2,6 +2,7 @@ use crate::config::{AgentProfile, AssistantDepth, CoderSubMode};
 use crate::llm::Message;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use kiko_protocol::ChatTurnDto;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,6 +36,10 @@ pub struct SavedSession {
     pub changes: Vec<String>,
     #[serde(default)]
     pub summary: String,
+    #[serde(default)]
+    pub turns: Vec<ChatTurnDto>,
+    #[serde(default)]
+    pub interrupted: bool,
 }
 
 impl SavedSession {
@@ -60,7 +65,59 @@ impl SavedSession {
             messages: Vec::new(),
             changes: Vec::new(),
             summary: String::new(),
+            turns: Vec::new(),
+            interrupted: false,
         }
+    }
+
+    pub fn effective_turns(&self) -> Vec<ChatTurnDto> {
+        if !self.turns.is_empty() {
+            return self.turns.clone();
+        }
+        let mut out: Vec<ChatTurnDto> = Vec::new();
+        for m in &self.messages {
+            match m.role {
+                crate::llm::Role::User => {
+                    let clean = strip_injected_directives(&m.content);
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    if let Some(prev) = out.last_mut() {
+                        if prev.assistant_summary.is_none() {
+                            prev.interrupted = true;
+                        }
+                    }
+                    out.push(ChatTurnDto {
+                        user_text: clean,
+                        assistant_summary: None,
+                        worked_secs: 0,
+                        steps_count: 0,
+                        interrupted: false,
+                    });
+                }
+                crate::llm::Role::Assistant => {
+                    let txt = m.content.trim();
+                    if txt.is_empty() || txt.starts_with("[previous turn interrupted") {
+                        continue;
+                    }
+                    if let Some(last) = out.last_mut() {
+                        last.assistant_summary = Some(match last.assistant_summary.take() {
+                            Some(prev) if !prev.is_empty() => format!("{prev}\n{txt}"),
+                            _ => txt.to_string(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.interrupted {
+            if let Some(last) = out.last_mut() {
+                if last.assistant_summary.is_none() {
+                    last.interrupted = true;
+                }
+            }
+        }
+        out
     }
 
     pub fn display_title(&self) -> &str {
@@ -100,6 +157,22 @@ pub fn generate_session_id() -> String {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;
     format!("k{:07x}", z & 0x0fff_ffff)
+}
+
+fn strip_injected_directives(raw: &str) -> String {
+    let mut s = raw;
+    for marker in [
+        "\n\n[Recalled host memory]",
+        "\n\n[Loaded plugin instructions]",
+        "\n\n[Loaded @",
+        "\n\n[Piped stdin:",
+        "\n\n[Directive:",
+    ] {
+        if let Some((head, _)) = s.split_once(marker) {
+            s = head;
+        }
+    }
+    s.trim().to_string()
 }
 
 pub struct SessionStore;
@@ -278,7 +351,7 @@ mod tests {
             "/tmp/proj".into(),
             AgentProfile::Coder,
             AssistantDepth::Auto,
-            CoderSubMode::Persistent,
+            CoderSubMode::Plan,
             "test-model".into(),
         );
         s1.id = "k1111111".into();
@@ -290,7 +363,7 @@ mod tests {
             "/tmp/proj".into(),
             AgentProfile::Assistant,
             AssistantDepth::Deep,
-            CoderSubMode::Normal,
+            CoderSubMode::Build,
             "test-model".into(),
         );
         s2.id = "k2222222".into();
@@ -301,7 +374,7 @@ mod tests {
         let by_exact = SessionStore::load_from(&dir, "k1111111").unwrap().unwrap();
         assert_eq!(by_exact.title, "fix parser");
         assert_eq!(by_exact.profile, AgentProfile::Coder);
-        assert_eq!(by_exact.coder_mode, CoderSubMode::Persistent);
+        assert_eq!(by_exact.coder_mode, CoderSubMode::Plan);
 
         let by_prefix = SessionStore::load_from(&dir, "k22").unwrap().unwrap();
         assert_eq!(by_prefix.id, "k2222222");

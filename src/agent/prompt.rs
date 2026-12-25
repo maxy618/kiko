@@ -22,11 +22,11 @@ pub fn measure_prompt_budget(profile: &SystemProfile) -> PromptBudget {
         profile,
         AgentProfile::Assistant,
         AssistantDepth::Auto,
-        CoderSubMode::Normal,
+        CoderSubMode::Build,
         true,
         &cat,
     );
-    let tools = build_tools_v2(AgentProfile::Assistant, true, &[], &[], &reg);
+    let tools = build_tools_v2(AgentProfile::Assistant, CoderSubMode::Build, true, &[], &[], &reg);
     let tools_str = serde_json::to_string(
         &tools
             .iter()
@@ -60,7 +60,7 @@ pub fn build_system_prompt(
         profile,
         AgentProfile::Assistant,
         mode.to_depth(),
-        CoderSubMode::Normal,
+        CoderSubMode::Build,
         always_search,
         &cat,
     );
@@ -131,19 +131,19 @@ pub fn build_system_prompt_v2(
         }
         AgentProfile::Coder => {
             let mode_block = match coder_mode {
-                CoderSubMode::Normal => {
-                    "## Mode: CODER (normal)\n\
+                CoderSubMode::Build => {
+                    "## Mode: CODER (build)\n\
                      Inspect code first (`list_dir`, `glob_files`, `grep_search`, `read_file`), plan with `update_todo` for multi-file edits, apply minimal atomic changes (`edit_file`, `write_file`, `apply_patch`), then build and test."
                 }
-                CoderSubMode::Persistent => {
-                    "## Mode: CODER (persistent /goal)\n\
-                     Work autonomously until the objective is complete and verified from multiple angles:\n\
-                     1. Plan concrete milestones with `update_todo`.\n\
-                     2. Read relevant code and docs (`web_search` / Context7) before editing.\n\
-                     3. Implement cleanly with zero filler comments or dead code.\n\
-                     4. Run builds, unit/integration tests, linters, and runtime checks.\n\
-                     5. For non-trivial changes, load `@reviewer` (`review_work`) for an independent audit; for web UIs, load `@playtest` (`browser_session`) to test live.\n\
-                     6. Fix every defect found and re-verify. Never use dummy `sleep` loops."
+                CoderSubMode::Plan => {
+                    "## Mode: CODER (plan — read-only architect)\n\
+                     You are in read-only planning mode. Do NOT edit files or run mutating commands.\n\
+                     Inspect the repository (`list_dir`, `glob_files`, `grep_search`, `read_file`, `check_system`, `web_search` / Context7) thoroughly, map architecture and dependencies, and finish with a concrete, ordered file-and-line implementation plan (exact files, symbols, edge cases, verification commands)."
+                }
+                CoderSubMode::Review => {
+                    "## Mode: CODER (review — auditor & tester)\n\
+                     You are in independent code review and verification mode. Do NOT modify source files.\n\
+                     Inspect diffs, code paths, edge cases, security boundaries, and run read-only checks/tests (`check_system`, `run_command` for test suites/linters, or `@playtest` for live web UIs). Finish with severity-ranked findings (`critical` / `warning` / `nit`) citing exact `file:line`."
                 }
             };
             format!(
@@ -168,6 +168,7 @@ pub fn build_system_prompt_v2(
 
 pub fn build_tools_v2(
     agent_profile: AgentProfile,
+    coder_mode: CoderSubMode,
     search_enabled: bool,
     active_plugins: &[String],
     mcp_tools: &[ToolDef],
@@ -504,6 +505,18 @@ pub fn build_tools_v2(
         }),
     });
 
+    if agent_profile == AgentProfile::Coder {
+        match coder_mode {
+            CoderSubMode::Plan => {
+                tools.retain(|t| !matches!(t.name.as_str(), "edit_file" | "write_file" | "apply_patch" | "run_command" | "code_exec"));
+            }
+            CoderSubMode::Review => {
+                tools.retain(|t| !matches!(t.name.as_str(), "edit_file" | "write_file" | "apply_patch"));
+            }
+            CoderSubMode::Build => {}
+        }
+    }
+
     tools
 }
 
@@ -519,19 +532,31 @@ mod tests {
         assert!(b.total_tokens_est() <= 2650, "total too big: {} (sys {}, tools {})", b.total_tokens_est(), b.system_tokens_est, b.tools_tokens_est);
 
         let reg = PluginRegistry::new();
-        let a_tools = build_tools_v2(AgentProfile::Assistant, true, &[], &[], &reg);
+        let a_tools = build_tools_v2(AgentProfile::Assistant, CoderSubMode::Build, true, &[], &[], &reg);
         assert!(a_tools.iter().any(|t| t.name == "load_plugin"));
         assert!(!a_tools.iter().any(|t| t.name == "swarm"));
         assert!(!a_tools.iter().any(|t| t.name == "apply_patch"));
 
-        let c_tools = build_tools_v2(AgentProfile::Coder, true, &["swarm".into(), "playtest".into()], &[], &reg);
+        let c_tools = build_tools_v2(AgentProfile::Coder, CoderSubMode::Build, true, &["swarm".into(), "playtest".into()], &[], &reg);
         assert!(c_tools.iter().any(|t| t.name == "read_file"));
         assert!(c_tools.iter().any(|t| t.name == "apply_patch"));
         assert!(c_tools.iter().any(|t| t.name == "code_exec"));
         assert!(c_tools.iter().any(|t| t.name == "swarm"));
         assert!(c_tools.iter().any(|t| t.name == "browser_session"));
 
-        let no_search = build_tools_v2(AgentProfile::Assistant, false, &[], &[], &reg);
+        let plan_tools = build_tools_v2(AgentProfile::Coder, CoderSubMode::Plan, true, &[], &[], &reg);
+        assert!(plan_tools.iter().any(|t| t.name == "read_file"));
+        assert!(!plan_tools.iter().any(|t| t.name == "edit_file"));
+        assert!(!plan_tools.iter().any(|t| t.name == "write_file"));
+        assert!(!plan_tools.iter().any(|t| t.name == "run_command"));
+
+        let rev_tools = build_tools_v2(AgentProfile::Coder, CoderSubMode::Review, true, &[], &[], &reg);
+        assert!(rev_tools.iter().any(|t| t.name == "read_file"));
+        assert!(rev_tools.iter().any(|t| t.name == "run_command"));
+        assert!(!rev_tools.iter().any(|t| t.name == "edit_file"));
+        assert!(!rev_tools.iter().any(|t| t.name == "write_file"));
+
+        let no_search = build_tools_v2(AgentProfile::Assistant, CoderSubMode::Build, false, &[], &[], &reg);
         assert!(!no_search.iter().any(|t| t.name == "web_search"));
     }
 
@@ -542,7 +567,7 @@ mod tests {
             &profile,
             AgentProfile::Assistant,
             AssistantDepth::Auto,
-            CoderSubMode::Normal,
+            CoderSubMode::Build,
             true,
             "@xlsx @pdf",
         );

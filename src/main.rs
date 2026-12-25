@@ -1,21 +1,4 @@
-mod agent;
-mod browser_test;
-mod coder_tools;
-mod config;
-mod llm;
-mod log;
-mod mcp;
-mod memory;
-mod plugins;
-mod research;
-mod search;
-mod session;
-mod sysprobe;
-mod swarm;
-mod tui;
-mod undo;
-mod updater;
-mod voice;
+use kiko::{agent, client, config, log, memory, plugins, server, session, sysprobe, tui, undo, updater};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -73,13 +56,74 @@ struct Cli {
     #[arg(long)]
     no_mascot: bool,
 
+    /// Connect TUI client to a remote kiko-server (ws://host:port/v1/ws or unix socket path)
+    #[arg(long)]
+    connect: Option<String>,
+
+    /// Bearer token for remote kiko-server authentication (falls back to KIKO_SERVER_TOKEN env var)
+    #[arg(long)]
+    token: Option<String>,
+
+    /// Run agent in-process instead of using the background kiko daemon
+    #[arg(long)]
+    local: bool,
+
+    /// Activate autonomous /goal persistent mode on coder tasks
+    #[arg(long)]
+    goal: bool,
+
     /// Optional query text (e.g. `cmd | kiko "explain this"`)
     #[arg(trailing_var_arg = true)]
     prompt: Vec<String>,
 }
 
 #[derive(Subcommand)]
+enum DaemonAction {
+    /// Start the background daemon if not running
+    Start,
+    /// Stop the running background daemon
+    Stop,
+    /// Print daemon status and active session count
+    Status,
+    /// Restart the background daemon
+    Restart,
+    /// Run daemon loop in foreground (used internally by auto-spawn)
+    Run {
+        #[arg(long)]
+        idle_timeout: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
+    /// Manage the local kiko background server daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    /// Run foreground kiko-server (HTTP REST + WebSocket + optional sandbox jail)
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7337")]
+        bind: String,
+        #[arg(long)]
+        socket: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        sandbox_root: Option<PathBuf>,
+        #[arg(long)]
+        readonly: bool,
+        #[arg(long)]
+        allow_shell: bool,
+        #[arg(long)]
+        no_network: bool,
+    },
+    /// Attach TUI client to an active daemon session
+    Attach {
+        session_id: String,
+    },
+    /// Print the versioned kiko-protocol JSON schema
+    ProtocolSchema,
     /// Interactive setup wizard (provider, API key, live searchable model picker, web search)
     Setup,
     /// Interactive settings TUI (model, mode, effort, search, memory, updates, voice)
@@ -131,6 +175,128 @@ async fn main() -> Result<()> {
     let profile = SystemProfile::probe();
 
     match cli.command {
+        Some(Commands::Daemon { action }) => match action {
+            DaemonAction::Run { idle_timeout } => {
+                server::run_server(server::ServerOptions {
+                    socket_path: Some(server::default_socket_path()),
+                    bind_addr: None,
+                    token: None,
+                    sandbox: kiko_protocol::SandboxPolicy::Host,
+                    idle_timeout_secs: idle_timeout,
+                    write_pid: true,
+                })
+                .await
+            }
+            DaemonAction::Start => {
+                let sock = client::ensure_local_daemon().await?;
+                println!("kiko daemon running at {}", sock.display());
+                Ok(())
+            }
+            DaemonAction::Stop => {
+                let sock = server::default_socket_path();
+                if let Ok(c) = client::KikoClient::connect_uds(&sock).await {
+                    c.send_fire_and_forget(kiko_protocol::ClientMethod::Shutdown);
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    println!("kiko daemon stopped.");
+                } else {
+                    println!("kiko daemon is not running.");
+                }
+                Ok(())
+            }
+            DaemonAction::Status => {
+                let sock = server::default_socket_path();
+                if let Some(h) = client::probe_daemon(&sock).await {
+                    println!("kiko daemon running (v{}, protocol {}, uptime {}s, active sessions {})", h.server_version, h.protocol_version, h.uptime_secs, h.active_sessions);
+                    println!("socket: {}", sock.display());
+                } else {
+                    println!("kiko daemon is not running.");
+                }
+                Ok(())
+            }
+            DaemonAction::Restart => {
+                let sock = server::default_socket_path();
+                if let Ok(c) = client::KikoClient::connect_uds(&sock).await {
+                    c.send_fire_and_forget(kiko_protocol::ClientMethod::Shutdown);
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                let sock = client::ensure_local_daemon().await?;
+                println!("kiko daemon restarted at {}", sock.display());
+                Ok(())
+            }
+        },
+        Some(Commands::Serve {
+            bind,
+            socket,
+            token,
+            sandbox_root,
+            readonly,
+            allow_shell,
+            no_network,
+        }) => {
+            let socket_path = match socket.as_deref() {
+                Some("none") | Some("") => None,
+                Some(p) => Some(PathBuf::from(p)),
+                None => Some(server::default_socket_path()),
+            };
+            let sandbox = match sandbox_root {
+                Some(root) if readonly => kiko_protocol::SandboxPolicy::ReadOnly {
+                    root: root.to_string_lossy().to_string(),
+                },
+                Some(root) => kiko_protocol::SandboxPolicy::WorkspaceJail {
+                    root: root.to_string_lossy().to_string(),
+                    allow_shell,
+                    allow_network: !no_network,
+                },
+                None => kiko_protocol::SandboxPolicy::Host,
+            };
+            server::run_server(server::ServerOptions {
+                socket_path,
+                bind_addr: Some(bind),
+                token: token.or_else(|| std::env::var("KIKO_SERVER_TOKEN").ok()),
+                sandbox,
+                idle_timeout_secs: None,
+                write_pid: false,
+            })
+            .await
+        }
+        Some(Commands::Attach { session_id }) => {
+            let cfg = load_or_setup_config(&profile).await?;
+            let env_tok = std::env::var("KIKO_SERVER_TOKEN").ok();
+            let c = if let Some(ref ep) = cli.connect {
+                client::KikoClient::connect_endpoint(ep, cli.token.as_deref().or(env_tok.as_deref())).await?
+            } else {
+                let sock = client::ensure_local_daemon().await?;
+                client::KikoClient::connect_uds(&sock).await?
+            };
+            c.hello("kiko-tui", "linux", true).await?;
+            let snap_val = c
+                .call(kiko_protocol::ClientMethod::AttachSession {
+                    session_id: session_id.clone(),
+                })
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Empty attach snapshot"))?;
+            let snap: kiko_protocol::SessionStateSnapshot = serde_json::from_value(snap_val)?;
+            let sid = snap.session_id.clone();
+            let cancelled = tui::remote::run_remote_session(
+                c,
+                sid,
+                profile.short_distro(),
+                cfg.model.clone(),
+                cfg.ui.show_mascot && !cli.no_mascot,
+                cfg.voice.clone(),
+                None,
+                Some(snap),
+            )
+            .await?;
+            if cancelled {
+                std::process::exit(130);
+            }
+            Ok(())
+        }
+        Some(Commands::ProtocolSchema) => {
+            println!("{}", serde_json::to_string_pretty(&kiko_protocol::protocol_schema_json())?);
+            Ok(())
+        }
         Some(Commands::Setup) => match tui::setup::run_setup_wizard(&profile).await {
             Ok(_) => Ok(()),
             Err(UiError::Cancelled) => std::process::exit(130),
@@ -267,7 +433,7 @@ async fn main() -> Result<()> {
             prompt,
             showcase,
             complex,
-        }) => agent::runner::run_demo(profile, !cli.no_mascot, prompt, showcase, complex).await,
+        }) => tui::demo::run_demo(profile, !cli.no_mascot, prompt, showcase, complex).await,
         None => {
             let piped_stdin = read_piped_stdin();
             let pipe_lines = piped_stdin.as_ref().map(|s| s.lines().count().max(1));
@@ -352,6 +518,11 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
                 (trimmed, None)
+            } else if let Some(ref rs) = resumed_session {
+                match open_resumed_session_lobby(&profile, &cfg, rs).await {
+                    Some(q) => (q, None),
+                    None => return Ok(()),
+                }
             } else {
                 let mut bar_origin_y: Option<u16> = None;
                 loop {
@@ -395,8 +566,10 @@ async fn main() -> Result<()> {
                                 cfg.profile = sess.profile;
                                 cfg.set_assistant_depth(sess.assistant_depth);
                                 cfg.coder_mode = sess.coder_mode;
-                                resumed_session = Some(sess);
-                                break ("Continue our session.".to_string(), Some(oy));
+                                if let Some(q) = open_resumed_session_lobby(&profile, &cfg, &sess).await {
+                                    resumed_session = Some(sess);
+                                    break (q, Some(oy));
+                                }
                             }
                             continue;
                         }
@@ -415,7 +588,72 @@ async fn main() -> Result<()> {
                 }
             };
 
-            agent::runner::run_agent(prompt, cfg, profile, anchor_origin_y, piped_stdin, resumed_session).await
+            let final_prompt = if cli.goal && !prompt.trim_start().starts_with("/goal") {
+                format!("/goal {prompt}")
+            } else {
+                prompt
+            };
+
+            if cli.local {
+                agent::runner::run_agent(
+                    final_prompt,
+                    cfg,
+                    profile,
+                    anchor_origin_y,
+                    piped_stdin,
+                    resumed_session,
+                )
+                .await
+            } else {
+                let env_tok = std::env::var("KIKO_SERVER_TOKEN").ok();
+                let c = if let Some(ref ep) = cli.connect {
+                    client::KikoClient::connect_endpoint(ep, cli.token.as_deref().or(env_tok.as_deref())).await?
+                } else {
+                    let sock = client::ensure_local_daemon().await?;
+                    client::KikoClient::connect_uds(&sock).await?
+                };
+                c.hello("kiko-tui", "linux", true).await?;
+                let cwd = std::env::current_dir()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .ok();
+                let resp = c
+                    .call(kiko_protocol::ClientMethod::StartSession(
+                        kiko_protocol::StartSessionParams {
+                            query: final_prompt,
+                            profile: Some(cfg.profile.display_name().to_string()),
+                            depth: Some(cfg.assistant_depth.display_name().to_string()),
+                            coder_sub_mode: Some(cfg.coder_mode.display_name().to_string()),
+                            model: Some(cfg.model.clone()),
+                            effort: Some(cfg.reasoning_effort.display_name().to_string()),
+                            search_enabled: Some(cfg.search.enabled),
+                            resume_session_id: resumed_session.map(|s| s.id),
+                            cwd,
+                            piped_input: piped_stdin,
+                        },
+                    ))
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("Empty StartSession response"))?;
+                let sid = resp
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing session_id from daemon"))?
+                    .to_string();
+                let cancelled = tui::remote::run_remote_session(
+                    c,
+                    sid,
+                    profile.short_distro(),
+                    cfg.model.clone(),
+                    cfg.ui.show_mascot,
+                    cfg.voice.clone(),
+                    anchor_origin_y,
+                    None,
+                )
+                .await?;
+                if cancelled {
+                    std::process::exit(130);
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -462,7 +700,7 @@ fn apply_cli_overrides(
             cfg.set_assistant_depth(parsed.to_depth());
         } else {
             return Err(anyhow::anyhow!(
-                "Invalid --mode value `{md}`. Use: auto, fast, normal, deep, persistent."
+                "Invalid --mode value `{md}`. Use: auto, fast, normal, deep, build, plan, review."
             ));
         }
     }
@@ -488,6 +726,46 @@ fn apply_cli_overrides(
         cfg.ui.show_mascot = false;
     }
     Ok(())
+}
+
+async fn open_resumed_session_lobby(
+    profile: &SystemProfile,
+    cfg: &Config,
+    sess: &session::SavedSession,
+) -> Option<String> {
+    let mut ui = KikoUi::new_anchored(
+        profile.short_distro(),
+        cfg.model.clone(),
+        cfg.ui.show_mascot,
+        None,
+        if sess.title.trim().is_empty() {
+            None
+        } else {
+            Some(sess.title.clone())
+        },
+    )
+    .ok()?;
+    ui.set_voice_config(cfg.voice.clone());
+    let sub_lbl = match cfg.profile {
+        AgentProfile::Assistant => cfg.assistant_depth.display_name(),
+        AgentProfile::Coder => cfg.coder_mode.display_name(),
+    };
+    ui.set_profile_badge(cfg.profile, sub_lbl);
+    let turns = sess.effective_turns();
+    ui.set_chat_history(turns.clone(), sess.interrupted);
+    let last_summary = turns
+        .iter()
+        .rev()
+        .find_map(|t| t.assistant_summary.clone())
+        .unwrap_or_else(|| sess.summary.clone());
+    let next_tip = if sess.interrupted {
+        Some("session interrupted · press ctrl+r to continue or type below".to_string())
+    } else {
+        Some(format!("session {} · type a follow-up or press enter to exit", sess.id))
+    };
+    let ans = ui.ask_followup(last_summary, next_tip, false).await.ok().flatten();
+    ui.cancel_and_restore();
+    ans
 }
 
 async fn pick_session_interactive(
@@ -677,7 +955,9 @@ async fn run_undo_cli(
         Ok(ConfirmAction::Run(_)) => {
             if picked.needs_sudo {
                 let mut sudo_session = agent::runner::SudoSession::default();
-                let ok = sudo_session.ensure_authenticated(&mut ui).await.unwrap_or(false);
+                let mut sink = tui::local_sink::LocalTuiSink::new(ui);
+                let ok = sudo_session.ensure_authenticated(&mut sink).await.unwrap_or(false);
+                ui = sink.ui;
                 if !ok {
                     if anchor_origin_y.is_some() {
                         ui.cancel_and_restore();

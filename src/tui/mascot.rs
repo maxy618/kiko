@@ -12,18 +12,56 @@ const BUDDY_CENTER_SPAN: usize = 15;
 pub enum MascotProfile {
     #[default]
     Assistant,
-    Coder,
-    Persistent,
+    CoderBuild,
+    CoderPlan,
+    CoderReview,
     Swarm,
 }
 
 impl MascotProfile {
-    pub fn colors(self) -> (Color, Color) {
+    /// Returns harmonized `(body, eyes, feet)` RGB palette for the active profile/mode.
+    pub fn palette(self) -> (Color, Color, Color) {
         match self {
-            MascotProfile::Assistant => (Color::Rgb(167, 139, 250), Color::Rgb(129, 140, 248)),
-            MascotProfile::Coder => (Color::Rgb(56, 189, 248), Color::Rgb(52, 211, 153)),
-            MascotProfile::Persistent => (Color::Rgb(245, 158, 11), Color::Rgb(251, 191, 36)),
-            MascotProfile::Swarm => (Color::Rgb(192, 132, 252), Color::Rgb(103, 232, 249)),
+            MascotProfile::Assistant => (
+                Color::Rgb(167, 139, 250),
+                Color::Rgb(196, 181, 253),
+                Color::Rgb(129, 140, 248),
+            ),
+            MascotProfile::CoderBuild => (
+                Color::Rgb(56, 189, 248),
+                Color::Rgb(125, 211, 252),
+                Color::Rgb(14, 165, 233),
+            ),
+            MascotProfile::CoderPlan => (
+                Color::Rgb(45, 212, 191),
+                Color::Rgb(94, 234, 212),
+                Color::Rgb(20, 184, 166),
+            ),
+            MascotProfile::CoderReview => (
+                Color::Rgb(251, 146, 60),
+                Color::Rgb(253, 186, 116),
+                Color::Rgb(234, 88, 12),
+            ),
+            MascotProfile::Swarm => (
+                Color::Rgb(192, 132, 252),
+                Color::Rgb(232, 121, 249),
+                Color::Rgb(168, 85, 247),
+            ),
+        }
+    }
+
+    pub fn colors(self) -> (Color, Color) {
+        let (b, _, f) = self.palette();
+        (b, f)
+    }
+
+    pub fn rgb_tuple(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            MascotProfile::Assistant => ("167;139;250", "196;181;253", "129;140;248"),
+            MascotProfile::CoderBuild => ("56;189;248", "125;211;252", "14;165;233"),
+            MascotProfile::CoderPlan => ("45;212;191", "94;234;212", "20;184;166"),
+            MascotProfile::CoderReview => ("251;146;60", "253;186;116", "234;88;12"),
+            MascotProfile::Swarm => ("192;132;252", "232;121;249", "168;85;247"),
         }
     }
 }
@@ -776,14 +814,18 @@ pub fn render_mascot_lines_for_profile(
     seed: usize,
     wide: bool,
 ) -> Vec<Line<'static>> {
-    let (body_c, feet_c) = profile.colors();
+    let (body_c, eye_c, feet_c) = profile.palette();
     let body = Style::default().fg(body_c);
+    let face_fg = match mood {
+        MascotMood::Error | MascotMood::Success | MascotMood::Listening => mood.accent(),
+        _ => eye_c,
+    };
     let face = Style::default()
-        .fg(mood.accent())
+        .fg(face_fg)
         .bg(FACE_BG)
         .add_modifier(Modifier::BOLD);
     let feet = Style::default().fg(feet_c);
-    let glint = Style::default().fg(mood.accent());
+    let glint = Style::default().fg(eye_c);
 
     let mut base = render_mascot_lines(mood, tick, seed);
     if profile == MascotProfile::Assistant && !wide {
@@ -804,18 +846,23 @@ pub fn render_mascot_lines_for_profile(
 
     if wide {
         let cap_crest = match profile {
-            MascotProfile::Coder => "▪▄▄▄▄▄▪",
-            MascotProfile::Persistent => "◆▄▄▄▄▄◆",
+            MascotProfile::CoderBuild => "▪▄▄▄▄▄▪",
+            MascotProfile::CoderPlan => "┌▄▄▄▄▄┐",
+            MascotProfile::CoderReview => "◆▄▄▄▄▄◆",
             MascotProfile::Swarm => "·▄▄▄▄▄·",
             MascotProfile::Assistant => " ▄▄▄▄▄ ",
         };
         let antenna = match profile {
-            MascotProfile::Coder => match (tick / 6) % 3 {
+            MascotProfile::CoderBuild => match (tick / 6) % 3 {
                 0 => "         ‹/›",
                 1 => "          ▲ ",
                 _ => "         · ·",
             },
-            MascotProfile::Persistent => match (tick / 5) % 2 {
+            MascotProfile::CoderPlan => match (tick / 7) % 2 {
+                0 => "         ┌─┐",
+                _ => "         · ·",
+            },
+            MascotProfile::CoderReview => match (tick / 5) % 2 {
                 0 => "        ✦ │ ✦",
                 _ => "        · │ ·",
             },
@@ -873,8 +920,9 @@ pub fn render_mascot_lines_for_profile(
 
     // Standard 16x4 with profile tint
     let cap_str = match profile {
-        MascotProfile::Coder => "▪▄▄▄▄▄▪",
-        MascotProfile::Persistent => "◆▄▄▄▄▄◆",
+        MascotProfile::CoderBuild => "▪▄▄▄▄▄▪",
+        MascotProfile::CoderPlan => "┌▄▄▄▄▄┐",
+        MascotProfile::CoderReview => "◆▄▄▄▄▄◆",
         MascotProfile::Swarm => "·▄▄▄▄▄·",
         MascotProfile::Assistant => " ▄▄▄▄▄ ",
     };

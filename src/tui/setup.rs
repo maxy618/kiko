@@ -12,7 +12,7 @@ pub async fn run_setup_wizard(profile: &SystemProfile) -> UiResult<Config> {
         model: String::new(),
         profile: AgentProfile::Assistant,
         assistant_depth: AssistantDepth::Auto,
-        coder_mode: CoderSubMode::Normal,
+        coder_mode: CoderSubMode::Build,
         mode: AgentMode::Auto,
         always_search: true,
         auto_check_updates: true,
