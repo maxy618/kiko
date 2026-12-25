@@ -1,11 +1,17 @@
 mod agent;
+mod browser_test;
+mod coder_tools;
 mod config;
 mod llm;
 mod log;
+mod mcp;
 mod memory;
+mod plugins;
 mod research;
 mod search;
+mod session;
 mod sysprobe;
+mod swarm;
 mod tui;
 mod undo;
 mod updater;
@@ -13,7 +19,8 @@ mod voice;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use config::{AgentMode, Config};
+use config::{AgentMode, AgentProfile, Config};
+use session::SessionStore;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use sysprobe::SystemProfile;
@@ -38,15 +45,23 @@ struct Cli {
     #[arg(short, long)]
     model: Option<String>,
 
-    /// Override agent mode for this run (fast, normal, deep, safe)
+    /// Resume a saved local session by ID, prefix, or `last`
+    #[arg(short = 's', long)]
+    session: Option<String>,
+
+    /// Override top-level profile (assistant, coder)
+    #[arg(long)]
+    profile: Option<String>,
+
+    /// Override agent depth (auto, fast, normal, deep)
     #[arg(long)]
     mode: Option<String>,
 
-    /// Enable always-search for this run
+    /// Enable automatic web search for this run
     #[arg(long)]
     search: bool,
 
-    /// Disable always-search for this run
+    /// Disable automatic web search for this run
     #[arg(long)]
     no_search: bool,
 
@@ -92,6 +107,8 @@ enum Commands {
     Info,
     /// Show active configuration (API key masked) and config file path
     Config,
+    /// List saved local sessions
+    Sessions,
     /// Check GitHub releases and update kiko to the latest version
     Update,
     /// Run offline interactive demo showcasing the TUI, animated mascot, and shimmering verbs
@@ -156,14 +173,14 @@ async fn main() -> Result<()> {
                 return Ok(());
             };
             let mut cfg = load_or_setup_config(&profile).await?;
-            apply_cli_overrides(&mut cfg, cli.model, cli.mode, cli.effort, cli.search, cli.no_search, cli.no_mascot)?;
+            apply_cli_overrides(&mut cfg, cli.model, cli.profile, cli.mode, cli.effort, cli.search, cli.no_search, cli.no_mascot)?;
             let extra = hint.join(" ").trim().to_string();
             let prompt = if extra.is_empty() {
                 format!("My last shell command failed or behaved unexpectedly: `{last_cmd}`. Diagnose why and propose a fix.")
             } else {
                 format!("My last shell command `{last_cmd}` had this issue: {extra}. Diagnose why and propose a fix.")
             };
-            agent::runner::run_agent(prompt, cfg, profile, None, None).await
+            agent::runner::run_agent(prompt, cfg, profile, None, None, None).await
         }
         Some(Commands::Info) => {
             println!(
@@ -180,10 +197,12 @@ async fn main() -> Result<()> {
             );
             let mem = memory::MemoryStore::load();
             println!(
-                "Memory     : {} core, {} notes",
+                "Memory     : {} core, {} semantic, {} episodic",
                 mem.core.len(),
-                mem.notes.len()
+                mem.notes.len(),
+                mem.episodic.len()
             );
+            println!("Sessions   : {}", log::display_path_tilde(&session::sessions_dir()));
             println!("Logs       : {}", log::display_path_tilde(&log::logs_dir()));
             println!("Backups    : {}", log::display_path_tilde(&undo::backups_dir()));
             Ok(())
@@ -197,11 +216,15 @@ async fn main() -> Result<()> {
                     println!("Path     : {}", path.display());
                     println!("Provider : {}", cfg.provider.preset().display_name);
                     println!("Model    : {}", cfg.model);
-                    println!("Mode     : {}", cfg.mode.display_name());
+                    println!("Profile  : {} ({})", cfg.profile.display_name(), match cfg.profile {
+                        AgentProfile::Assistant => cfg.assistant_depth.display_name(),
+                        AgentProfile::Coder => cfg.coder_mode.display_name(),
+                    });
                     println!("Effort   : {}", cfg.reasoning_effort.display_name());
-                    println!("Search   : {} (always: {})", cfg.search.provider.display_name(), if cfg.always_search { "on" } else { "off" });
+                    println!("Search   : {} ({})", cfg.search.provider.display_name(), if cfg.search.enabled { "auto on" } else { "off" });
                     println!("Updates  : {}", if cfg.auto_check_updates { "auto-check on" } else { "off" });
-                    println!("Memory   : {} core, {} notes", mem.core.len(), mem.notes.len());
+                    println!("Memory   : {} core, {} semantic, {} episodic", mem.core.len(), mem.notes.len(), mem.episodic.len());
+                    println!("MCP      : {} server(s)", cfg.mcp_servers.len());
                     println!("Base URL : {}", cfg.effective_base_url());
                     println!("API Key  : {}", cfg.masked_key());
                     println!("Custom   : {} saved", cfg.custom_models.len());
@@ -219,6 +242,26 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some(Commands::Sessions) => {
+            let list = SessionStore::list_recent(25);
+            if list.is_empty() {
+                println!("No saved sessions yet.");
+                return Ok(());
+            }
+            println!("\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko \x1b[0m \x1b[2msessions\x1b[0m");
+            for s in list {
+                let age = SessionStore::format_relative_age(s.updated_at);
+                println!(
+                    "  {}  {:<9}  {:>7}  {}",
+                    s.id,
+                    s.profile.display_name(),
+                    age,
+                    s.display_title().chars().take(60).collect::<String>()
+                );
+            }
+            println!("  \x1b[2mresume: kiko --session <id>\x1b[0m");
+            Ok(())
+        }
         Some(Commands::Update) => updater::run_manual_update().await,
         Some(Commands::Demo {
             prompt,
@@ -233,12 +276,29 @@ async fn main() -> Result<()> {
             apply_cli_overrides(
                 &mut cfg,
                 cli.model,
+                cli.profile,
                 cli.mode,
                 cli.effort,
                 cli.search,
                 cli.no_search,
                 cli.no_mascot,
             )?;
+
+            let mut resumed_session = match cli.session.as_deref() {
+                Some(id) => match SessionStore::load(id)? {
+                    Some(s) => {
+                        cfg.profile = s.profile;
+                        cfg.set_assistant_depth(s.assistant_depth);
+                        cfg.coder_mode = s.coder_mode;
+                        Some(s)
+                    }
+                    None => {
+                        eprintln!("Session `{id}` not found. Run `kiko sessions`.");
+                        std::process::exit(1);
+                    }
+                },
+                None => None,
+            };
 
             if cfg.model.trim().is_empty() {
                 match tui::settings::run_model_switcher(&profile, &mut cfg).await {
@@ -257,7 +317,7 @@ async fn main() -> Result<()> {
                 && piped_stdin.is_none()
             {
                 if let Ok(Some(release)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(3), updater::check_latest_release())
+                    tokio::time::timeout(std::time::Duration::from_millis(900), updater::check_latest_release())
                         .await
                         .unwrap_or(Ok(None))
                 {
@@ -329,6 +389,22 @@ async fn main() -> Result<()> {
                             let _ = run_undo_cli(&profile, false, false, Some(oy)).await;
                             continue;
                         }
+                        Ok(PromptBarAction::OpenSessions(oy)) => {
+                            bar_origin_y = Some(oy);
+                            if let Some(sess) = pick_session_interactive(&profile, &cfg).await {
+                                cfg.profile = sess.profile;
+                                cfg.set_assistant_depth(sess.assistant_depth);
+                                cfg.coder_mode = sess.coder_mode;
+                                resumed_session = Some(sess);
+                                break ("Continue our session.".to_string(), Some(oy));
+                            }
+                            continue;
+                        }
+                        Ok(PromptBarAction::OpenPlugins(oy)) => {
+                            bar_origin_y = Some(oy);
+                            show_plugins_interactive(&profile, &cfg).await;
+                            continue;
+                        }
                         Ok(PromptBarAction::RunUpdate) => {
                             let _ = updater::run_manual_update().await;
                             return Ok(());
@@ -339,7 +415,7 @@ async fn main() -> Result<()> {
                 }
             };
 
-            agent::runner::run_agent(prompt, cfg, profile, anchor_origin_y, piped_stdin).await
+            agent::runner::run_agent(prompt, cfg, profile, anchor_origin_y, piped_stdin, resumed_session).await
         }
     }
 }
@@ -358,6 +434,7 @@ async fn load_or_setup_config(profile: &SystemProfile) -> Result<Config> {
 fn apply_cli_overrides(
     cfg: &mut Config,
     model: Option<String>,
+    profile_arg: Option<String>,
     mode: Option<String>,
     effort: Option<String>,
     search: bool,
@@ -367,14 +444,26 @@ fn apply_cli_overrides(
     if let Some(m) = model {
         cfg.model = m;
     }
-    if let Some(md) = mode {
-        match AgentMode::from_cli_str(&md) {
-            Some(parsed) => cfg.mode = parsed,
+    if let Some(p) = profile_arg {
+        match AgentProfile::from_cli_str(&p) {
+            Some(parsed) => cfg.profile = parsed,
             None => {
                 return Err(anyhow::anyhow!(
-                    "Invalid --mode value `{md}`. Use: fast, normal, deep, safe."
+                    "Invalid --profile value `{p}`. Use: assistant, coder."
                 ));
             }
+        }
+    }
+    if let Some(md) = mode {
+        if let Some(cm) = config::CoderSubMode::from_cli_str(&md) {
+            cfg.profile = AgentProfile::Coder;
+            cfg.coder_mode = cm;
+        } else if let Some(parsed) = AgentMode::from_cli_str(&md) {
+            cfg.set_assistant_depth(parsed.to_depth());
+        } else {
+            return Err(anyhow::anyhow!(
+                "Invalid --mode value `{md}`. Use: auto, fast, normal, deep, persistent."
+            ));
         }
     }
     if let Some(e) = effort {
@@ -388,15 +477,82 @@ fn apply_cli_overrides(
         }
     }
     if search {
+        cfg.search.enabled = true;
         cfg.always_search = true;
     }
     if no_search {
+        cfg.search.enabled = false;
         cfg.always_search = false;
     }
     if no_mascot {
         cfg.ui.show_mascot = false;
     }
     Ok(())
+}
+
+async fn pick_session_interactive(
+    profile: &SystemProfile,
+    cfg: &Config,
+) -> Option<session::SavedSession> {
+    let list = SessionStore::list_recent(20);
+    if list.is_empty() {
+        return None;
+    }
+    let mut ui = KikoUi::new_anchored(
+        profile.short_distro(),
+        cfg.model.clone(),
+        cfg.ui.show_mascot,
+        None,
+        Some("sessions".to_string()),
+    )
+    .ok()?;
+    let opts: Vec<PollOption> = list
+        .iter()
+        .map(|s| PollOption {
+            label: format!("{} · {}", s.id, s.display_title().chars().take(42).collect::<String>()),
+            hint: Some(format!(
+                "{} · {} · {} msgs",
+                s.profile.display_name(),
+                SessionStore::format_relative_age(s.updated_at),
+                s.messages.len()
+            )),
+        })
+        .collect();
+    let res = ui.ask_menu_backable("Resume session".to_string(), opts, 0).await.ok().flatten();
+    ui.cancel_and_restore();
+    match res {
+        Some(PollAnswer::Selected(i, _)) => list.into_iter().nth(i),
+        _ => None,
+    }
+}
+
+async fn show_plugins_interactive(profile: &SystemProfile, cfg: &Config) {
+    let reg = plugins::PluginRegistry::new();
+    let Ok(mut ui) = KikoUi::new_anchored(
+        profile.short_distro(),
+        cfg.model.clone(),
+        cfg.ui.show_mascot,
+        None,
+        Some("plugins".to_string()),
+    ) else {
+        return;
+    };
+    let mut opts: Vec<PollOption> = reg
+        .all()
+        .iter()
+        .map(|p| PollOption {
+            label: format!("@{}", p.id),
+            hint: Some(p.description.clone()),
+        })
+        .collect();
+    opts.push(PollOption {
+        label: "Back".to_string(),
+        hint: None,
+    });
+    let _ = ui
+        .ask_menu_backable("Plugins (@) & Workflows (/teamwork, /deep_research, /goal)".to_string(), opts, 0)
+        .await;
+    ui.cancel_and_restore();
 }
 
 fn read_piped_stdin() -> Option<String> {

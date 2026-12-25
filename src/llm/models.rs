@@ -18,6 +18,7 @@ pub struct ModelOption {
     pub hint: Option<String>,
     pub is_custom: bool,
     pub effort_spec: Option<ModelEffortSpec>,
+    pub context_length: Option<usize>,
 }
 
 impl ModelOption {
@@ -263,6 +264,7 @@ pub fn merge_model_lists(
                 hint: Some("custom".to_string()),
                 is_custom: true,
                 effort_spec: None,
+                context_length: None,
             });
         }
     }
@@ -373,10 +375,8 @@ pub fn parse_openai_models(json: &Value) -> Vec<ModelOption> {
                     if id.is_empty() {
                         return None;
                     }
-                    let ctx_hint = item
-                        .get("context_length")
-                        .and_then(|v| v.as_u64())
-                        .map(format_ctx);
+                    let ctx_u64 = item.get("context_length").and_then(|v| v.as_u64());
+                    let ctx_hint = ctx_u64.map(format_ctx);
                     let name = item
                         .get("name")
                         .and_then(|v| v.as_str())
@@ -390,6 +390,7 @@ pub fn parse_openai_models(json: &Value) -> Vec<ModelOption> {
                         hint: ctx_hint,
                         is_custom: false,
                         effort_spec,
+                        context_length: ctx_u64.map(|n| n as usize),
                     })
                 })
                 .collect()
@@ -421,16 +422,15 @@ pub fn parse_gemini_models(json: &Value) -> Vec<ModelOption> {
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && *s != id)
                         .map(String::from);
-                    let hint = item
-                        .get("inputTokenLimit")
-                        .and_then(|v| v.as_u64())
-                        .map(format_ctx);
+                    let ctx_u64 = item.get("inputTokenLimit").and_then(|v| v.as_u64());
+                    let hint = ctx_u64.map(format_ctx);
                     Some(ModelOption {
                         id,
                         display_name,
                         hint,
                         is_custom: false,
                         effort_spec: None,
+                        context_length: ctx_u64.map(|n| n as usize),
                     })
                 })
                 .collect()
@@ -460,6 +460,7 @@ pub fn parse_anthropic_models(json: &Value) -> Vec<ModelOption> {
                         hint: None,
                         is_custom: false,
                         effort_spec: None,
+                        context_length: None,
                     })
                 })
                 .collect()
@@ -487,6 +488,7 @@ pub fn parse_ollama_models(json: &Value) -> Vec<ModelOption> {
                         hint,
                         is_custom: false,
                         effort_spec: None,
+                        context_length: None,
                     })
                 })
                 .collect()
@@ -551,9 +553,9 @@ mod tests {
             provider: Some(ProviderKind::OpenRouter),
         }];
         let live = vec![
-            ModelOption { id: "z-model".into(), display_name: None, hint: Some("64k".into()), is_custom: false, effort_spec: None },
-            ModelOption { id: "a-model".into(), display_name: None, hint: Some("32k".into()), is_custom: false, effort_spec: None },
-            ModelOption { id: "nvidia/nemotron-3.5-super-vl:free".into(), display_name: None, hint: Some("1M".into()), is_custom: false, effort_spec: None },
+            ModelOption { id: "z-model".into(), display_name: None, hint: Some("64k".into()), is_custom: false, effort_spec: None, context_length: Some(64_000) },
+            ModelOption { id: "a-model".into(), display_name: None, hint: Some("32k".into()), is_custom: false, effort_spec: None, context_length: Some(32_000) },
+            ModelOption { id: "nvidia/nemotron-3.5-super-vl:free".into(), display_name: None, hint: Some("1M".into()), is_custom: false, effort_spec: None, context_length: Some(1_000_000) },
         ];
         let merged = merge_model_lists(ProviderKind::OpenRouter, &custom, live);
         assert_eq!(merged.len(), 4);

@@ -81,8 +81,40 @@ impl OutputStore {
             return Ok(format!("[{normalized} is empty]"));
         }
 
-        // Direct slice directives: lines:A-B, head:N, tail:N
+        // Direct slice & analysis directives: stats, regex:<pat>, lines:A-B, head:N, tail:N
         let q_lower = q.to_ascii_lowercase();
+        if q_lower == "stats" {
+            let bytes = entry.content.len();
+            return Ok(format!(
+                "[{normalized} stats] source={} lines={} chars={} bytes={bytes}",
+                entry.source,
+                lines.len(),
+                entry.content.chars().count()
+            ));
+        }
+        if let Some(pat) = q.strip_prefix("regex:").or_else(|| q.strip_prefix("REGEX:")) {
+            let re = regex::Regex::new(pat.trim())
+                .map_err(|e| format!("Invalid regex `{pat}`: {e}"))?;
+            let mut hits = Vec::new();
+            for (li, line) in lines.iter().enumerate() {
+                if re.is_match(line) {
+                    hits.push(format!("{}: {}", li + 1, cap_line(line, 200)));
+                    if hits.len() >= 80 {
+                        break;
+                    }
+                }
+            }
+            if hits.is_empty() {
+                return Ok(format!("[{normalized} regex `{}`: 0 matches]", pat.trim()));
+            }
+            let joined = hits.join("\n");
+            let truncated = if joined.chars().count() > max_chars {
+                format!("{}...", joined.chars().take(max_chars.saturating_sub(3)).collect::<String>())
+            } else {
+                joined
+            };
+            return Ok(format!("[{normalized} regex `{}` ({} hits)]\n{truncated}", pat.trim(), hits.len()));
+        }
         if let Some(rest) = q_lower.strip_prefix("lines:") {
             if let Some((a, b)) = rest.split_once('-') {
                 if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
@@ -284,6 +316,7 @@ pub fn trim_and_store_web(
 
 /// Threshold-based compaction: leaves conversation prefix byte-identical until total chars
 /// exceed `total_char_threshold`, keeping provider KV prompt caches warm across normal turns.
+#[allow(dead_code)]
 pub fn compact_old_tool_messages_if_needed(
     messages: &mut [Message],
     total_char_threshold: usize,
@@ -570,6 +603,7 @@ pub fn trim_search_results(raw: &str, max_chars: usize) -> String {
 }
 
 /// Compacts older `Role::Tool` messages while preserving the most recent `keep_recent` verbatim.
+/// Always preserves any trailing `[full output in #N ...]` handle so `query_output` stays usable.
 pub fn compact_old_tool_messages(
     messages: &mut [Message],
     keep_recent: usize,
@@ -585,15 +619,72 @@ pub fn compact_old_tool_messages(
         return;
     }
     let cutoff = tool_indices.len() - keep_recent;
-    let suffix = "\n...[earlier output compacted]";
-    let head_budget = old_max_chars.saturating_sub(suffix.chars().count());
     for &idx in &tool_indices[..cutoff] {
         let msg = &mut messages[idx];
         if msg.content.chars().count() > old_max_chars {
+            let handle_line = msg
+                .content
+                .lines()
+                .rev()
+                .find(|l| l.contains("[full output in #") || l.contains("[full dossier in #"))
+                .map(|l| format!("\n{l}"))
+                .unwrap_or_default();
+            let suffix = format!("\n...[earlier output compacted]{handle_line}");
+            let head_budget = old_max_chars.saturating_sub(suffix.chars().count()).max(80);
             let head: String = msg.content.chars().take(head_budget).collect();
             msg.content = format!("{}{suffix}", head.trim_end());
         }
     }
+}
+
+/// Scales context compaction threshold dynamically from the model's real context window.
+/// Condenses older tool outputs into structured checkpoints when over budget while keeping
+/// the last 6 messages and `#N` output handles intact.
+pub fn compact_messages_if_needed(
+    messages: &mut Vec<Message>,
+    goal: &str,
+    changes: &[String],
+    context_window_tokens: usize,
+) -> bool {
+    let budget_chars = (context_window_tokens.clamp(8_000, 1_000_000) * 4) / 2; // ~50% of window for history
+    let total_chars: usize = messages.iter().map(|m| m.content.len()).sum();
+    if total_chars <= budget_chars {
+        return false;
+    }
+    compact_old_tool_messages(messages, 6, 480);
+    let after_tool_chars: usize = messages.iter().map(|m| m.content.len()).sum();
+    if after_tool_chars <= budget_chars || messages.len() <= 10 {
+        return after_tool_chars < total_chars;
+    }
+    let keep_tail = 6usize;
+    let cut = messages.len().saturating_sub(keep_tail);
+    let middle = &messages[1..cut];
+    let mut notes = Vec::new();
+    for m in middle {
+        if m.role == Role::Assistant && !m.tool_calls.is_empty() {
+            let names: Vec<&str> = m.tool_calls.iter().map(|t| t.name.as_str()).collect();
+            notes.push(format!("called: {}", names.join(", ")));
+        } else if m.role == Role::User && !m.content.trim().is_empty() {
+            notes.push(format!("user: {}", cap_line(m.content.trim(), 100)));
+        }
+    }
+    notes.truncate(12);
+    let ch_txt = if changes.is_empty() {
+        "none".to_string()
+    } else {
+        changes.join(", ")
+    };
+    let summary = format!(
+        "[Compacted Context Checkpoint]\nGoal: {}\nChanges so far: {ch_txt}\nEarlier steps:\n- {}",
+        cap_line(goal, 180),
+        notes.join("\n- ")
+    );
+    let mut next = Vec::with_capacity(keep_tail + 2);
+    next.push(messages[0].clone());
+    next.push(Message::assistant(summary, Vec::new()));
+    next.extend(messages[cut..].iter().cloned());
+    *messages = next;
+    true
 }
 
 fn split_chunks(text: &str, target: usize) -> Vec<String> {

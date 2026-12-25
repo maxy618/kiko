@@ -291,22 +291,27 @@ async fn download_extract_verify(
     file.flush().ok();
 
     if let Some(ref s_url) = release.sha_url {
-        if let Ok(sr) = client.get(s_url).timeout(Duration::from_secs(10)).send().await {
-            if sr.status().is_success() {
-                if let Ok(sha_text) = sr.text().await {
-                    let expected = sha_text
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if expected.len() == 64 {
-                        let actual = compute_sha256(&tar_path)?;
-                        if actual != expected {
-                            return Err(anyhow!("Checksum mismatch for {}", release.asset_name));
-                        }
-                    }
-                }
-            }
+        let sr = client
+            .get(s_url)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+            .context("Failed downloading release SHA-256 checksum")?;
+        if !sr.status().is_success() {
+            return Err(anyhow!("Checksum endpoint returned HTTP {}", sr.status()));
+        }
+        let sha_text = sr.text().await.context("Failed reading release checksum")?;
+        let expected = sha_text
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(anyhow!("Invalid SHA-256 checksum format for {}", release.asset_name));
+        }
+        let actual = compute_sha256(&tar_path)?;
+        if actual != expected {
+            return Err(anyhow!("Checksum mismatch for {}", release.asset_name));
         }
     }
 

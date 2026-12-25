@@ -548,7 +548,186 @@ fn build_full_dossier(
     out
 }
 
-/// Multi-round recursive semantic research pipeline (capped cleanly at 20s total).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResearchScope {
+    Auto,
+    Web,
+    Local,
+    Both,
+}
+
+impl ResearchScope {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "web" => ResearchScope::Web,
+            "local" | "code" | "repo" | "system" => ResearchScope::Local,
+            "both" | "all" => ResearchScope::Both,
+            _ => ResearchScope::Auto,
+        }
+    }
+}
+
+pub fn topic_implies_local(topic: &str) -> bool {
+    let l = topic.to_lowercase();
+    [
+        "repo", "codebase", "project", "src/", "file", "module", "bug", "error in",
+        "my system", "my machine", "this device", "logs", "config", "проект", "код",
+        "репозитор", "файл", "лог", "на моем", "на моём", "устройств", "систем",
+    ]
+    .iter()
+    .any(|k| l.contains(k))
+}
+
+/// Scans the local workspace for files, regex hits, and recent git history matching `topic`.
+pub fn run_local_discovery(topic: &str, cwd: &str) -> Vec<ScoredPassage> {
+    let root = std::path::Path::new(cwd);
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let terms: Vec<String> = topic
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(|w| w.to_lowercase())
+        .filter(|w| w.chars().count() >= 3 && !EN_STOPWORDS.contains(&w.as_str()) && !RU_STOPWORDS.contains(&w.as_str()))
+        .take(6)
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut scanned = 0usize;
+    let skip_dirs = [".git", "target", "node_modules", ".venv", "__pycache__", "dist", "build"];
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 4 || scanned > 350 || hits.len() >= 10 {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let name = ent.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !skip_dirs.contains(&name.as_str()) && !name.starts_with('.') {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            let meta_ok = ent.metadata().map(|m| m.len() <= 200_000).unwrap_or(false);
+            if !meta_ok {
+                continue;
+            }
+            scanned += 1;
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let mut match_lines = Vec::new();
+            let mut score = 0.0f64;
+            for (li, line) in text.lines().enumerate() {
+                let ll = line.to_lowercase();
+                let mut matched = false;
+                for t in &terms {
+                    if ll.contains(t.as_str()) {
+                        score += 1.0;
+                        matched = true;
+                    }
+                }
+                if matched && match_lines.len() < 4 {
+                    match_lines.push(format!("{}: {}", li + 1, line.trim().chars().take(140).collect::<String>()));
+                }
+            }
+            if !match_lines.is_empty() {
+                let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().to_string();
+                hits.push(ScoredPassage {
+                    url: format!("file://{}", p.display()),
+                    title: format!("local:{rel}"),
+                    text: match_lines.join("\n"),
+                    score: (score / terms.len() as f64).min(3.0),
+                });
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    hits.truncate(6);
+    hits
+}
+
+/// Scoped deep research combining multi-round web/Context7/GitHub/QA research with local codebase discovery.
+pub async fn run_deep_research_scoped<F>(
+    searcher: &WebSearcher,
+    topic: &str,
+    sub_queries: &[String],
+    depth: u8,
+    max_sources: usize,
+    scope: ResearchScope,
+    cwd: Option<&str>,
+    mut on_progress: F,
+) -> DeepResearchReport
+where
+    F: FnMut(String),
+{
+    let use_local = match scope {
+        ResearchScope::Local | ResearchScope::Both => cwd.is_some(),
+        ResearchScope::Web => false,
+        ResearchScope::Auto => cwd.is_some() && topic_implies_local(topic),
+    };
+    let use_web = !matches!(scope, ResearchScope::Local);
+
+    let local_passages = if use_local {
+        on_progress("scanning local workspace".to_string());
+        run_local_discovery(topic, cwd.unwrap_or("."))
+    } else {
+        Vec::new()
+    };
+
+    if !use_web {
+        let mut sources = Vec::new();
+        for p in &local_passages {
+            sources.push(SearchResult {
+                title: p.title.clone(),
+                url: p.url.clone(),
+                snippet: p.text.clone(),
+            });
+        }
+        let full_dossier = build_full_dossier(topic, 1, local_passages.len(), &sources, &local_passages, &[]);
+        return DeepResearchReport {
+            topic: topic.to_string(),
+            rounds_run: 1,
+            docs_read: local_passages.len(),
+            sources,
+            passages: local_passages,
+            followup_terms: Vec::new(),
+            full_dossier,
+            stats_pill: "local audit".to_string(),
+        };
+    }
+
+    let mut report = run_deep_research(searcher, topic, sub_queries, depth, max_sources, on_progress).await;
+    if !local_passages.is_empty() {
+        let mut combined = local_passages.clone();
+        combined.extend(report.passages);
+        report.passages = combined;
+        for p in local_passages {
+            report.sources.insert(
+                0,
+                SearchResult {
+                    title: p.title,
+                    url: p.url,
+                    snippet: p.text,
+                },
+            );
+        }
+        report.full_dossier = build_full_dossier(
+            topic,
+            report.rounds_run,
+            report.docs_read,
+            &report.sources,
+            &report.passages,
+            &report.followup_terms,
+        );
+        report.stats_pill = format!("{} + local", report.stats_pill);
+    }
+    report
+}
+
+/// Multi-round recursive semantic research pipeline (capped cleanly at 35s total).
 pub async fn run_deep_research<F>(
     searcher: &WebSearcher,
     topic: &str,
@@ -561,18 +740,27 @@ where
     F: FnMut(String),
 {
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(20);
+    let deadline = started + Duration::from_secs(35);
     let target_depth = depth.clamp(1, 3);
     let source_cap = max_sources.clamp(4, 12);
 
-    // ── Round 1: Multi-engine discovery ─────────────────────────────────────
+    // Round 1: Multi-engine discovery (including Context7 docs)
     on_progress(format!("round 1/{target_depth} · searching"));
     let mut r1_queries: Vec<(String, String)> = vec![
         ("web".to_string(), topic.to_string()),
-        ("archwiki".to_string(), topic.to_string()),
+        ("context7".to_string(), topic.to_string()),
         ("github".to_string(), topic.to_string()),
         ("qa".to_string(), topic.to_string()),
     ];
+    let lower_topic = topic.to_lowercase();
+    if [
+        "linux", "fedora", "arch", "ubuntu", "systemd", "flatpak", "wayland", "pipewire", "grub",
+    ]
+    .iter()
+    .any(|k| lower_topic.contains(k))
+    {
+        r1_queries.push(("archwiki".to_string(), topic.to_string()));
+    }
     let lower_topic = topic.to_lowercase();
     if [
         "news", "latest", "2025", "2026", "release", "новост", "сегодня", "релиз", "верси",

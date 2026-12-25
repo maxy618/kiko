@@ -33,6 +33,18 @@ pub async fn call_with_options(
     })
     .await?;
 
+    if super::is_cache_control_rejected(status, &body) {
+        payload = build_payload_cached(&config.model, system_prompt, messages, tools, base_max, false);
+        apply_reasoning_effort(&mut payload, effort, base_max);
+        (status, body) = send_with_backoff("Anthropic", &url, || {
+            http.post(&url)
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&payload)
+        })
+        .await?;
+    }
+
     if effort != ReasoningEffort::Default && is_reasoning_param_rejected(status, &body) {
         if let Some(obj) = payload.as_object_mut() {
             obj.remove("thinking");
@@ -100,6 +112,15 @@ pub fn build_payload_cached(
             }
             Role::Assistant => {
                 let mut blocks = Vec::new();
+                if let (Some(tt), Some(ts)) = (&msg.thinking_text, &msg.thinking_signature) {
+                    if !tt.is_empty() && !ts.is_empty() {
+                        blocks.push(json!({
+                            "type": "thinking",
+                            "thinking": tt,
+                            "signature": ts,
+                        }));
+                    }
+                }
                 if !msg.content.is_empty() {
                     blocks.push(json!({
                         "type": "text",
@@ -214,6 +235,7 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
     let mut reasoning_parts = Vec::new();
     let mut tool_calls = Vec::new();
 
+    let mut thinking_signature: Option<String> = None;
     if let Some(content) = json.get("content").and_then(|c| c.as_array()) {
         for block in content {
             match block.get("type").and_then(|t| t.as_str()) {
@@ -221,6 +243,11 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
                     if let Some(t) = block.get("thinking").and_then(|v| v.as_str()) {
                         if !t.trim().is_empty() {
                             reasoning_parts.push(t.trim());
+                        }
+                    }
+                    if let Some(sig) = block.get("signature").and_then(|v| v.as_str()) {
+                        if !sig.is_empty() {
+                            thinking_signature = Some(sig.to_string());
                         }
                     }
                 }
@@ -263,10 +290,17 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
         Some(reasoning_parts.join("\n"))
     };
 
+    let finish_reason = json
+        .get("stop_reason")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
     Ok(LlmResponse {
         text: text_parts.join("\n"),
         reasoning,
         tool_calls,
+        thinking_signature,
+        finish_reason,
     })
 }
 

@@ -86,7 +86,19 @@ pub async fn call_with_options(
 }
 
 pub fn should_enable_cache_control(provider: ProviderKind, model: &str) -> bool {
-    provider == ProviderKind::OpenRouter && model.to_ascii_lowercase().starts_with("anthropic/")
+    if provider != ProviderKind::OpenRouter {
+        return false;
+    }
+    let m = model.to_ascii_lowercase();
+    m.starts_with("anthropic/") || m.starts_with("google/") || m.starts_with("openai/")
+}
+
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let base = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    base.starts_with("o1")
+        || base.starts_with("o3")
+        || base.starts_with("o4")
+        || base.starts_with("gpt-5")
 }
 
 pub fn apply_reasoning_effort(body: &mut Value, provider: ProviderKind, effort: ReasoningEffort) {
@@ -213,9 +225,13 @@ pub fn build_payload_cached(
     let mut body = json!({
         "model": model,
         "messages": api_messages,
-        "temperature": 0.2,
-        "max_tokens": max_tokens,
     });
+    if is_openai_reasoning_model(model) {
+        body["max_completion_tokens"] = json!(max_tokens);
+    } else {
+        body["temperature"] = json!(0.2);
+        body["max_tokens"] = json!(max_tokens);
+    }
     if !api_tools.is_empty() {
         body["tools"] = Value::Array(api_tools);
         body["tool_choice"] = Value::String("auto".to_string());
@@ -268,10 +284,17 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
         }
     }
 
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
     Ok(LlmResponse {
         text,
         reasoning,
         tool_calls,
+        thinking_signature: None,
+        finish_reason,
     })
 }
 
@@ -314,7 +337,11 @@ fn parse_tool_arguments(mut raw: Value) -> Value {
                 }
                 match serde_json::from_str::<Value>(cleaned) {
                     Ok(parsed) => raw = parsed,
-                    Err(_) => return json!({}),
+                    Err(e) => {
+                        return json!({
+                            "__parse_error": format!("Invalid/truncated tool JSON ({e}). Re-issue with valid JSON arguments.")
+                        });
+                    }
                 }
             }
             _ => return json!({}),
@@ -396,7 +423,8 @@ mod tests {
         );
 
         let broken = Value::String("{not json".into());
-        assert_eq!(parse_tool_arguments(broken), json!({}));
+        let parsed_broken = parse_tool_arguments(broken);
+        assert!(parsed_broken.get("__parse_error").is_some(), "expected __parse_error: {parsed_broken}");
     }
 
     #[test]

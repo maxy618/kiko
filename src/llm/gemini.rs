@@ -20,7 +20,7 @@ pub async fn call_with_options(
 ) -> Result<LlmResponse> {
     let base = config.effective_base_url();
     let model = config.model.strip_prefix("models/").unwrap_or(&config.model);
-    let url = format!("{base}/models/{model}:generateContent?key={api_key}");
+    let url = format!("{base}/models/{model}:generateContent");
 
     let mut payload = build_payload(system_prompt, messages, tools);
     if let Some(mt) = max_tokens_override {
@@ -28,15 +28,19 @@ pub async fn call_with_options(
     }
     apply_reasoning_effort(&mut payload, effort);
 
-    let (mut status, mut body) =
-        send_with_backoff("Google Gemini", &url, || http.post(&url).json(&payload)).await?;
+    let (mut status, mut body) = send_with_backoff("Google Gemini", &url, || {
+        http.post(&url).header("x-goog-api-key", api_key).json(&payload)
+    })
+    .await?;
 
     if effort != ReasoningEffort::Default && is_reasoning_param_rejected(status, &body) {
         if let Some(gen) = payload.get_mut("generationConfig").and_then(|v| v.as_object_mut()) {
             gen.remove("thinkingConfig");
         }
-        (status, body) =
-            send_with_backoff("Google Gemini", &url, || http.post(&url).json(&payload)).await?;
+        (status, body) = send_with_backoff("Google Gemini", &url, || {
+            http.post(&url).header("x-goog-api-key", api_key).json(&payload)
+        })
+        .await?;
     }
 
     if !status.is_success() {
@@ -227,10 +231,17 @@ pub fn parse_response(json: &Value) -> Result<LlmResponse> {
         Some(reasoning_parts.join("\n"))
     };
 
+    let finish_reason = json
+        .pointer("/candidates/0/finishReason")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
     Ok(LlmResponse {
         text: text_parts.join("\n"),
         reasoning,
         tool_calls,
+        thinking_signature: None,
+        finish_reason,
     })
 }
 

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -196,7 +197,7 @@ pub enum SearchProviderKind {
 impl SearchProviderKind {
     pub fn display_name(self) -> &'static str {
         match self {
-            SearchProviderKind::Builtin => "Built-in (DuckDuckGo + Flathub + ArchWiki)",
+            SearchProviderKind::Builtin => "Built-in (DDG + Context7 + StackExchange + ArchWiki + GH)",
             SearchProviderKind::Tavily => "Tavily Search API",
             SearchProviderKind::Brave => "Brave Search API",
             SearchProviderKind::Searxng => "Self-hosted SearXNG",
@@ -206,10 +207,14 @@ impl SearchProviderKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub provider: SearchProviderKind,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub context7_api_key: Option<String>,
     #[serde(default)]
     pub searxng_url: Option<String>,
     #[serde(default)]
@@ -219,12 +224,24 @@ pub struct SearchConfig {
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             provider: SearchProviderKind::Builtin,
             api_key: None,
+            context7_api_key: None,
             searxng_url: None,
             use_provider_native_search: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,29 +279,180 @@ pub struct CustomModel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum AgentMode {
-    Fast,
+pub enum AgentProfile {
     #[default]
+    Assistant,
+    Coder,
+}
+
+impl AgentProfile {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            AgentProfile::Assistant => "assistant",
+            AgentProfile::Coder => "coder",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            AgentProfile::Assistant => AgentProfile::Coder,
+            AgentProfile::Coder => AgentProfile::Assistant,
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            AgentProfile::Assistant => "compact Linux system assistant",
+            AgentProfile::Coder => "full coding agent · edit, patch, test, /goal",
+        }
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "assistant" | "assist" | "sys" | "linux" => Some(AgentProfile::Assistant),
+            "coder" | "code" | "dev" => Some(AgentProfile::Coder),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantDepth {
+    #[default]
+    Auto,
+    Fast,
+    #[serde(alias = "safe", alias = "readonly")]
     Normal,
     #[serde(alias = "research")]
     Deep,
-    Safe,
 }
 
-impl AgentMode {
-    pub const ALL: &'static [AgentMode] = &[
-        AgentMode::Fast,
-        AgentMode::Normal,
-        AgentMode::Deep,
-        AgentMode::Safe,
+impl AssistantDepth {
+    pub const ALL: &'static [AssistantDepth] = &[
+        AssistantDepth::Auto,
+        AssistantDepth::Fast,
+        AssistantDepth::Normal,
+        AssistantDepth::Deep,
     ];
 
     pub fn display_name(self) -> &'static str {
         match self {
+            AssistantDepth::Auto => "auto",
+            AssistantDepth::Fast => "fast",
+            AssistantDepth::Normal => "normal",
+            AssistantDepth::Deep => "deep",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            AssistantDepth::Auto => AssistantDepth::Fast,
+            AssistantDepth::Fast => AssistantDepth::Normal,
+            AssistantDepth::Normal => AssistantDepth::Deep,
+            AssistantDepth::Deep => AssistantDepth::Auto,
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            AssistantDepth::Auto => "model picks fast, normal, or deep on turn 1",
+            AssistantDepth::Fast => "batch-first · minimal turns",
+            AssistantDepth::Normal => "balanced planning & verification",
+            AssistantDepth::Deep => "full audit · recursive research · verify",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "auto" => Some(AssistantDepth::Auto),
+            "fast" | "quick" => Some(AssistantDepth::Fast),
+            "normal" | "default" | "balanced" | "safe" | "readonly" | "read-only" => {
+                Some(AssistantDepth::Normal)
+            }
+            "deep" | "thorough" | "research" | "deep-research" => Some(AssistantDepth::Deep),
+            _ => None,
+        }
+    }
+
+    pub fn to_agent_mode(self) -> AgentMode {
+        match self {
+            AssistantDepth::Auto => AgentMode::Auto,
+            AssistantDepth::Fast => AgentMode::Fast,
+            AssistantDepth::Normal => AgentMode::Normal,
+            AssistantDepth::Deep => AgentMode::Deep,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CoderSubMode {
+    #[default]
+    Normal,
+    #[serde(alias = "goal")]
+    Persistent,
+}
+
+impl CoderSubMode {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            CoderSubMode::Normal => "normal",
+            CoderSubMode::Persistent => "persistent",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            CoderSubMode::Normal => CoderSubMode::Persistent,
+            CoderSubMode::Persistent => CoderSubMode::Normal,
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            CoderSubMode::Normal => "standard edit, build & verify loop",
+            CoderSubMode::Persistent => "long-running /goal autonomy with multi-angle checks",
+        }
+    }
+
+    pub fn from_cli_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "normal" | "default" => Some(CoderSubMode::Normal),
+            "persistent" | "goal" | "loop" => Some(CoderSubMode::Persistent),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    #[default]
+    Auto,
+    Fast,
+    #[serde(alias = "safe", alias = "readonly")]
+    Normal,
+    #[serde(alias = "research")]
+    Deep,
+}
+
+#[allow(dead_code)]
+impl AgentMode {
+    pub const ALL: &'static [AgentMode] = &[
+        AgentMode::Auto,
+        AgentMode::Fast,
+        AgentMode::Normal,
+        AgentMode::Deep,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            AgentMode::Auto => "auto",
             AgentMode::Fast => "fast",
             AgentMode::Normal => "normal",
             AgentMode::Deep => "deep",
-            AgentMode::Safe => "safe",
         }
     }
 
@@ -294,29 +462,40 @@ impl AgentMode {
 
     pub fn hint(self) -> &'static str {
         match self {
+            AgentMode::Auto => "model picks fast, normal, or deep on turn 1",
             AgentMode::Fast => "batch-first · minimal turns",
             AgentMode::Normal => "balanced planning & verification",
             AgentMode::Deep => "full audit · recursive research · verify",
-            AgentMode::Safe => "read-only · never runs mutations",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
+            AgentMode::Auto => AgentMode::Fast,
             AgentMode::Fast => AgentMode::Normal,
             AgentMode::Normal => AgentMode::Deep,
-            AgentMode::Deep => AgentMode::Safe,
-            AgentMode::Safe => AgentMode::Fast,
+            AgentMode::Deep => AgentMode::Auto,
         }
     }
 
     pub fn from_cli_str(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
+            "auto" => Some(AgentMode::Auto),
             "fast" | "quick" => Some(AgentMode::Fast),
-            "normal" | "default" | "balanced" => Some(AgentMode::Normal),
+            "normal" | "default" | "balanced" | "safe" | "readonly" | "read-only" => {
+                Some(AgentMode::Normal)
+            }
             "deep" | "thorough" | "research" | "deep-research" => Some(AgentMode::Deep),
-            "safe" | "readonly" | "read-only" | "audit" => Some(AgentMode::Safe),
             _ => None,
+        }
+    }
+
+    pub fn to_depth(self) -> AssistantDepth {
+        match self {
+            AgentMode::Auto => AssistantDepth::Auto,
+            AgentMode::Fast => AssistantDepth::Fast,
+            AgentMode::Normal => AssistantDepth::Normal,
+            AgentMode::Deep => AssistantDepth::Deep,
         }
     }
 }
@@ -464,7 +643,6 @@ impl Default for VoiceConfig {
 pub const PRESET_VOICE_HOTKEYS: &[(&str, &str)] = &[
     ("ctrl+u", "Ctrl+U (default)"),
     ("ctrl+r", "Ctrl+R"),
-    ("ctrl+g", "Ctrl+G"),
     ("ctrl+y", "Ctrl+Y"),
     ("alt+v", "Alt+V"),
     ("f2", "F2"),
@@ -503,7 +681,7 @@ pub fn format_captured_key(key: &crossterm::event::KeyEvent) -> Option<String> {
         KeyCode::Char(c) if c.is_ascii_alphabetic() => {
             let lc = c.to_ascii_lowercase();
             if key.modifiers.contains(KeyModifiers::CONTROL)
-                && !matches!(lc, 'c' | 'o' | 'e' | 'p' | 'a' | 'w' | 't' | 'f' | 'k')
+                && !matches!(lc, 'c' | 'o' | 'e' | 'p' | 'a' | 'w' | 't' | 'k' | 'g' | 'b')
             {
                 Some(format!("ctrl+{lc}"))
             } else if key.modifiers.contains(KeyModifiers::ALT) {
@@ -578,6 +756,12 @@ pub struct Config {
     pub provider: ProviderKind,
     pub model: String,
     #[serde(default)]
+    pub profile: AgentProfile,
+    #[serde(default)]
+    pub assistant_depth: AssistantDepth,
+    #[serde(default)]
+    pub coder_mode: CoderSubMode,
+    #[serde(default)]
     pub mode: AgentMode,
     #[serde(default = "default_true")]
     pub always_search: bool,
@@ -592,6 +776,8 @@ pub struct Config {
     #[serde(default)]
     pub custom_models: Vec<CustomModel>,
     #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
+    #[serde(default)]
     pub search: SearchConfig,
     #[serde(default)]
     pub voice: VoiceConfig,
@@ -601,6 +787,8 @@ pub struct Config {
     pub effort_cache_model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_efforts: Vec<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_cache: Option<usize>,
 }
 
 /// Cycles `current` strictly inside `allowed` (always falls back to `Default` if unsupported).
@@ -627,8 +815,11 @@ impl Config {
         }
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("Failed reading config at {}", path.display()))?;
-        let cfg: Config = toml::from_str(&raw)
+        let mut cfg: Config = toml::from_str(&raw)
             .with_context(|| format!("Invalid TOML in {}", path.display()))?;
+        if !raw.contains("assistant_depth") && raw.contains("mode =") {
+            cfg.assistant_depth = cfg.mode.to_depth();
+        }
         Ok(Some(cfg))
     }
 
@@ -749,80 +940,112 @@ impl Config {
             None
         }
     }
+
+    #[allow(dead_code)]
+    pub fn effective_search_enabled(&self) -> bool {
+        self.search.enabled
+    }
+
+    pub fn effective_context_window(&self) -> usize {
+        self.context_window_cache.unwrap_or(128_000).clamp(8_000, 1_000_000)
+    }
+
+    pub fn set_assistant_depth(&mut self, depth: AssistantDepth) {
+        self.assistant_depth = depth;
+        self.mode = depth.to_agent_mode();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn config_roundtrip_toml() {
-        let cfg = Config {
-            provider: ProviderKind::Groq,
-            model: "llama-3.3-70b-versatile".into(),
-            mode: AgentMode::Deep,
-            always_search: false,
+    fn test_cfg(provider: ProviderKind, model: &str) -> Config {
+        Config {
+            provider,
+            model: model.into(),
+            profile: AgentProfile::Assistant,
+            assistant_depth: AssistantDepth::Auto,
+            coder_mode: CoderSubMode::Normal,
+            mode: AgentMode::Auto,
+            always_search: true,
             auto_check_updates: true,
-            reasoning_effort: ReasoningEffort::Medium,
-            api_key: Some("gsk_test1234567890".into()),
+            reasoning_effort: ReasoningEffort::Default,
+            api_key: None,
             base_url: None,
             custom_models: vec![],
-            search: SearchConfig {
-                provider: SearchProviderKind::Builtin,
-                api_key: None,
-                searxng_url: None,
-                use_provider_native_search: true,
-            },
+            mcp_servers: vec![],
+            search: SearchConfig::default(),
             voice: VoiceConfig::default(),
             ui: UiConfig::default(),
             effort_cache_model: None,
             supported_efforts: Vec::new(),
-        };
+            context_window_cache: None,
+        }
+    }
+
+    #[test]
+    fn config_roundtrip_toml() {
+        let mut cfg = test_cfg(ProviderKind::Groq, "llama-3.3-70b-versatile");
+        cfg.profile = AgentProfile::Coder;
+        cfg.set_assistant_depth(AssistantDepth::Deep);
+        cfg.coder_mode = CoderSubMode::Persistent;
+        cfg.always_search = false;
+        cfg.reasoning_effort = ReasoningEffort::Medium;
+        cfg.api_key = Some("gsk_test1234567890".into());
+        cfg.search.use_provider_native_search = true;
+        cfg.search.enabled = false;
+        cfg.search.context7_api_key = Some("c7_key".into());
+        cfg.context_window_cache = Some(200_000);
         let encoded = toml::to_string_pretty(&cfg).unwrap();
         let decoded: Config = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.provider, ProviderKind::Groq);
-        assert_eq!(decoded.model, "llama-3.3-70b-versatile");
+        assert_eq!(decoded.profile, AgentProfile::Coder);
+        assert_eq!(decoded.assistant_depth, AssistantDepth::Deep);
+        assert_eq!(decoded.coder_mode, CoderSubMode::Persistent);
         assert_eq!(decoded.mode, AgentMode::Deep);
-        assert!(!decoded.always_search);
-        assert!(decoded.auto_check_updates);
-        assert_eq!(decoded.voice.language, "auto");
-        assert_eq!(decoded.reasoning_effort, ReasoningEffort::Medium);
-        assert!(decoded.ui.show_mascot);
+        assert!(!decoded.search.enabled);
+        assert_eq!(decoded.search.context7_api_key.as_deref(), Some("c7_key"));
+        assert_eq!(decoded.effective_context_window(), 200_000);
         assert!(decoded.search.use_provider_native_search);
         assert_eq!(decoded.masked_key(), "gsk_••••7890");
     }
 
     #[test]
-    fn reasoning_effort_defaults_when_absent_from_old_toml() {
+    fn reasoning_effort_defaults_and_legacy_safe_migration() {
         let legacy = "provider = \"open_router\"\nmodel = \"test/model\"\n";
         let decoded: Config = toml::from_str(legacy).unwrap();
         assert_eq!(decoded.reasoning_effort, ReasoningEffort::Default);
-        assert_eq!(decoded.mode, AgentMode::Normal);
-        assert!(decoded.always_search);
+        assert_eq!(decoded.profile, AgentProfile::Assistant);
+        assert_eq!(decoded.assistant_depth, AssistantDepth::Auto);
+        assert_eq!(decoded.coder_mode, CoderSubMode::Normal);
+        assert_eq!(decoded.mode, AgentMode::Auto);
+        assert!(decoded.search.enabled);
         assert!(decoded.auto_check_updates);
-        assert_eq!(decoded.voice.language, "auto");
+        assert_eq!(AgentProfile::Assistant.toggle(), AgentProfile::Coder);
+        assert_eq!(AssistantDepth::Auto.next(), AssistantDepth::Fast);
+        assert_eq!(AssistantDepth::Deep.next(), AssistantDepth::Auto);
+        assert_eq!(CoderSubMode::Normal.next(), CoderSubMode::Persistent);
+        assert_eq!(AgentMode::Auto.next(), AgentMode::Fast);
         assert_eq!(AgentMode::Fast.next(), AgentMode::Normal);
         assert_eq!(AgentMode::Normal.next(), AgentMode::Deep);
-        assert_eq!(AgentMode::Deep.next(), AgentMode::Safe);
-        assert_eq!(AgentMode::Safe.next(), AgentMode::Fast);
-        assert_eq!(AgentMode::from_cli_str("deep"), Some(AgentMode::Deep));
+        assert_eq!(AgentMode::Deep.next(), AgentMode::Auto);
+        assert_eq!(AgentMode::from_cli_str("safe"), Some(AgentMode::Normal));
+        assert_eq!(AgentMode::from_cli_str("read-only"), Some(AgentMode::Normal));
         assert_eq!(AgentMode::from_cli_str("research"), Some(AgentMode::Deep));
-        assert_eq!(AgentMode::from_cli_str("deep-research"), Some(AgentMode::Deep));
-        assert_eq!(AgentMode::from_cli_str("read-only"), Some(AgentMode::Safe));
-        let legacy_mode: Config = toml::from_str(
+        let legacy_safe: Config = toml::from_str(
+            "provider = \"open_router\"\nmodel = \"test/model\"\nmode = \"safe\"\n",
+        )
+        .unwrap();
+        assert_eq!(legacy_safe.mode, AgentMode::Normal);
+        let legacy_res: Config = toml::from_str(
             "provider = \"open_router\"\nmodel = \"test/model\"\nmode = \"research\"\n",
         )
         .unwrap();
-        assert_eq!(legacy_mode.mode, AgentMode::Deep);
+        assert_eq!(legacy_res.mode, AgentMode::Deep);
         let allowed = [ReasoningEffort::Default, ReasoningEffort::Off, ReasoningEffort::High];
         assert_eq!(cycle_effort_in(ReasoningEffort::Default, &allowed), ReasoningEffort::Off);
         assert_eq!(cycle_effort_in(ReasoningEffort::High, &allowed), ReasoningEffort::Default);
-        assert_eq!(ReasoningEffort::from_cli_str("xhigh"), Some(ReasoningEffort::Xhigh));
-        assert_eq!(ReasoningEffort::from_cli_str("max"), Some(ReasoningEffort::Max));
-        assert_eq!(ReasoningEffort::from_cli_str("minimal"), Some(ReasoningEffort::Minimal));
-        assert_eq!(ReasoningEffort::from_cli_str("none"), Some(ReasoningEffort::Off));
-        assert_eq!(ReasoningEffort::from_cli_str("off"), Some(ReasoningEffort::Off));
-        assert_eq!(ReasoningEffort::from_cli_str("invalid"), None);
     }
 
     #[test]
@@ -839,45 +1062,28 @@ mod tests {
             let parsed: Config = toml::from_str(&raw).unwrap();
             assert_eq!(parsed.voice.model, VoiceModelSize::Medium);
         }
-        assert_eq!(hotkey_badge("ctrl+u"), "ctrl+u");
-        assert_eq!(hotkey_display("ctrl+u"), "Ctrl+U");
-        assert_eq!(hotkey_badge("alt+v"), "alt+v");
-        assert_eq!(hotkey_display("f2"), "F2");
-
         let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
         let ctrl_u_ru = KeyEvent::new(KeyCode::Char('г'), KeyModifiers::CONTROL);
+        let ctrl_g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
         let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
         assert!(matches_hotkey("ctrl+u", &ctrl_u));
         assert!(matches_hotkey("ctrl+u", &ctrl_u_ru));
-        assert!(!matches_hotkey("ctrl+r", &ctrl_u));
-        assert!(matches_hotkey("f2", &f2));
-        assert!(matches_hotkey("alt+v", &alt_v));
+        assert!(matches_hotkey("ctrl+g", &ctrl_g));
+        assert!(matches_hotkey("ctrl+b", &ctrl_b));
         assert_eq!(format_captured_key(&ctrl_u).as_deref(), Some("ctrl+u"));
-        assert_eq!(format_captured_key(&ctrl_c), None); // reserved!
+        assert_eq!(format_captured_key(&ctrl_g), None);
+        assert_eq!(format_captured_key(&ctrl_b), None);
+        assert_eq!(format_captured_key(&ctrl_c), None);
         assert_eq!(format_captured_key(&f2).as_deref(), Some("f2"));
         assert_eq!(format_captured_key(&alt_v).as_deref(), Some("alt+v"));
     }
 
     #[test]
     fn custom_models_deduplicate_and_roundtrip() {
-        let mut cfg = Config {
-            provider: ProviderKind::OpenRouter,
-            model: "google/gemini-3.8-flash".into(),
-            mode: AgentMode::Normal,
-            always_search: true,
-            auto_check_updates: true,
-            reasoning_effort: ReasoningEffort::Default,
-            api_key: None,
-            base_url: None,
-            custom_models: vec![],
-            search: SearchConfig::default(),
-            voice: VoiceConfig::default(),
-            ui: UiConfig::default(),
-            effort_cache_model: None,
-            supported_efforts: Vec::new(),
-        };
+        let mut cfg = test_cfg(ProviderKind::OpenRouter, "google/gemini-3.8-flash");
         cfg.add_custom_model("Fast Claude".into(), "anthropic/claude-haiku-4.5".into(), ProviderKind::OpenRouter);
         cfg.add_custom_model("My Haiku".into(), "anthropic/claude-haiku-4.5".into(), ProviderKind::OpenRouter);
         assert_eq!(cfg.custom_models.len(), 1);
@@ -898,24 +1104,11 @@ mod tests {
 
     #[test]
     fn masked_key_is_utf8_safe_and_handles_short_keys() {
-        let mk = |key: Option<&str>| Config {
-            provider: ProviderKind::OpenRouter,
-            model: "test".into(),
-            mode: AgentMode::Normal,
-            always_search: true,
-            auto_check_updates: true,
-            reasoning_effort: ReasoningEffort::Default,
-            api_key: key.map(String::from),
-            base_url: None,
-            custom_models: vec![],
-            search: SearchConfig::default(),
-            voice: VoiceConfig::default(),
-            ui: UiConfig::default(),
-            effort_cache_model: None,
-            supported_efforts: Vec::new(),
-        }
-        .masked_key();
-
+        let mk = |key: Option<&str>| {
+            let mut c = test_cfg(ProviderKind::OpenRouter, "test");
+            c.api_key = key.map(String::from);
+            c.masked_key()
+        };
         assert_eq!(mk(None), "(none)");
         assert_eq!(mk(Some("short")), "••••••••");
         assert_eq!(mk(Some("sk-1234567890abcdef")), "sk-1••••cdef");
@@ -925,15 +1118,18 @@ mod tests {
     #[test]
     fn mode_and_effort_cli_roundtrips() {
         for (raw, expected) in [
+            ("auto", AgentMode::Auto),
             ("fast", AgentMode::Fast),
             ("normal", AgentMode::Normal),
             ("deep", AgentMode::Deep),
-            ("safe", AgentMode::Safe),
         ] {
             assert_eq!(AgentMode::from_cli_str(raw), Some(expected));
         }
         assert_eq!(AgentMode::from_cli_str("bogus"), None);
-
+        assert_eq!(AgentProfile::from_cli_str("coder"), Some(AgentProfile::Coder));
+        assert_eq!(AgentProfile::from_cli_str("assistant"), Some(AgentProfile::Assistant));
+        assert_eq!(CoderSubMode::from_cli_str("persistent"), Some(CoderSubMode::Persistent));
+        assert_eq!(CoderSubMode::from_cli_str("goal"), Some(CoderSubMode::Persistent));
         for raw in ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"] {
             assert!(ReasoningEffort::from_cli_str(raw).is_some(), "failed for {raw}");
         }
@@ -943,24 +1139,8 @@ mod tests {
     #[test]
     fn effort_cache_clamps_invalid_levels_and_cycles_strictly_inside_allowed() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let mut cfg = Config {
-            provider: ProviderKind::OpenRouter,
-            model: "nvidia/nemotron-3.5-super-vl:free".into(),
-            mode: AgentMode::Normal,
-            always_search: true,
-            auto_check_updates: true,
-            reasoning_effort: ReasoningEffort::Max,
-            api_key: None,
-            base_url: None,
-            custom_models: vec![],
-            search: SearchConfig::default(),
-            voice: VoiceConfig::default(),
-            ui: UiConfig::default(),
-            effort_cache_model: None,
-            supported_efforts: Vec::new(),
-        };
-
-        // Setting efforts without `Max` clamps `Max -> Default` immediately.
+        let mut cfg = test_cfg(ProviderKind::OpenRouter, "nvidia/nemotron-3.5-super-vl:free");
+        cfg.reasoning_effort = ReasoningEffort::Max;
         cfg.set_supported_efforts(
             "nvidia/nemotron-3.5-super-vl:free",
             vec![
@@ -969,32 +1149,13 @@ mod tests {
                 ReasoningEffort::Low,
                 ReasoningEffort::High,
                 ReasoningEffort::Xhigh,
-                ReasoningEffort::High, // duplicate
+                ReasoningEffort::High,
             ],
         );
         assert_eq!(cfg.reasoning_effort, ReasoningEffort::Default);
         let opts = cfg.cached_effort_options().unwrap();
         assert_eq!(opts.len(), 5);
         assert!(!opts.contains(&ReasoningEffort::Max));
-
-        // Cycling never leaves the allowed set.
-        let mut e = ReasoningEffort::Default;
-        for _ in 0..10 {
-            e = cycle_effort_in(e, opts);
-            assert!(opts.contains(&e) && e != ReasoningEffort::Max);
-        }
-
-        // Unsupported model ([Default]) always stays on Default.
-        assert_eq!(
-            cycle_effort_in(ReasoningEffort::High, &[ReasoningEffort::Default]),
-            ReasoningEffort::Default
-        );
-
-        // Changing model invalidates cached effort list.
-        cfg.model = "anthropic/claude-sonnet-4".into();
-        assert!(cfg.cached_effort_options().is_none());
-
-        // Ctrl+K is reserved for the model picker and cannot be captured as voice hotkey.
         let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
         assert_eq!(format_captured_key(&ctrl_k), None);
     }

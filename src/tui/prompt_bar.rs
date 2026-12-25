@@ -1,7 +1,8 @@
-use super::{UiError, UiResult, RAW_MODE_ACTIVE};
+use super::{UiError, UiResult, ALT_SCREEN_ACTIVE, RAW_MODE_ACTIVE};
 use crate::config::{
-    cycle_effort_in, cyrillic_to_latin_qwerty, hotkey_badge, matches_hotkey, AgentMode, Config,
-    ProviderKind, ReasoningEffort, VoiceConfig,
+    cycle_effort_in, cyrillic_to_latin_qwerty, hotkey_badge, matches_hotkey, AgentMode,
+    AgentProfile, AssistantDepth, CoderSubMode, Config, ProviderKind, ReasoningEffort,
+    VoiceConfig,
 };
 use crate::llm::models::{fallback_effort_spec, fetch_model_effort_spec};
 use crate::memory::{MemoryStore, MemoryTier};
@@ -9,14 +10,15 @@ use crate::voice::{
     active_engine_path, ensure_voice_ready, is_voice_ready, render_waveform_ansi, transcribe_wav,
     AudioRecorder, DownloadProgress,
 };
-use crossterm::cursor::{position as cursor_position, Hide, MoveTo, Show};
+use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     poll, read, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
     KeyEventKind, KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, size as term_size, Clear, ClearType,
+    disable_raw_mode, enable_raw_mode, size as term_size, Clear, ClearType, EnterAlternateScreen,
+    LeaveAlternateScreen,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -37,6 +39,8 @@ pub enum PromptBarAction {
     OpenSettings(u16),
     OpenModel(u16),
     OpenUndo(u16),
+    OpenSessions(u16),
+    OpenPlugins(u16),
     RunUpdate,
 }
 
@@ -66,6 +70,7 @@ pub enum DisplaySegment {
 }
 
 impl DisplaySegment {
+    #[allow(dead_code)]
     pub fn width(&self) -> usize {
         match self {
             DisplaySegment::Text(s) | DisplaySegment::PasteBadge(s) => s.width(),
@@ -352,18 +357,23 @@ impl RawGuard {
         enable_raw_mode().map_err(|e| UiError::Io(e.to_string()))?;
         RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
         let mut stdout = io::stdout();
-        execute!(stdout, Hide, EnableBracketedPaste).map_err(|e| {
-            let _ = execute!(stdout, DisableBracketedPaste, Show);
+        execute!(stdout, EnterAlternateScreen, Hide, EnableBracketedPaste).map_err(|e| {
+            let _ = execute!(stdout, LeaveAlternateScreen, DisableBracketedPaste, Show);
             let _ = disable_raw_mode();
+            ALT_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
             RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
             UiError::Io(e.to_string())
         })?;
+        ALT_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
         Ok(Self { active: true })
     }
 
     fn restore(&mut self) {
         if self.active {
             let mut stdout = io::stdout();
+            if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+                let _ = execute!(stdout, LeaveAlternateScreen);
+            }
             let _ = execute!(stdout, DisableBracketedPaste, Show);
             let _ = stdout.flush();
             let _ = disable_raw_mode();
@@ -402,6 +412,7 @@ pub async fn read_inline_query(
     }
 }
 
+#[allow(dead_code)]
 pub fn can_show_walker(show_mascot: bool, cols: u16, rows: u16) -> bool {
     show_mascot && cols >= 36 && rows >= 10
 }
@@ -733,6 +744,7 @@ enum BarVoiceState {
 /// Same in-place prompt bar with persistent mode/effort/always-search toggles,
 /// slash commands (`/settings`, `/model`, `/remember`, `/undo`, `/update`), voice dictation,
 /// pipe badge, and the cozy moonlit walker scene below.
+#[allow(clippy::too_many_arguments)]
 pub async fn read_inline_action(
     distro_tag: &str,
     model_tag: &str,
@@ -741,9 +753,10 @@ pub async fn read_inline_action(
     voice_cfg: &VoiceConfig,
     fixed_origin_y: Option<u16>,
 ) -> UiResult<PromptBarAction> {
-    let mut dummy_mode = AgentMode::Normal;
-    let mut dummy_effort = ReasoningEffort::Default;
-    let mut dummy_search = true;
+    let mut profile = AgentProfile::Assistant;
+    let mut depth = AssistantDepth::Auto;
+    let mut coder_mode = CoderSubMode::Normal;
+    let mut effort = ReasoningEffort::Default;
     read_inline_action_with_toggles(
         distro_tag,
         model_tag,
@@ -751,9 +764,10 @@ pub async fn read_inline_action(
         show_mascot,
         voice_cfg,
         fixed_origin_y,
-        &mut dummy_mode,
-        &mut dummy_effort,
-        &mut dummy_search,
+        &mut profile,
+        &mut depth,
+        &mut coder_mode,
+        &mut effort,
         vec![ReasoningEffort::Default],
         None,
         None,
@@ -772,7 +786,9 @@ pub async fn read_inline_action_with_cfg(
     let model_tag = cfg.model.clone();
     let show_mascot = cfg.ui.show_mascot;
     let voice_cfg = cfg.voice.clone();
-    let mut mode = cfg.mode;
+    let mut profile = cfg.profile;
+    let mut depth = cfg.assistant_depth;
+    let mut coder_mode = cfg.coder_mode;
     let (initial_allowed, bg_target) = match cfg.cached_effort_options() {
         Some(opts) => (opts.to_vec(), None),
         None => (
@@ -790,7 +806,6 @@ pub async fn read_inline_action_with_cfg(
     } else {
         ReasoningEffort::Default
     };
-    let mut always_search = cfg.always_search;
     let res = read_inline_action_with_toggles(
         distro_tag,
         &model_tag,
@@ -798,19 +813,25 @@ pub async fn read_inline_action_with_cfg(
         show_mascot,
         &voice_cfg,
         fixed_origin_y,
-        &mut mode,
+        &mut profile,
+        &mut depth,
+        &mut coder_mode,
         &mut effort,
-        &mut always_search,
         initial_allowed,
         bg_target,
         pipe_lines,
         true,
     )
     .await;
-    if mode != cfg.mode || effort != cfg.reasoning_effort || always_search != cfg.always_search {
-        cfg.mode = mode;
+    if profile != cfg.profile
+        || depth != cfg.assistant_depth
+        || coder_mode != cfg.coder_mode
+        || effort != cfg.reasoning_effort
+    {
+        cfg.profile = profile;
+        cfg.set_assistant_depth(depth);
+        cfg.coder_mode = coder_mode;
         cfg.reasoning_effort = effort;
-        cfg.always_search = always_search;
         let _ = cfg.save();
     }
     res
@@ -823,47 +844,18 @@ async fn read_inline_action_with_toggles(
     prefill: Option<&str>,
     show_mascot: bool,
     voice_cfg: &VoiceConfig,
-    fixed_origin_y: Option<u16>,
-    mode: &mut AgentMode,
+    _fixed_origin_y: Option<u16>,
+    profile: &mut AgentProfile,
+    depth: &mut AssistantDepth,
+    coder_mode: &mut CoderSubMode,
     effort: &mut ReasoningEffort,
-    always_search: &mut bool,
     mut allowed_efforts: Vec<ReasoningEffort>,
     effort_fetch_target: Option<(ProviderKind, String, Option<String>, String)>,
     pipe_lines: Option<usize>,
     persist_on_toggle: bool,
 ) -> UiResult<PromptBarAction> {
     let mut guard = RawGuard::enable()?;
-
-    let reserve_rows = |w: u16, h: u16| -> u16 {
-        let bottom_pad: u16 = if h >= 12 { 2 } else { 0 };
-        if can_show_walker(show_mascot, w, h) {
-            8 + bottom_pad // input (1) + sky/walker (4) + ground (1) + toggle grid (2) + bottom margin
-        } else {
-            3 + bottom_pad // input (1) + toggle grid (2) + bottom margin
-        }
-    };
-
-    // Query cursor position BEFORE any loop so CPR replies are clean.
     let (init_w, init_h) = term_size().unwrap_or((80, 24));
-    let init_res = reserve_rows(init_w, init_h);
-    let mut origin_y = match fixed_origin_y {
-        Some(y) => y,
-        None => {
-            let (_, cur_y) = cursor_position().unwrap_or((0, 0));
-            cur_y.saturating_sub(1)
-        }
-    };
-    if origin_y.saturating_add(init_res) > init_h {
-        let need = origin_y.saturating_add(init_res).saturating_sub(init_h) as usize;
-        let mut stdout = io::stdout();
-        // Move to the bottom row FIRST so every `\n` scrolls the terminal by exactly 1 line,
-        // preserving 100% of shell output above `origin_y`.
-        let _ = execute!(stdout, MoveTo(0, init_h.saturating_sub(1)));
-        let _ = write!(stdout, "{}", "\n".repeat(need));
-        let _ = stdout.flush();
-        origin_y = init_h.saturating_sub(init_res);
-    }
-
     let mut state = PromptLineState::new(prefill);
     let mut tick: usize = 0;
     let mut last_anim = Instant::now();
@@ -882,126 +874,55 @@ async fn read_inline_action_with_toggles(
         })
     });
 
-    let persist_toggles = |m: AgentMode, e: ReasoningEffort, s: bool| {
+    let persist_toggles = |p: AgentProfile, d: AssistantDepth, cm: CoderSubMode, e: ReasoningEffort| {
         if persist_on_toggle {
             if let Ok(Some(mut disk_cfg)) = Config::load() {
-                disk_cfg.mode = m;
+                disk_cfg.profile = p;
+                disk_cfg.set_assistant_depth(d);
+                disk_cfg.coder_mode = cm;
                 disk_cfg.reasoning_effort = e;
-                disk_cfg.always_search = s;
                 let _ = disk_cfg.save();
             }
         }
     };
 
-    let draw = |origin_y: u16,
+    let draw = |_origin_y: u16,
                 state: &PromptLineState,
                 voice_state: &BarVoiceState,
                 notice: Option<&str>,
                 walker: &WalkerState,
-                mode: AgentMode,
+                prof: AgentProfile,
+                dep: AssistantDepth,
+                cmode: CoderSubMode,
                 effort: ReasoningEffort,
                 effort_supported: bool,
-                always_search: bool,
                 w: u16,
                 h: u16,
                 tick: usize| {
-        let ccol = match voice_state {
-            BarVoiceState::Idle => render_bar(
-                origin_y,
-                distro_tag,
-                model_tag,
-                state,
-                tick,
-                false,
-                &voice_badge,
-                notice,
-                pipe_lines,
-            ),
-            BarVoiceState::Downloading { progress, .. } => {
-                let (stage, dl, tot, pct) = progress.snapshot();
-                render_voice_download_bar(origin_y, &stage, dl, tot, pct, w as usize)
-            }
-            BarVoiceState::Recording {
-                recorder,
-                started_at,
-            } => {
-                let bars = recorder.equalizer_bars();
-                render_voice_recording_bar(
-                    origin_y,
-                    started_at.elapsed().as_secs(),
-                    &bars,
-                    tick,
-                    w as usize,
-                    &voice_badge,
-                )
-            }
-            BarVoiceState::Transcribing { .. } => {
-                render_voice_transcribing_bar(origin_y, tick, w as usize)
-            }
-        };
-        let walker_on = can_show_walker(show_mascot, w, h) && origin_y + 7 < h;
-        if walker_on {
-            let listening = matches!(voice_state, BarVoiceState::Recording { .. });
-            let loud = match voice_state {
-                BarVoiceState::Recording { recorder, .. } => {
-                    recorder.equalizer_bars().iter().copied().max().unwrap_or(0) >= 4
-                }
-                _ => false,
-            };
-            render_walker_scene_ex(
-                origin_y,
-                walker,
-                ccol,
-                w,
-                tick,
-                seed as usize,
-                listening,
-                loud,
-            );
-            render_toggle_grid(
-                origin_y + 6,
-                origin_y + 7,
-                mode,
-                model_tag,
-                effort,
-                effort_supported,
-                always_search,
-                &voice_badge,
-                w as usize,
-                h,
-            );
-        } else if origin_y + 2 < h {
-            render_toggle_grid(
-                origin_y + 1,
-                origin_y + 2,
-                mode,
-                model_tag,
-                effort,
-                effort_supported,
-                always_search,
-                &voice_badge,
-                w as usize,
-                h,
-            );
-        }
+        draw_fullscreen_prompt(
+            distro_tag,
+            model_tag,
+            state,
+            voice_state,
+            notice,
+            walker,
+            prof,
+            dep,
+            cmode,
+            effort,
+            effort_supported,
+            show_mascot,
+            &voice_badge,
+            pipe_lines,
+            seed as usize,
+            w,
+            h,
+            tick,
+        );
     };
 
-    draw(
-        origin_y,
-        &state,
-        &voice_state,
-        None,
-        &walker,
-        *mode,
-        *effort,
-        allowed_efforts.len() > 1,
-        *always_search,
-        init_w,
-        init_h,
-        tick,
-    );
+    draw(0, &state, &voice_state, None, &walker, *profile, *depth, *coder_mode, *effort, allowed_efforts.len() > 1, init_w, init_h, tick);
 
-    // Synchronous poll/read (no EventStream background thread) so CPR replies stay clean.
     loop {
         if let Some((_, expires)) = &status_notice {
             if Instant::now() >= *expires {
@@ -1009,7 +930,6 @@ async fn read_inline_action_with_toggles(
             }
         }
 
-        // Poll background provider effort-spec fetch (non-blocking).
         if let Some(ref task) = effort_fetch_task {
             if task.is_finished() {
                 if let Some(handle) = effort_fetch_task.take() {
@@ -1036,7 +956,6 @@ async fn read_inline_action_with_toggles(
             }
         }
 
-        // Poll async voice tasks (download / transcription)
         let mut transition: Option<BarVoiceState> = None;
         match &mut voice_state {
             BarVoiceState::Downloading { task, .. } if task.is_finished() => {
@@ -1105,10 +1024,7 @@ async fn read_inline_action_with_toggles(
                         Event::Paste(text) if matches!(voice_state, BarVoiceState::Idle) => {
                             state.insert_paste(text);
                         }
-                        Event::Resize(w, h) => {
-                            let reserve = reserve_rows(w, h);
-                            origin_y = origin_y.min(h.saturating_sub(reserve));
-                            clear_from(origin_y);
+                        Event::Resize(w, _h) => {
                             walker.clamp_to_width(w as usize);
                         }
                         _ => {}
@@ -1118,23 +1034,10 @@ async fn read_inline_action_with_toggles(
                         tick = tick.wrapping_add(1);
                         last_anim = Instant::now();
                         if !matches!(voice_state, BarVoiceState::Recording { .. }) {
-                            walker.step(w as usize, tick);
+                            walker.step(w.saturating_sub(4) as usize, tick);
                         }
                     }
-                    draw(
-                        origin_y,
-                        &state,
-                        &voice_state,
-                        status_notice.as_ref().map(|(s, _)| s.as_str()),
-                        &walker,
-                        *mode,
-                        *effort,
-                        allowed_efforts.len() > 1,
-                        *always_search,
-                        w,
-                        h,
-                        tick,
-                    );
+                    draw(0, &state, &voice_state, status_notice.as_ref().map(|(s, _)| s.as_str()), &walker, *profile, *depth, *coder_mode, *effort, allowed_efforts.len() > 1, w, h, tick);
                     continue;
                 };
                 if key.kind == KeyEventKind::Release {
@@ -1148,12 +1051,10 @@ async fn read_inline_action_with_toggles(
                         BarVoiceState::Transcribing { task } => task.abort(),
                         BarVoiceState::Idle => {}
                     }
-                    clear_from(origin_y);
                     guard.restore();
                     return Err(UiError::Cancelled);
                 }
 
-                // Voice state machine key handling
                 let is_voice_key = matches_hotkey(&voice_cfg.hotkey, &key);
                 match &mut voice_state {
                     BarVoiceState::Downloading { .. } | BarVoiceState::Transcribing { .. } => {
@@ -1198,7 +1099,6 @@ async fn read_inline_action_with_toggles(
                     }
                     BarVoiceState::Idle => {
                         if key.code == KeyCode::Esc && state.is_empty() {
-                            clear_from(origin_y);
                             guard.restore();
                             return Err(UiError::Cancelled);
                         }
@@ -1206,24 +1106,25 @@ async fn read_inline_action_with_toggles(
                             if let Some(t) = effort_fetch_task.take() {
                                 t.abort();
                             }
-                            clear_from(origin_y);
                             guard.restore();
-                            return Ok(PromptBarAction::OpenSettings(origin_y));
+                            return Ok(PromptBarAction::OpenSettings(0));
                         }
                         if is_ctrl(&key, 'k') {
                             if let Some(t) = effort_fetch_task.take() {
                                 t.abort();
                             }
-                            clear_from(origin_y);
                             guard.restore();
-                            return Ok(PromptBarAction::OpenModel(origin_y));
+                            return Ok(PromptBarAction::OpenModel(0));
                         }
-                        if key.code == KeyCode::Tab
-                            || key.code == KeyCode::BackTab
-                            || is_alt(&key, 'm')
-                        {
-                            *mode = mode.next();
-                            persist_toggles(*mode, *effort, *always_search);
+                        if key.code == KeyCode::Tab || key.code == KeyCode::BackTab {
+                            *profile = profile.toggle();
+                            persist_toggles(*profile, *depth, *coder_mode, *effort);
+                        } else if is_ctrl(&key, 'g') || is_alt(&key, 'm') {
+                            match *profile {
+                                AgentProfile::Assistant => *depth = depth.next(),
+                                AgentProfile::Coder => *coder_mode = coder_mode.next(),
+                            }
+                            persist_toggles(*profile, *depth, *coder_mode, *effort);
                         } else if is_ctrl(&key, 't') || is_alt(&key, 'e') {
                             if allowed_efforts.len() <= 1 {
                                 *effort = ReasoningEffort::Default;
@@ -1233,11 +1134,8 @@ async fn read_inline_action_with_toggles(
                                 ));
                             } else {
                                 *effort = cycle_effort_in(*effort, &allowed_efforts);
-                                persist_toggles(*mode, *effort, *always_search);
+                                persist_toggles(*profile, *depth, *coder_mode, *effort);
                             }
-                        } else if is_ctrl(&key, 'f') || is_alt(&key, 's') {
-                            *always_search = !*always_search;
-                            persist_toggles(*mode, *effort, *always_search);
                         } else if is_voice_key {
                             status_notice = None;
                             if is_voice_ready(voice_cfg.model) {
@@ -1278,27 +1176,32 @@ async fn read_inline_action_with_toggles(
                                             Instant::now() + Duration::from_secs(2),
                                         ));
                                     } else if !query.is_empty() {
-                                        clear_from(origin_y);
                                         guard.restore();
                                         if query.eq_ignore_ascii_case("/settings")
                                             || query.eq_ignore_ascii_case("/config")
                                         {
-                                            return Ok(PromptBarAction::OpenSettings(origin_y));
+                                            return Ok(PromptBarAction::OpenSettings(0));
                                         }
                                         if query.eq_ignore_ascii_case("/model")
                                             || query.eq_ignore_ascii_case("/models")
                                         {
-                                            return Ok(PromptBarAction::OpenModel(origin_y));
+                                            return Ok(PromptBarAction::OpenModel(0));
                                         }
                                         if query.eq_ignore_ascii_case("/undo") {
-                                            return Ok(PromptBarAction::OpenUndo(origin_y));
+                                            return Ok(PromptBarAction::OpenUndo(0));
+                                        }
+                                        if query.eq_ignore_ascii_case("/sessions") {
+                                            return Ok(PromptBarAction::OpenSessions(0));
+                                        }
+                                        if query.eq_ignore_ascii_case("/plugins") {
+                                            return Ok(PromptBarAction::OpenPlugins(0));
                                         }
                                         if query.eq_ignore_ascii_case("/update") {
                                             return Ok(PromptBarAction::RunUpdate);
                                         }
                                         return Ok(PromptBarAction::Query(PromptBarResult {
                                             query,
-                                            origin_y,
+                                            origin_y: 0,
                                         }));
                                     }
                                 }
@@ -1315,23 +1218,10 @@ async fn read_inline_action_with_toggles(
                     tick = tick.wrapping_add(1);
                     last_anim = Instant::now();
                     if !matches!(voice_state, BarVoiceState::Recording { .. }) {
-                        walker.step(w as usize, tick);
+                        walker.step(w.saturating_sub(4) as usize, tick);
                     }
                 }
-                draw(
-                    origin_y,
-                    &state,
-                    &voice_state,
-                    status_notice.as_ref().map(|(s, _)| s.as_str()),
-                    &walker,
-                    *mode,
-                    *effort,
-                    allowed_efforts.len() > 1,
-                    *always_search,
-                    w,
-                    h,
-                    tick,
-                );
+                draw(0, &state, &voice_state, status_notice.as_ref().map(|(s, _)| s.as_str()), &walker, *profile, *depth, *coder_mode, *effort, allowed_efforts.len() > 1, w, h, tick);
             }
             Ok(false) => {
                 let (w, h) = term_size().unwrap_or((80, 24));
@@ -1339,23 +1229,10 @@ async fn read_inline_action_with_toggles(
                     tick = tick.wrapping_add(1);
                     last_anim = Instant::now();
                     if !matches!(voice_state, BarVoiceState::Recording { .. }) {
-                        walker.step(w as usize, tick);
+                        walker.step(w.saturating_sub(4) as usize, tick);
                     }
                 }
-                draw(
-                    origin_y,
-                    &state,
-                    &voice_state,
-                    status_notice.as_ref().map(|(s, _)| s.as_str()),
-                    &walker,
-                    *mode,
-                    *effort,
-                    allowed_efforts.len() > 1,
-                    *always_search,
-                    w,
-                    h,
-                    tick,
-                );
+                draw(0, &state, &voice_state, status_notice.as_ref().map(|(s, _)| s.as_str()), &walker, *profile, *depth, *coder_mode, *effort, allowed_efforts.len() > 1, w, h, tick);
                 if async_voice_busy {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
@@ -1368,6 +1245,365 @@ async fn read_inline_action_with_toggles(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_fullscreen_prompt(
+    distro_tag: &str,
+    model_tag: &str,
+    state: &PromptLineState,
+    voice_state: &BarVoiceState,
+    notice: Option<&str>,
+    walker: &WalkerState,
+    profile: AgentProfile,
+    depth: AssistantDepth,
+    coder_mode: CoderSubMode,
+    effort: ReasoningEffort,
+    effort_supported: bool,
+    show_mascot: bool,
+    voice_badge: &str,
+    pipe_lines: Option<usize>,
+    seed: usize,
+    w: u16,
+    h: u16,
+    tick: usize,
+) {
+    let mut stdout = io::stdout();
+    let _ = write!(stdout, "\x1b[?2026h");
+    if w < 34 || h < 9 {
+        let _ = execute!(stdout, Clear(ClearType::All));
+        let l1: String = "terminal too small".chars().take(w as usize).collect();
+        let l2_raw = format!("{w}x{h} · min 34x9");
+        let l2: String = l2_raw.chars().take(w as usize).collect();
+        let y1 = (h / 2).saturating_sub(1);
+        let y2 = (y1 + 1).min(h.saturating_sub(1));
+        let x1 = (w as usize).saturating_sub(l1.width()) / 2;
+        let x2 = (w as usize).saturating_sub(l2.width()) / 2;
+        let _ = execute!(stdout, MoveTo(x1 as u16, y1));
+        let _ = write!(stdout, "\x1b[1;38;2;245;158;11m{l1}\x1b[0m");
+        if y2 != y1 {
+            let _ = execute!(stdout, MoveTo(x2 as u16, y2));
+            let _ = write!(stdout, "\x1b[38;2;148;163;184m{l2}\x1b[0m");
+        }
+        let _ = write!(stdout, "\x1b[?2026l");
+        let _ = stdout.flush();
+        return;
+    }
+
+    let inner_w = (w as usize).saturating_sub(4);
+    let inner_x = 2u16;
+    let border_col = "\x1b[38;2;58;62;86m";
+    let reset = "\x1b[0m";
+
+    // Layout rows computed upfront so header only shows inline mini-face when walker scene is hidden.
+    let dock_rows: u16 = if inner_w >= 72 { 2 } else if inner_w >= 44 { 3 } else { 2 };
+    let input_y = h.saturating_sub(2 + dock_rows + 1);
+    let ground_y = input_y.saturating_sub(1);
+    let sky_top_y = 2u16;
+    let show_walker = show_mascot && ground_y >= sky_top_y + 4;
+
+    // Draw full-screen rounded outer frame border
+    let top_line = format!("{border_col}╭{}╮{reset}", "─".repeat((w as usize).saturating_sub(2)));
+    let bot_line = format!("{border_col}╰{}╯{reset}", "─".repeat((w as usize).saturating_sub(2)));
+    let _ = execute!(stdout, MoveTo(0, 0));
+    let _ = write!(stdout, "{top_line}");
+    for y in 1..h.saturating_sub(1) {
+        let _ = execute!(stdout, MoveTo(0, y));
+        let _ = write!(stdout, "{border_col}│{reset}{}{border_col}│{reset}", " ".repeat((w as usize).saturating_sub(2)));
+    }
+    let _ = execute!(stdout, MoveTo(0, h.saturating_sub(1)));
+    let _ = write!(stdout, "{bot_line}");
+
+    // Header row inside frame (y = 1)
+    let prof_bg = if profile == AgentProfile::Coder { "56;189;248" } else { "167;139;250" };
+    let sub_lbl = match profile {
+        AgentProfile::Assistant => depth.display_name(),
+        AgentProfile::Coder => coder_mode.display_name(),
+    };
+    let sub_fg = match (profile, sub_lbl) {
+        (AgentProfile::Coder, "persistent") => "245;158;11",
+        (_, "deep") | (_, "auto") => "196;181;253",
+        (_, "fast") => "103;232;249",
+        _ => "148;163;184",
+    };
+    let _ = execute!(stdout, MoveTo(inner_x, 1));
+    let mut header = format!(
+        "\x1b[1;38;2;15;23;42;48;2;192;132;252m kiko {reset} \x1b[1;38;2;15;23;42;48;2;56;189;248m {distro_tag} {reset} \x1b[1;38;2;15;23;42;48;2;{prof_bg}m {} {reset} \x1b[1;38;2;{sub_fg};48;2;34;37;54m {sub_lbl} {reset}",
+        profile.display_name()
+    );
+    let mut used_h = 6 + 1 + distro_tag.width() + 2 + 1 + profile.display_name().len() + 2 + 1 + sub_lbl.len() + 2;
+    if let Some(pl) = pipe_lines {
+        let p_chip = format!(" pipe:{pl}L ");
+        if used_h + p_chip.len() + 2 <= inner_w {
+            header.push_str(&format!(" \x1b[1;38;2;103;232;249;48;2;24;54;66m{p_chip}{reset}"));
+            used_h += 1 + p_chip.len();
+        }
+    }
+    if show_mascot && !show_walker {
+        let face = if profile == AgentProfile::Coder { "▪•‿•▪" } else { "▐•‿•▌" };
+        if used_h + 7 <= inner_w {
+            header.push_str(&format!(" \x1b[38;2;{prof_bg}m{face}{reset}"));
+            used_h += 6;
+        }
+    }
+    let m_short = short_model_label(model_tag, if inner_w >= 110 { 32 } else { 20 });
+    let m_pill_w = m_short.width() + 2;
+    if inner_w > used_h + m_pill_w + 2 {
+        let gap = inner_w - used_h - m_pill_w;
+        header.push_str(&format!("{}\x1b[38;2;148;163;184;48;2;34;37;54m {m_short} {reset}", " ".repeat(gap)));
+    }
+    let _ = write!(stdout, "{header}");
+
+    // Starry sky + roaming Kiko walker centered cleanly above ground
+    if show_walker {
+        for sy in sky_top_y..ground_y {
+            let _ = execute!(stdout, MoveTo(inner_x, sy));
+            let row_sky = format_sky_row(sy as usize, inner_w, tick, seed, None);
+            let _ = write!(stdout, "{row_sky}");
+        }
+        let max_pad = inner_w.saturating_sub(10);
+        let pad = (walker.x.max(0) as usize).min(max_pad);
+        let listening = matches!(voice_state, BarVoiceState::Recording { .. });
+        let (eyes, feet) = if listening {
+            ("◉‿◉", "▀▘ ▝▀")
+        } else {
+            walker_expression(walker, (inner_w / 2).min(pad + 4), tick)
+        };
+        let body_rgb = if profile == AgentProfile::Coder && coder_mode == CoderSubMode::Persistent {
+            "245;158;11"
+        } else if profile == AgentProfile::Coder {
+            "56;189;248"
+        } else {
+            "167;139;250"
+        };
+        let feet_rgb = if profile == AgentProfile::Coder { "52;211;153" } else { "129;140;248" };
+        let cap_glyph = if profile == AgentProfile::Coder { "▪▄▄▄▄▄▪" } else { " ▄▄▄▄▄ " };
+        let hop_off: u16 = if !listening && walker.hopping && ground_y >= sky_top_y + 5 { 1 } else { 0 };
+        let base_y = ground_y.saturating_sub(3 + hop_off);
+        let _ = execute!(stdout, MoveTo(inner_x + pad as u16, base_y));
+        let _ = write!(stdout, " \x1b[38;2;{body_rgb}m{cap_glyph}{reset}");
+        let _ = execute!(stdout, MoveTo(inner_x + pad as u16, base_y + 1));
+        let _ = write!(stdout, " \x1b[38;2;{body_rgb}m▐\x1b[1;38;2;{body_rgb};48;2;28;31;46m {eyes} {reset}\x1b[38;2;{body_rgb}m▌{reset}");
+        let _ = execute!(stdout, MoveTo(inner_x + pad as u16, base_y + 2));
+        let _ = write!(stdout, "  \x1b[38;2;{feet_rgb}m{feet}{reset}");
+        if hop_off == 1 {
+            let _ = execute!(stdout, MoveTo(inner_x + pad as u16, ground_y.saturating_sub(1)));
+            let _ = write!(stdout, "  \x1b[38;2;58;64;92m·····{reset}");
+        }
+    }
+
+    // Live `/` workflow or `@` plugin hint strip on ground_y when typing a directive
+    let directive_hints: Option<Vec<&'static str>> = if matches!(voice_state, BarVoiceState::Idle) {
+        let raw = state.text();
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with('/') && !trimmed.contains(' ') {
+            const SLASH_CMDS: &[&str] = &[
+                "/teamwork",
+                "/deep_research",
+                "/goal",
+                "/sessions",
+                "/plugins",
+                "/settings",
+                "/model",
+                "/undo",
+                "/remember",
+                "/update",
+            ];
+            let q = trimmed.to_ascii_lowercase();
+            let hits: Vec<&'static str> = SLASH_CMDS
+                .iter()
+                .copied()
+                .filter(|c| c.starts_with(&q))
+                .collect();
+            if hits.is_empty() { None } else { Some(hits) }
+        } else {
+            let last_tok = raw.split_whitespace().last().unwrap_or("");
+            if last_tok.starts_with('@') && !raw.ends_with(' ') {
+                const AT_PLUGINS: &[&str] = &[
+                    "@xlsx",
+                    "@docx",
+                    "@pptx",
+                    "@pdf",
+                    "@docs",
+                    "@playtest",
+                    "@reviewer",
+                    "@search",
+                    "@mcp",
+                ];
+                let q = last_tok.to_ascii_lowercase();
+                let hits: Vec<&'static str> = AT_PLUGINS
+                    .iter()
+                    .copied()
+                    .filter(|p| p.starts_with(&q))
+                    .collect();
+                if hits.is_empty() { None } else { Some(hits) }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Moonlit ground line, or live `/` / `@` completion strip when typing a directive
+    if ground_y > 1 && ground_y < input_y {
+        let _ = execute!(stdout, MoveTo(inner_x, ground_y));
+        if let Some(hits) = directive_hints {
+            let accent_rgb = if hits[0].starts_with('/') { "196;181;253" } else { "103;232;249" };
+            let mut used = 0usize;
+            let mut strip = String::new();
+            for (idx, h_item) in hits.iter().enumerate() {
+                let sep = if idx == 0 { 0 } else { 2 };
+                if used + sep + h_item.len() > inner_w {
+                    break;
+                }
+                if idx > 0 {
+                    strip.push_str("  ");
+                }
+                if idx == 0 {
+                    strip.push_str(&format!("\x1b[1;38;2;{accent_rgb}m{h_item}{reset}"));
+                } else {
+                    strip.push_str(&format!("\x1b[38;2;100;116;139m{h_item}{reset}"));
+                }
+                used += sep + h_item.len();
+            }
+            let _ = write!(stdout, "{strip}");
+        } else {
+            let mut g = String::with_capacity(inner_w * 2);
+            for col in 0..inner_w {
+                if (col + seed) % 19 == 0 {
+                    g.push_str("\x1b[38;2;76;84;122m╵\x1b[0m");
+                } else if (col + seed) % 13 == 0 {
+                    g.push_str("\x1b[38;2;64;72;104m·\x1b[0m");
+                } else {
+                    g.push_str("\x1b[38;2;46;50;74m─\x1b[0m");
+                }
+            }
+            let _ = write!(stdout, "{g}");
+        }
+    }
+
+    // Input bar line inside frame
+    let _ = execute!(stdout, MoveTo(inner_x, input_y));
+    match voice_state {
+        BarVoiceState::Downloading { progress, .. } => {
+            let (stage, dl, tot, pct) = progress.snapshot();
+            let filled = (pct.min(100) as usize * 10) / 100;
+            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+            let _ = write!(stdout, "\x1b[1;38;2;244;114;182m↓ {stage}{reset} \x1b[38;2;196;181;253m{bar}{reset} {pct}% ({:.1}/{:.1} MB)", dl as f64 / 1e6, tot as f64 / 1e6);
+        }
+        BarVoiceState::Recording { recorder, started_at } => {
+            let bars = recorder.equalizer_bars();
+            let eq = render_waveform_ansi(&bars, tick);
+            let secs = started_at.elapsed().as_secs();
+            let _ = write!(stdout, "\x1b[1;38;2;244;114;182m● {}:{:02}{reset} {eq} \x1b[38;2;148;163;184mlistening...{reset}", secs / 60, secs % 60);
+        }
+        BarVoiceState::Transcribing { .. } => {
+            let _ = write!(stdout, "\x1b[38;2;192;132;252mtranscribing...{reset}");
+        }
+        BarVoiceState::Idle => {
+            let placeholder = if profile == AgentProfile::Coder {
+                "ask, /goal <task>, /teamwork, or @playtest..."
+            } else {
+                "ask anything, /deep_research, or @xlsx..."
+            };
+            let p_avail = inner_w.saturating_sub(12);
+            if let Some(n) = notice {
+                let _ = write!(stdout, "\x1b[1;38;2;{prof_bg}m»{reset} \x1b[38;2;245;158;11m{}{reset}", n.chars().take(p_avail).collect::<String>());
+            } else if state.is_empty() {
+                let cur = if (tick / 7) % 2 == 0 { "\x1b[38;2;192;132;252m▏\x1b[0m" } else { " " };
+                let ph: String = placeholder.chars().take(p_avail.saturating_sub(1)).collect();
+                let _ = write!(stdout, "\x1b[1;38;2;{prof_bg}m»{reset} {cur}\x1b[38;2;100;116;139m{ph}{reset}");
+            } else {
+                let segs = state.visible_segments(p_avail.max(4));
+                let _ = write!(stdout, "\x1b[1;38;2;{prof_bg}m»{reset} ");
+                for seg in &segs.0 {
+                    match seg {
+                        DisplaySegment::Text(s) => {
+                            let _ = write!(stdout, "\x1b[38;2;248;250;252m{s}{reset}");
+                        }
+                        DisplaySegment::PasteBadge(b) => {
+                            let _ = write!(stdout, "\x1b[38;2;103;232;249;48;2;24;54;66m{b}{reset}");
+                        }
+                    }
+                }
+                let _ = write!(stdout, "\x1b[38;2;192;132;252m▏{reset}");
+            }
+        }
+    }
+
+    // Responsive controls dock (NO ctrl+f web toggle!)
+    let eff_lbl = if effort_supported { effort.display_name() } else { "n/a" };
+    let y1 = input_y + 1;
+    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    if inner_w >= 72 {
+        let col1_w = 20usize; // "ctrl+g " (7) + value (<=10) + 3 gutter
+        let model_max = inner_w.saturating_sub(54).clamp(16, 30);
+        let m_lbl = short_model_label(model_tag, model_max);
+        let voice_key_pad = format!("{voice_badge:<6}");
+        let right1_w = voice_key_pad.width() + 1 + "voice".len();
+        let right2_w = 6 + 1 + "settings".len();
+        let right_col_w = right1_w.max(right2_w);
+        let show_ver = inner_w >= col1_w + 8 + model_max + 2 + right_col_w + 2 + ver.len();
+        let ver_reserve = if show_ver { ver.len() + 2 } else { 0 };
+        let col2_w = inner_w.saturating_sub(col1_w + right_col_w + ver_reserve + 2);
+        let m_shown = short_model_label(model_tag, col2_w.saturating_sub(8).clamp(12, model_max));
+        let _ = m_lbl;
+
+        let p_lbl = profile.display_name();
+        let used1_c1 = 7 + p_lbl.len();
+        let gap1_c1 = col1_w.saturating_sub(used1_c1).max(2);
+        let used1_c2 = 8 + m_shown.width();
+        let left1_plain = used1_c1 + gap1_c1 + used1_c2;
+        let right1_target = if show_ver {
+            inner_w.saturating_sub(right_col_w + ver_reserve)
+        } else {
+            inner_w.saturating_sub(right_col_w)
+        };
+        let gap1_r = right1_target.saturating_sub(left1_plain).max(2);
+        let r1 = format!(
+            "\x1b[38;2;148;163;184mtab{reset}    \x1b[1;38;2;{prof_bg}m{p_lbl}{reset}{}\x1b[38;2;148;163;184mctrl+k{reset}  \x1b[38;2;226;232;240m{m_shown}{reset}{}\x1b[38;2;244;114;182m{voice_key_pad}{reset} \x1b[38;2;100;116;139mvoice{reset}",
+            " ".repeat(gap1_c1),
+            " ".repeat(gap1_r),
+        );
+
+        let used2_c1 = 7 + sub_lbl.len();
+        let gap2_c1 = col1_w.saturating_sub(used2_c1).max(2);
+        let used2_c2 = 8 + eff_lbl.len();
+        let left2_plain = used2_c1 + gap2_c1 + used2_c2;
+        let gap2_r = right1_target.saturating_sub(left2_plain).max(2);
+        let r2 = format!(
+            "\x1b[38;2;148;163;184mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}{}\x1b[38;2;148;163;184mctrl+t{reset}  \x1b[38;2;196;181;253m{eff_lbl}{reset}{}\x1b[38;2;148;163;184mctrl+p{reset} \x1b[38;2;100;116;139msettings{reset}",
+            " ".repeat(gap2_c1),
+            " ".repeat(gap2_r),
+        );
+
+        let _ = execute!(stdout, MoveTo(inner_x, y1));
+        let _ = write!(stdout, "{r1}");
+        let _ = execute!(stdout, MoveTo(inner_x, y1 + 1));
+        let _ = write!(stdout, "{r2}");
+        if show_ver {
+            let ver_x = inner_x + inner_w.saturating_sub(ver.len()) as u16;
+            let _ = execute!(stdout, MoveTo(ver_x, y1 + 1));
+            let _ = write!(stdout, "\x1b[38;2;71;85;105m{ver}{reset}");
+        }
+    } else if inner_w >= 44 {
+        let _ = execute!(stdout, MoveTo(inner_x, y1));
+        let _ = write!(stdout, "\x1b[38;2;148;163;184mtab{reset} \x1b[1;38;2;{prof_bg}m{}{reset}  \x1b[38;2;148;163;184mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}", profile.display_name());
+        let _ = execute!(stdout, MoveTo(inner_x, y1 + 1));
+        let _ = write!(stdout, "\x1b[38;2;148;163;184mctrl+k{reset} model  \x1b[38;2;148;163;184mctrl+t{reset} {eff_lbl}");
+        let _ = execute!(stdout, MoveTo(inner_x, y1 + 2));
+        let _ = write!(stdout, "\x1b[38;2;244;114;182m{voice_badge}{reset} voice  \x1b[38;2;148;163;184mctrl+p{reset} settings  \x1b[38;2;71;85;105m{ver}{reset}");
+    } else {
+        let _ = execute!(stdout, MoveTo(inner_x, y1));
+        let _ = write!(stdout, "\x1b[38;2;148;163;184mtab{reset} {} \x1b[38;2;148;163;184m^g{reset} {sub_lbl}", profile.display_name());
+        let _ = execute!(stdout, MoveTo(inner_x, y1 + 1));
+        let _ = write!(stdout, "\x1b[38;2;148;163;184m^k{reset} mdl \x1b[38;2;148;163;184m^p{reset} cfg \x1b[38;2;71;85;105m{ver}{reset}");
+    }
+
+    let _ = write!(stdout, "\x1b[?2026l");
+    let _ = stdout.flush();
+}
+
+#[allow(dead_code)]
 fn clear_from(origin_y: u16) {
     let mut stdout = io::stdout();
     let _ = execute!(stdout, MoveTo(0, origin_y), Clear(ClearType::FromCursorDown));
@@ -1433,6 +1669,7 @@ fn format_sky_row(
 }
 
 /// Overlay a 9-col buddy ANSI sprite onto a row of sky stars so stars never overwrite the buddy.
+#[allow(dead_code)]
 fn write_scene_row(
     stdout: &mut io::Stdout,
     y: u16,
@@ -1468,6 +1705,7 @@ fn write_scene_row(
     }
 }
 
+#[allow(dead_code)]
 fn render_walker_scene_ex(
     origin_y: u16,
     walker: &WalkerState,
@@ -1562,6 +1800,7 @@ fn render_walker_scene_ex(
     let _ = stdout.flush();
 }
 
+#[allow(dead_code)]
 fn render_voice_download_bar(
     origin_y: u16,
     stage: &str,
@@ -1601,6 +1840,7 @@ fn render_voice_download_bar(
     18
 }
 
+#[allow(dead_code)]
 fn render_voice_recording_bar(
     origin_y: u16,
     elapsed_secs: u64,
@@ -1643,6 +1883,7 @@ fn render_voice_recording_bar(
     left_plain.min(total_cols)
 }
 
+#[allow(dead_code)]
 fn render_voice_transcribing_bar(origin_y: u16, tick: usize, total_cols: usize) -> usize {
     const SPIN: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let sp = SPIN[tick % SPIN.len()];
@@ -1678,7 +1919,7 @@ fn short_model_label(model_tag: &str, max_cols: usize) -> String {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn render_toggle_grid(
     y1: u16,
     y2: u16,
@@ -1700,10 +1941,10 @@ fn render_toggle_grid(
     const RIGHT_KEY_W: usize = 6; // aligns "ctrl+u" directly above "ctrl+p"
 
     let m_fg = match mode {
+        AgentMode::Auto => "196;181;253",
         AgentMode::Fast => "103;232;249",
         AgentMode::Normal => "196;181;253",
         AgentMode::Deep => "165;180;252",
-        AgentMode::Safe => "74;222;128",
     };
     let mode_lbl = mode.display_name();
     let (s_dot, s_txt, s_fg) = if always_search {
@@ -1806,6 +2047,7 @@ fn render_toggle_grid(
     let _ = stdout.flush();
 }
 
+#[allow(dead_code)]
 fn render_bar(
     origin_y: u16,
     _distro_tag: &str,
@@ -1917,6 +2159,7 @@ fn render_bar(
     cursor_col
 }
 
+#[allow(dead_code)]
 fn write_display_segments(stdout: &mut io::Stdout, segs: &[DisplaySegment]) {
     for seg in segs {
         match seg {

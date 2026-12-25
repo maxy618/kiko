@@ -38,6 +38,11 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(default)]
     pub tool_name: Option<String>,
+    /// Anthropic extended thinking block text/signature echoed back during tool-use loops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_signature: Option<String>,
 }
 
 impl Message {
@@ -48,6 +53,8 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            thinking_text: None,
+            thinking_signature: None,
         }
     }
 
@@ -58,6 +65,8 @@ impl Message {
             tool_calls,
             tool_call_id: None,
             tool_name: None,
+            thinking_text: None,
+            thinking_signature: None,
         }
     }
 
@@ -72,6 +81,8 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             tool_name: Some(tool_name.into()),
+            thinking_text: None,
+            thinking_signature: None,
         }
     }
 }
@@ -88,6 +99,9 @@ pub struct LlmResponse {
     pub text: String,
     pub reasoning: Option<String>,
     pub tool_calls: Vec<ToolCall>,
+    pub thinking_signature: Option<String>,
+    #[allow(dead_code)]
+    pub finish_reason: Option<String>,
 }
 
 pub struct LlmClient {
@@ -98,7 +112,7 @@ pub struct LlmClient {
 impl LlmClient {
     pub fn new(config: Config) -> Result<Self> {
         let http = Client::builder()
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(150))
             .build()?;
         Ok(Self { http, config })
     }

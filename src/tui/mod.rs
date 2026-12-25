@@ -5,27 +5,31 @@ pub mod setup;
 
 use crate::agent::guard::ImpactLevel;
 use crate::config::{
-    format_captured_key, hotkey_badge, matches_hotkey, AgentMode, VoiceConfig, VoiceModelSize,
+    cyrillic_to_latin_qwerty, format_captured_key, hotkey_badge, matches_hotkey, AgentMode,
+    AgentProfile, VoiceConfig, VoiceModelSize,
 };
 use crate::llm::models::ModelOption;
+use crate::swarm::{SwarmBoard, WorkerState};
 use crate::undo::DiffLine;
 use crate::updater::{download_and_apply_update, ReleaseInfo, UpdateProgress};
 use crate::voice::{
     active_engine_path, ensure_voice_ready, is_voice_ready, render_waveform_spans, transcribe_wav,
     AudioRecorder, DownloadProgress,
 };
-use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     poll, read, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
     KeyEventKind, KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, size as term_size, Clear, ClearType,
+    disable_raw_mode, enable_raw_mode, size as term_size, EnterAlternateScreen,
+    LeaveAlternateScreen,
 };
 use mascot::{
-    render_inline_face, render_mascot_lines, render_shimmer_spans, MascotMood, MASCOT_HEIGHT,
-    MASCOT_STAGE_WIDTH,
+    render_inline_face_for_profile, render_mascot_lines_for_profile, render_shimmer_spans,
+    MascotMood, MascotProfile, MASCOT_HEIGHT, MASCOT_STAGE_WIDTH, MASCOT_WIDE_HEIGHT,
+    MASCOT_WIDE_STAGE_WIDTH,
 };
 use prompt_bar::{DisplaySegment, PromptLineState};
 use ratatui::backend::CrosstermBackend;
@@ -33,24 +37,27 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
-use ratatui::{Terminal, TerminalOptions, Viewport};
+use ratatui::Terminal;
 use std::future::Future;
 use std::io::{self, Write};
 use std::panic;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::interval;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const INLINE_HEIGHT: u16 = 19;
-pub const MAX_CARD_WIDTH: u16 = 86;
-pub const MIN_MASCOT_TERMINAL_WIDTH: u16 = 56;
+#[allow(dead_code)]
+pub const MAX_CARD_WIDTH: u16 = 10_000;
+pub const MIN_MASCOT_TERMINAL_WIDTH: u16 = 62;
+pub const WIDE_MASCOT_TERMINAL_WIDTH: u16 = 92;
 const MODEL_PILL_INNER_W: usize = 16;
-const TICK_MS: u64 = 75; // ~13.3 FPS for silky smooth blink & shimmer wave
+const TICK_MS: u64 = 75;
 const DIVIDER_COLOR: Color = Color::Rgb(42, 46, 68);
 
 pub(crate) static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SEARCH_SPINNER_FRAMES: &[&str] = &["◐", "◓", "◑", "◒"];
@@ -203,6 +210,7 @@ pub struct ExitLogData<'a> {
     pub changes: &'a [String],
     pub executed: &'a [(String, i32)],
     pub log_path: &'a str,
+    pub session_id: &'a str,
     pub is_error: bool,
     pub cancelled: bool,
     pub done_steps: usize,
@@ -323,6 +331,12 @@ pub fn format_exit_log_lines(data: &ExitLogData<'_>, full_w: usize) -> Vec<Strin
                 out.push(format!("  \x1b[2m{log_part}\x1b[0m"));
             }
         }
+    }
+    if !data.session_id.is_empty() {
+        out.push(format!(
+            "  \x1b[2msession:\x1b[0m {}  \x1b[2m(resume: kiko --session {})\x1b[0m",
+            data.session_id, data.session_id
+        ));
     }
     out
 }
@@ -562,15 +576,21 @@ pub struct KikoUi {
     anchor_y: u16,
     last_term_size: (u16, u16),
     last_area: Option<Rect>,
+    #[allow(dead_code)]
     anchor_origin_y: Option<u16>,
     distro_tag: String,
     model_tag: String,
+    profile_tag: Option<String>,
     mode_tag: Option<String>,
     pipe_tag: Option<String>,
     session_title: Option<String>,
     scramble_title: bool,
     show_mascot: bool,
+    mascot_profile: MascotProfile,
     mood: MascotMood,
+    swarm_board: Option<Arc<Mutex<SwarmBoard>>>,
+    swarm_view_open: bool,
+    swarm_scroll: usize,
     tick: usize,
     selection_age: usize,
     trace_age: usize,
@@ -602,8 +622,11 @@ fn ensure_panic_hook() {
     {
         let prev = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            if RAW_MODE_ACTIVE.load(Ordering::SeqCst) {
+            if RAW_MODE_ACTIVE.load(Ordering::SeqCst) || ALT_SCREEN_ACTIVE.load(Ordering::SeqCst) {
                 let mut stdout = io::stdout();
+                if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+                    let _ = execute!(stdout, LeaveAlternateScreen);
+                }
                 let _ = execute!(stdout, DisableBracketedPaste, Show);
                 let _ = disable_raw_mode();
                 RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
@@ -625,7 +648,8 @@ impl KikoUi {
         distro_tag: String,
         model_tag: String,
         show_mascot: bool,
-        anchor_origin_y: Option<u16>,
+        #[allow(dead_code)]
+    anchor_origin_y: Option<u16>,
         query_text: Option<String>,
     ) -> UiResult<Self> {
         ensure_panic_hook();
@@ -638,6 +662,7 @@ impl KikoUi {
             anchor_origin_y,
             distro_tag,
             model_tag,
+            profile_tag: None,
             mode_tag: None,
             pipe_tag: None,
             session_title: query_text
@@ -645,7 +670,11 @@ impl KikoUi {
                 .map(|q| compact_fallback_title(&q, 28)),
             scramble_title: false,
             show_mascot,
+            mascot_profile: MascotProfile::Assistant,
             mood: MascotMood::Idle,
+            swarm_board: None,
+            swarm_view_open: false,
+            swarm_scroll: 0,
             tick: 0,
             selection_age: 0,
             trace_age: 0,
@@ -676,12 +705,32 @@ impl KikoUi {
         self.voice_cfg = cfg;
     }
 
+    #[allow(dead_code)]
     pub fn set_mode_badge(&mut self, mode: AgentMode) {
-        self.mode_tag = if mode == AgentMode::Normal {
-            None
-        } else {
-            Some(mode.short_badge().to_string())
+        self.mode_tag = Some(mode.short_badge().to_string());
+    }
+
+    pub fn set_profile_badge(&mut self, profile: AgentProfile, sub_mode: &str) {
+        self.profile_tag = Some(profile.display_name().to_string());
+        self.mode_tag = Some(sub_mode.to_string());
+        self.mascot_profile = match (profile, sub_mode) {
+            (AgentProfile::Coder, "persistent") => MascotProfile::Persistent,
+            (AgentProfile::Coder, _) => MascotProfile::Coder,
+            _ => MascotProfile::Assistant,
         };
+    }
+
+    #[allow(dead_code)]
+    pub fn set_mascot_profile(&mut self, profile: MascotProfile) {
+        self.mascot_profile = profile;
+    }
+
+    pub fn set_swarm_board(&mut self, board: Option<Arc<Mutex<SwarmBoard>>>) {
+        if board.is_some() {
+            self.mascot_profile = MascotProfile::Swarm;
+        }
+        self.swarm_board = board;
+        let _ = self.render();
     }
 
     pub fn set_pipe_badge(&mut self, lines: Option<usize>) {
@@ -732,120 +781,55 @@ impl KikoUi {
 
     fn attach(&mut self) -> UiResult<()> {
         let (cols, rows) = term_size().unwrap_or((80, 24));
-        self.height = INLINE_HEIGHT.min(rows.saturating_sub(2).max(8));
+        self.height = rows;
+        self.anchor_y = 0;
         enable_raw_mode().map_err(|e| UiError::Io(e.to_string()))?;
         RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, Hide, EnableBracketedPaste);
-
-        let start_y = match self.anchor_origin_y {
-            Some(y) => y,
-            None => crossterm::cursor::position().unwrap_or((0, 0)).1,
-        };
-        let bottom_pad: u16 = if rows >= 20 && self.height + 1 < rows {
-            1
-        } else {
-            0
-        };
-        if start_y.saturating_add(self.height).saturating_add(bottom_pad) > rows {
-            let need = start_y
-                .saturating_add(self.height)
-                .saturating_add(bottom_pad)
-                .saturating_sub(rows) as usize;
-            // Move to the bottom row FIRST so every `\n` scrolls the terminal by exactly 1 line,
-            // preserving lines above `start_y` when expanding from prompt_bar to KikoUi.
-            let _ = execute!(stdout, MoveTo(0, rows.saturating_sub(1)));
-            let _ = write!(stdout, "{}", "\n".repeat(need));
-            let _ = stdout.flush();
-            self.anchor_y = rows.saturating_sub(self.height + bottom_pad);
-        } else {
-            self.anchor_y = start_y;
-        }
-
-        let _ = execute!(
-            stdout,
-            MoveTo(0, self.anchor_y),
-            Clear(ClearType::FromCursorDown)
-        );
+        let _ = execute!(stdout, EnterAlternateScreen, Hide, EnableBracketedPaste);
+        ALT_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
         let _ = stdout.flush();
 
         let backend = CrosstermBackend::new(io::stdout());
-        let vp = Rect {
-            x: 0,
-            y: self.anchor_y,
-            width: cols,
-            height: self.height,
-        };
-        let term = Terminal::with_options(
-            backend,
-            TerminalOptions {
-                viewport: Viewport::Fixed(vp),
-            },
-        )
-        .map_err(|e| {
-            let _ = execute!(io::stdout(), Show);
+        let term = Terminal::new(backend).map_err(|e| {
+            let mut out = io::stdout();
+            let _ = execute!(out, LeaveAlternateScreen, DisableBracketedPaste, Show);
             let _ = disable_raw_mode();
+            ALT_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
             RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
             UiError::Io(e.to_string())
         })?;
 
         self.terminal = Some(term);
         self.last_term_size = (cols, rows);
-        self.last_area = Some(vp);
+        self.last_area = Some(Rect::new(0, 0, cols, rows));
         self.restored = false;
         self.render()?;
         Ok(())
     }
 
     fn handle_resize(&mut self, new_w: u16, new_h: u16) -> UiResult<()> {
-        let (next_anchor, next_h) = compute_resize_anchor(self.anchor_y, new_h);
-        self.anchor_y = next_anchor;
-        self.height = next_h;
+        self.anchor_y = 0;
+        self.height = new_h;
         self.last_term_size = (new_w, new_h);
-        let _ = self.terminal.take();
-
-        let mut stdout = io::stdout();
-        let _ = write!(stdout, "\x1b[?2026h");
-        let _ = execute!(
-            stdout,
-            MoveTo(0, self.anchor_y),
-            Clear(ClearType::FromCursorDown)
-        );
-        let _ = stdout.flush();
-
-        let backend = CrosstermBackend::new(io::stdout());
-        let vp = Rect {
-            x: 0,
-            y: self.anchor_y,
-            width: new_w,
-            height: self.height,
-        };
-        let term = Terminal::with_options(
-            backend,
-            TerminalOptions {
-                viewport: Viewport::Fixed(vp),
-            },
-        )
-        .map_err(|e| {
-            let _ = write!(io::stdout(), "\x1b[?2026l");
-            UiError::Io(e.to_string())
-        })?;
-        self.terminal = Some(term);
-        self.last_area = Some(vp);
-        let _ = write!(io::stdout(), "\x1b[?2026l");
-        let _ = io::stdout().flush();
+        if let Some(ref mut term) = self.terminal {
+            let _ = term.autoresize();
+            let _ = term.clear();
+        }
+        self.last_area = Some(Rect::new(0, 0, new_w, new_h));
         Ok(())
     }
 
-    /// Erases the entire rounded TUI frame and restores cursor/raw mode cleanly.
+    /// Leaves alternate screen and restores cursor/raw mode cleanly.
     pub fn cancel_and_restore(&mut self) {
         if self.restored {
             return;
         }
-        let anchor_y = self.anchor_y;
         let _ = self.terminal.take();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, MoveTo(0, anchor_y), Clear(ClearType::FromCursorDown));
+        if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+            let _ = execute!(stdout, LeaveAlternateScreen);
+        }
         let _ = execute!(stdout, DisableBracketedPaste, Show);
         let _ = stdout.flush();
         let _ = disable_raw_mode();
@@ -909,6 +893,7 @@ impl KikoUi {
             changes: &[],
             executed: &[],
             log_path: "",
+            session_id: "",
             is_error: false,
             cancelled: true,
             done_steps,
@@ -1051,6 +1036,7 @@ impl KikoUi {
     }
 
     fn toggle_trace(&mut self) {
+        self.swarm_view_open = false;
         self.expanded_thinking = !self.expanded_thinking;
         if self.expanded_thinking {
             self.trace_age = 0;
@@ -1061,6 +1047,13 @@ impl KikoUi {
         } else {
             self.trace_detail_open = false;
             self.trace_detail_scroll = 0;
+        }
+    }
+
+    fn toggle_swarm_view(&mut self) {
+        if self.swarm_board.is_some() {
+            self.expanded_thinking = false;
+            self.swarm_view_open = !self.swarm_view_open;
         }
     }
 
@@ -1076,6 +1069,15 @@ impl KikoUi {
                 }
                 if is_toggle_trace(&key) {
                     self.toggle_trace();
+                } else if is_ctrl(&key, 'b') && self.swarm_board.is_some() {
+                    self.toggle_swarm_view();
+                } else if self.swarm_view_open {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => self.swarm_scroll = self.swarm_scroll.saturating_sub(1),
+                        KeyCode::Down | KeyCode::Char('j') => self.swarm_scroll = self.swarm_scroll.saturating_add(1),
+                        KeyCode::Esc => self.swarm_view_open = false,
+                        _ => {}
+                    }
                 } else if self.expanded_thinking {
                     let _ = self.handle_trace_scroll_key(&key);
                 }
@@ -1465,6 +1467,21 @@ impl KikoUi {
                 let _ = self.render();
                 continue;
             }
+            if is_ctrl(&key, 'b') && self.swarm_board.is_some() {
+                self.toggle_swarm_view();
+                let _ = self.render();
+                continue;
+            }
+            if self.swarm_view_open {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.swarm_scroll = self.swarm_scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => self.swarm_scroll = self.swarm_scroll.saturating_add(1),
+                    KeyCode::Esc => self.swarm_view_open = false,
+                    _ => {}
+                }
+                let _ = self.render();
+                continue;
+            }
             if self.expanded_thinking && self.handle_trace_scroll_key(&key) {
                 let _ = self.render();
                 continue;
@@ -1822,6 +1839,21 @@ impl KikoUi {
                 let _ = self.render();
                 continue;
             }
+            if is_ctrl(&key, 'b') && self.swarm_board.is_some() {
+                self.toggle_swarm_view();
+                let _ = self.render();
+                continue;
+            }
+            if self.swarm_view_open {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.swarm_scroll = self.swarm_scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => self.swarm_scroll = self.swarm_scroll.saturating_add(1),
+                    KeyCode::Esc => self.swarm_view_open = false,
+                    _ => {}
+                }
+                let _ = self.render();
+                continue;
+            }
             if self.expanded_thinking && self.handle_trace_scroll_key(&key) {
                 let _ = self.render();
                 continue;
@@ -1968,6 +2000,21 @@ impl KikoUi {
             }
             if is_toggle_trace(&key) {
                 self.toggle_trace();
+                let _ = self.render();
+                continue;
+            }
+            if is_ctrl(&key, 'b') && self.swarm_board.is_some() {
+                self.toggle_swarm_view();
+                let _ = self.render();
+                continue;
+            }
+            if self.swarm_view_open {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.swarm_scroll = self.swarm_scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => self.swarm_scroll = self.swarm_scroll.saturating_add(1),
+                    KeyCode::Esc => self.swarm_view_open = false,
+                    _ => {}
+                }
                 let _ = self.render();
                 continue;
             }
@@ -2241,6 +2288,21 @@ impl KikoUi {
             }
             if is_toggle_trace(&key) {
                 self.toggle_trace();
+                let _ = self.render();
+                continue;
+            }
+            if is_ctrl(&key, 'b') && self.swarm_board.is_some() {
+                self.toggle_swarm_view();
+                let _ = self.render();
+                continue;
+            }
+            if self.swarm_view_open {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.swarm_scroll = self.swarm_scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => self.swarm_scroll = self.swarm_scroll.saturating_add(1),
+                    KeyCode::Esc => self.swarm_view_open = false,
+                    _ => {}
+                }
                 let _ = self.render();
                 continue;
             }
@@ -2691,10 +2753,11 @@ impl KikoUi {
     }
 
     pub fn run_native_command(&mut self, cmd: &str) -> UiResult<i32> {
-        let anchor_y = self.anchor_y;
         let _ = self.terminal.take();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, MoveTo(0, anchor_y), Clear(ClearType::FromCursorDown));
+        if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+            let _ = execute!(stdout, LeaveAlternateScreen);
+        }
         let _ = execute!(stdout, DisableBracketedPaste, Show);
         let _ = stdout.flush();
         let _ = disable_raw_mode();
@@ -2716,7 +2779,6 @@ impl KikoUi {
         }
         let _ = io::stdout().flush();
 
-        self.anchor_origin_y = None;
         self.attach()?;
         Ok(code)
     }
@@ -2759,12 +2821,17 @@ impl KikoUi {
         DrawState {
             distro: self.distro_tag.clone(),
             model: self.model_tag.clone(),
+            profile_tag: self.profile_tag.clone(),
             mode_tag: self.mode_tag.clone(),
             pipe_tag: self.pipe_tag.clone(),
             session_title: self.session_title.clone(),
             scramble_title: self.scramble_title,
             show_mascot: self.show_mascot,
+            mascot_profile: self.mascot_profile,
             mood: self.mood,
+            swarm_snapshot: self.swarm_board.as_ref().and_then(|b| b.lock().ok().map(|g| g.clone())),
+            swarm_view_open: self.swarm_view_open,
+            swarm_scroll: self.swarm_scroll,
             tick: self.tick,
             sel_age: self.selection_age,
             trace_age: self.trace_age,
@@ -2816,12 +2883,17 @@ struct DrawMetrics {
 struct DrawState {
     distro: String,
     model: String,
+    profile_tag: Option<String>,
     mode_tag: Option<String>,
     pipe_tag: Option<String>,
     session_title: Option<String>,
     scramble_title: bool,
     show_mascot: bool,
+    mascot_profile: MascotProfile,
     mood: MascotMood,
+    swarm_snapshot: Option<SwarmBoard>,
+    swarm_view_open: bool,
+    swarm_scroll: usize,
     tick: usize,
     sel_age: usize,
     trace_age: usize,
@@ -2874,14 +2946,40 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             let full = frame.area();
             captured_area = Some(full);
 
-            // Cap width so huge monitors stay sleek, focused, and never leave an empty void!
-            let card_w = full.width.min(MAX_CARD_WIDTH);
-            let card_rect = Rect {
-                x: full.x,
-                y: full.y,
-                width: card_w,
-                height: full.height,
-            };
+            if full.width < 34 || full.height < 9 {
+                let line1 = fit_single_line("terminal too small", full.width as usize);
+                let line2 = fit_single_line(
+                    &format!("{}x{} · min 34x9", full.width, full.height),
+                    full.width as usize,
+                );
+                let y1 = full.y + full.height.saturating_sub(2) / 2;
+                let y2 = (y1 + 1).min(full.y + full.height.saturating_sub(1));
+                let r1 = Rect::new(full.x, y1, full.width, 1);
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        line1,
+                        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                    )))
+                    .alignment(ratatui::layout::Alignment::Center),
+                    r1,
+                );
+                if y2 != y1 {
+                    let r2 = Rect::new(full.x, y2, full.width, 1);
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(line2, Style::default().fg(TEXT_MUTED))))
+                            .alignment(ratatui::layout::Alignment::Center),
+                        r2,
+                    );
+                }
+                return DrawMetrics {
+                    area: Some(full),
+                    ..Default::default()
+                };
+            }
+
+            // Full-screen rounded frame stretched across full terminal width and height.
+            let card_w = full.width;
+            let card_rect = full;
 
             let outer_block = Block::default()
                 .borders(Borders::ALL)
@@ -2954,11 +3052,18 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     (rows[0], rows[2], None, rows[4])
                 };
 
+            let mascot_profile = state.mascot_profile;
+            let wide_buddy = show_mascot
+                && !state.swarm_view_open
+                && !(expanded && trace_detail_open)
+                && card_w >= WIDE_MASCOT_TERMINAL_WIDTH
+                && middle_chunk.height >= MASCOT_WIDE_HEIGHT + 2;
             let has_side_buddy = show_mascot
+                && !state.swarm_view_open
                 && !(expanded && trace_detail_open)
                 && card_w >= MIN_MASCOT_TERMINAL_WIDTH
                 && middle_chunk.height >= MASCOT_HEIGHT + 2;
-            let show_inline_buddy = show_mascot && !has_side_buddy && !(expanded && trace_detail_open);
+            let show_inline_buddy = show_mascot && !has_side_buddy && !state.swarm_view_open && !(expanded && trace_detail_open);
 
             let header_w = header_chunk.width as usize;
             let mut h_spans = vec![
@@ -2994,12 +3099,29 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     h_used += 1 + p_txt.width();
                 }
             }
+            if let Some(ref ptag) = state.profile_tag {
+                let p_txt = format!(" {ptag} ");
+                let (pfg, pbg) = if ptag == "coder" {
+                    (INK_DARK, Color::Rgb(56, 189, 248))
+                } else {
+                    (INK_DARK, Color::Rgb(167, 139, 250))
+                };
+                if header_w >= h_used + p_txt.width() + 12 {
+                    h_spans.push(Span::raw(" "));
+                    h_spans.push(Span::styled(
+                        p_txt.clone(),
+                        Style::default().fg(pfg).bg(pbg).add_modifier(Modifier::BOLD),
+                    ));
+                    h_used += 1 + p_txt.width();
+                }
+            }
             if let Some(ref mtag) = mode_tag {
                 let m_txt = format!(" {mtag} ");
                 let (mfg, mbg) = match mtag.as_str() {
+                    "auto" => (Color::Rgb(196, 181, 253), Color::Rgb(45, 43, 72)),
                     "fast" => (Color::Rgb(103, 232, 249), Color::Rgb(24, 54, 66)),
                     "deep" => (Color::Rgb(196, 181, 253), Color::Rgb(45, 43, 72)),
-                    "safe" => (GREEN, Color::Rgb(24, 52, 42)),
+                    "persistent" => (AMBER, Color::Rgb(58, 43, 22)),
                     _ => (TEXT_MUTED, SURFACE_KEYCAP),
                 };
                 if header_w >= h_used + m_txt.width() + 10 {
@@ -3011,10 +3133,21 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     h_used += 1 + m_txt.width();
                 }
             }
+            if let Some(ref sb) = state.swarm_snapshot {
+                let active_n = sb.members.iter().filter(|m| m.state != WorkerState::Killed).count();
+                let s_txt = format!(" swarm:{active_n} ");
+                if header_w >= h_used + s_txt.width() + 10 {
+                    h_spans.push(Span::raw(" "));
+                    h_spans.push(Span::styled(
+                        s_txt.clone(),
+                        Style::default().fg(Color::Rgb(233, 213, 255)).bg(Color::Rgb(58, 40, 88)).add_modifier(Modifier::BOLD),
+                    ));
+                    h_used += 1 + s_txt.width();
+                }
+            }
 
             if show_inline_buddy {
-                // Phone layout: cute face pill + live shimmering verb right beside it!
-                let face = render_inline_face(mood, tick);
+                let face = render_inline_face_for_profile(mood, mascot_profile, tick);
                 let face_w = face.content.width();
                 h_spans.push(Span::raw(" "));
                 h_spans.push(face);
@@ -3065,13 +3198,14 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             frame.render_widget(Paragraph::new(Line::from(h_spans)), header_chunk);
 
             // Middle row: main left column + 1-col gutter (scrollbar when overflowing) + 16-col right buddy stage
+            let stage_w = if wide_buddy { MASCOT_WIDE_STAGE_WIDTH } else { MASCOT_STAGE_WIDTH };
             let (body_chunk, gutter_area, mascot_area) = if has_side_buddy {
                 let cols = Layout::default()
                     .direction(Direction::Horizontal)
                     .constraints([
                         Constraint::Min(36),
                         Constraint::Length(1),
-                        Constraint::Length(MASCOT_STAGE_WIDTH),
+                        Constraint::Length(stage_w),
                     ])
                     .split(middle_chunk);
                 (cols[0], Some(cols[1]), Some(cols[2]))
@@ -3104,7 +3238,11 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             //   State B: interactive panel (Poll/Confirm/ConfirmDiff/UpdatePrompt/TextInput/ModelPicker)
             //   State C: chronological compact step stream fills all body_h rows
             let has_trace = !steps.is_empty();
-            let footer_line = if expanded && trace_detail_open && !steps.is_empty() {
+            let footer_line = if state.swarm_view_open && state.swarm_snapshot.is_some() {
+                let sb = state.swarm_snapshot.as_ref().unwrap();
+                render_swarm_board_into(sb, left_w, body_h, state.swarm_scroll, &mut lines);
+                render_keycap_footer(&[("↑↓", "scroll"), ("ctrl+b", "close"), ("esc", "back"), ("ctrl+c", "exit")], footer_w)
+            } else if expanded && trace_detail_open && !steps.is_empty() {
                 let sel_idx = trace_cursor.min(steps.len() - 1);
                 let step = &steps[sel_idx];
                 let detail_lines = build_trace_detail_lines(step, &todos, left_w.saturating_sub(2).max(16));
@@ -3180,6 +3318,9 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 let mut caps = Vec::new();
                 if has_trace {
                     caps.push(("ctrl+o", "trace"));
+                }
+                if state.swarm_snapshot.is_some() {
+                    caps.push(("ctrl+b", "board"));
                 }
                 caps.push(("ctrl+c", "cancel"));
                 render_keycap_footer(&caps, footer_w)
@@ -4274,13 +4415,14 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 } else {
                     seed
                 };
-                let top_pad = m_area.height.saturating_sub(MASCOT_HEIGHT) / 2;
+                let sprite_h = if wide_buddy { MASCOT_WIDE_HEIGHT } else { MASCOT_HEIGHT };
+                let top_pad = m_area.height.saturating_sub(sprite_h) / 2;
                 let mut m_lines: Vec<Line<'static>> = Vec::with_capacity(m_area.height as usize);
                 for r in 0..top_pad as usize {
                     m_lines.push(render_buddy_margin_stars(r, m_area.width as usize, tick, seed, mood));
                 }
-                m_lines.extend(render_mascot_lines(mood, tick, mascot_seed));
-                let mut r_idx = (top_pad + MASCOT_HEIGHT) as usize;
+                m_lines.extend(render_mascot_lines_for_profile(mood, mascot_profile, tick, mascot_seed, wide_buddy));
+                let mut r_idx = (top_pad + sprite_h) as usize;
                 while m_lines.len() < m_area.height as usize {
                     m_lines.push(render_buddy_margin_stars(r_idx, m_area.width as usize, tick, seed, mood));
                     r_idx += 1;
@@ -4302,6 +4444,9 @@ impl Drop for KikoUi {
     fn drop(&mut self) {
         if !self.restored {
             let mut stdout = io::stdout();
+            if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+                let _ = execute!(stdout, LeaveAlternateScreen);
+            }
             let _ = execute!(stdout, DisableBracketedPaste, Show);
             let _ = stdout.flush();
             let _ = disable_raw_mode();
@@ -5381,6 +5526,7 @@ pub fn fit_single_line(text: &str, max_cols: usize) -> String {
     out
 }
 
+#[allow(dead_code)]
 pub fn compute_resize_anchor(current_anchor_y: u16, new_rows: u16) -> (u16, u16) {
     let card_h = INLINE_HEIGHT.min(new_rows.saturating_sub(2).max(8)).min(new_rows);
     let max_anchor = new_rows.saturating_sub(card_h);
@@ -5404,11 +5550,79 @@ fn poll_event_immediate() -> Option<Event> {
 }
 
 fn is_ctrl(key: &KeyEvent, ch: char) -> bool {
-    key.code == KeyCode::Char(ch) && key.modifiers.contains(KeyModifiers::CONTROL)
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char(c) if cyrillic_to_latin_qwerty(c).eq_ignore_ascii_case(&ch))
 }
 
 fn is_toggle_trace(key: &KeyEvent) -> bool {
     is_ctrl(key, 'o') || is_ctrl(key, 'e')
+}
+
+/// Renders an Antigravity-inspired Swarm Board (roster + @mention public message feed).
+fn render_swarm_board_into(
+    board: &SwarmBoard,
+    w: usize,
+    h: usize,
+    scroll: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    let title = if board.title.is_empty() { "swarm board" } else { &board.title };
+    out.push(Line::from(vec![
+        Span::styled(" SWARM ", Style::default().fg(INK_DARK).bg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::raw(" "),
+        Span::styled(fit_single_line(title, w.saturating_sub(10)), Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD)),
+    ]));
+    if !board.goal.is_empty() && out.len() < h {
+        out.push(Line::from(Span::styled(
+            fit_single_line(&format!("goal: {}", board.goal), w),
+            Style::default().fg(TEXT_MUTED),
+        )));
+    }
+    if out.len() < h {
+        out.push(Line::from(Span::styled("─".repeat(w.max(1)), Style::default().fg(DIVIDER_COLOR))));
+    }
+
+    // Roster strip (compact horizontal pills when narrow, multi-line table when spacious)
+    let mut roster_spans = Vec::new();
+    for m in &board.members {
+        let (dot, col) = match m.state {
+            WorkerState::Working => ("●", Color::Rgb(56, 189, 248)),
+            WorkerState::Waiting => ("○", Color::Rgb(148, 163, 184)),
+            WorkerState::Stopped => ("◌", AMBER),
+            WorkerState::Killed => ("×", RED),
+        };
+        roster_spans.push(Span::styled(format!(" {dot} {} ", m.name), Style::default().fg(col).bg(SURFACE_KEYCAP)));
+        roster_spans.push(Span::raw(" "));
+    }
+    if !roster_spans.is_empty() && out.len() < h {
+        out.push(Line::from(roster_spans));
+    }
+    if out.len() < h {
+        out.push(Line::from(Span::styled("─".repeat(w.max(1)), Style::default().fg(DIVIDER_COLOR))));
+    }
+
+    let rem_h = h.saturating_sub(out.len());
+    let mut post_lines: Vec<Line<'static>> = Vec::new();
+    if board.posts.is_empty() {
+        post_lines.push(Line::from(Span::styled("no board messages yet", Style::default().fg(TEXT_DIM))));
+    } else {
+        for p in &board.posts {
+            post_lines.push(Line::from(vec![
+                Span::styled(format!("#{} ", p.id), Style::default().fg(TEXT_DIM)),
+                Span::styled(p.author.clone(), Style::default().fg(ACCENT_SOFT).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" · {}", p.timestamp_hms), Style::default().fg(TEXT_DIM)),
+            ]));
+            for wl in wrap_words(&p.content, w.saturating_sub(2).max(16)) {
+                post_lines.push(Line::from(Span::styled(format!("  {wl}"), Style::default().fg(TEXT_MAIN))));
+            }
+        }
+    }
+    let max_s = post_lines.len().saturating_sub(rem_h);
+    let start = scroll.min(max_s);
+    let end = (start + rem_h).min(post_lines.len());
+    for l in &post_lines[start..end] {
+        out.push(l.clone());
+    }
 }
 
 #[cfg(test)]
@@ -5426,8 +5640,8 @@ mod tests {
     #[test]
     fn model_picker_starts_on_first_model_and_up_reaches_add_custom() {
         let models = vec![
-            ModelOption { id: "google/gemini-3.8-flash".into(), display_name: Some("Gemini 3.8 Flash".into()), hint: Some("1M".into()), is_custom: false, effort_spec: None },
-            ModelOption { id: "anthropic/claude-sonnet-4.6".into(), display_name: Some("Claude Sonnet 4.6".into()), hint: Some("200k".into()), is_custom: false, effort_spec: None },
+            ModelOption { id: "google/gemini-3.8-flash".into(), display_name: Some("Gemini 3.8 Flash".into()), hint: Some("1M".into()), is_custom: false, effort_spec: None, context_length: Some(1_000_000) },
+            ModelOption { id: "anthropic/claude-sonnet-4.6".into(), display_name: Some("Claude Sonnet 4.6".into()), hint: Some("200k".into()), is_custom: false, effort_spec: None, context_length: Some(200_000) },
         ];
         let mut st = ModelPickerState::new(models, "google/gemini-3.8-flash".into(), true);
         assert_eq!(st.cursor, 1);
@@ -5728,12 +5942,17 @@ mod tests {
         DrawState {
             distro: "fedora 45".to_string(),
             model: "openrouter/nvidia/nemotron-3.5-super-vl:free".to_string(),
+            profile_tag: Some("assistant".to_string()),
             mode_tag: None,
             pipe_tag: None,
             session_title: Some("system audit".to_string()),
             scramble_title: false,
             show_mascot: true,
+            mascot_profile: MascotProfile::Assistant,
             mood: MascotMood::Idle,
+            swarm_snapshot: None,
+            swarm_view_open: false,
+            swarm_scroll: 0,
             tick: 0,
             sel_age: 0,
             trace_age: 0,
@@ -6135,6 +6354,7 @@ mod tests {
                 hint: Some("free".into()),
                 is_custom: false,
                 effort_spec: None,
+                context_length: None,
             })
             .collect();
         let mut mp = ModelPickerState::new(models, "provider/model-05".into(), true);
@@ -6318,12 +6538,17 @@ mod tests {
             anchor_origin_y: None,
             distro_tag: "fedora 45".into(),
             model_tag: "test".into(),
+            profile_tag: Some("assistant".into()),
             mode_tag: None,
             pipe_tag: None,
             session_title: None,
             scramble_title: false,
             show_mascot: true,
+            mascot_profile: MascotProfile::Assistant,
             mood: MascotMood::Idle,
+            swarm_board: None,
+            swarm_view_open: false,
+            swarm_scroll: 0,
             tick: 0,
             selection_age: 0,
             trace_age: 0,
@@ -6425,6 +6650,7 @@ mod tests {
             changes: &["edited /etc/foo.conf".to_string()],
             executed: &[("echo ok".to_string(), 0)],
             log_path: "~/.local/state/kiko/logs/test.log",
+            session_id: "k1234567",
             is_error: false,
             cancelled: false,
             done_steps: 2,
@@ -6452,6 +6678,7 @@ mod tests {
             changes: &[],
             executed: &[],
             log_path: "~/.local/state/kiko/logs/long.log",
+            session_id: "k7654321",
             is_error: false,
             cancelled: false,
             done_steps: 1,
@@ -6462,6 +6689,65 @@ mod tests {
             .collect();
         assert!(long_plain.iter().any(|l| l.contains("(+5 more lines in log)")), "{long_plain:?}");
         assert!(long_plain.iter().any(|l| l.contains("no changes · log:")), "{long_plain:?}");
+        assert!(long_plain.iter().any(|l| l.contains("session: k7654321")), "{long_plain:?}");
+    }
+
+    #[test]
+    fn test_backend_v2_fullscreen_responsive_and_swarm_board() {
+        // Ultrawide stretches full 180x45 (no 86-col cap!)
+        let mut st = make_draw_state(ActivePanel::None);
+        st.profile_tag = Some("coder".into());
+        st.mode_tag = Some("persistent".into());
+        st.mascot_profile = MascotProfile::Persistent;
+        let (buf, _) = render_buf(&mut st, 180, 45);
+        assert_eq!(buf[(0, 0)].symbol(), "╭");
+        assert_eq!(buf[(179, 0)].symbol(), "╮");
+        assert_eq!(buf[(179, 44)].symbol(), "╯");
+        let txt = buf_text(&buf);
+        assert!(txt.contains("coder"));
+        assert!(txt.contains("persistent"));
+
+        // Swarm Board view across desktop & narrow
+        let mut board = SwarmBoard::default();
+        board.title = "refactor api".into();
+        board.goal = "split handlers cleanly".into();
+        board.members.push(crate::swarm::SwarmMember {
+            name: "coordinator".into(),
+            model: "test".into(),
+            state: WorkerState::Working,
+            workspace: crate::swarm::SwarmWorkspace::Inherit,
+            workdir: std::path::PathBuf::from("."),
+            branch: None,
+            parent: "user".into(),
+            is_worktree: false,
+            last_seen_post: 0,
+        });
+        board.members.push(crate::swarm::SwarmMember {
+            name: "backend".into(),
+            model: "test".into(),
+            state: WorkerState::Waiting,
+            workspace: crate::swarm::SwarmWorkspace::Branch,
+            workdir: std::path::PathBuf::from("."),
+            branch: Some("kiko-swarm/backend".into()),
+            parent: "coordinator".into(),
+            is_worktree: true,
+            last_seen_post: 0,
+        });
+        board.post("coordinator", "@backend split src/api.rs");
+        board.post("backend", "@coordinator done");
+
+        st.swarm_snapshot = Some(board);
+        st.swarm_view_open = true;
+        for (w, h) in [(120, 35), (80, 24), (56, 18), (44, 14)] {
+            let (sbuf, _) = render_buf(&mut st, w, h);
+            let stxt = buf_text(&sbuf);
+            assert!(stxt.contains("SWARM"), "missing SWARM badge at {w}x{h}");
+            assert!(stxt.contains("backend"), "missing worker name at {w}x{h}");
+        }
+
+        // Tiny terminal shows clean notice instead of panicking
+        let (tbuf, _) = render_buf(&mut st, 30, 8);
+        assert!(buf_text(&tbuf).contains("terminal too small"));
     }
 
     #[test]

@@ -58,9 +58,350 @@ impl WebSearcher {
             "github" | "gh" => self.search_github(query).await,
             "news" => self.search_google_news_rss(query).await,
             "qa" | "so" | "stackexchange" => self.search_qa(query).await,
-            "docs" | "man" | "tldr" => self.search_local_docs(query).await,
+            "context7" | "libdocs" | "api" => self.search_context7(query).await,
+            "packages" | "pkg" | "crates" | "npm" | "pypi" => self.search_packages(query).await,
+            "reddit" => self.search_reddit(query).await,
+            "docs" | "man" | "tldr" => {
+                let (c7, local) = tokio::join!(
+                    self.search_context7(query),
+                    self.search_local_docs(query),
+                );
+                let mut out = local.unwrap_or_default();
+                if let Ok(docs) = c7 {
+                    out.extend(docs);
+                }
+                Ok(out)
+            }
+            "local_docs" => self.search_local_docs(query).await,
             _ => self.search_web(query).await,
         }
+    }
+
+    /// Deep single-call recursive search: intent-routed multi-engine discovery +
+    /// automatic top-page extraction + one follow-up refinement when coverage is thin.
+    pub async fn search_recursive(&self, query: &str, scope: Option<&str>) -> Result<(String, String, usize)> {
+        let sc = scope.unwrap_or("web").to_lowercase();
+        let hits = if sc != "web" {
+            self.search(query, Some(&sc)).await.unwrap_or_default()
+        } else {
+            self.search_intent_fanout(query).await
+        };
+        let mut ranked = crate::research::rank_search_results(query, hits);
+        let avg_snip: usize = if ranked.is_empty() {
+            0
+        } else {
+            ranked.iter().take(4).map(|r| r.snippet.chars().count()).sum::<usize>() / ranked.len().min(4)
+        };
+
+        // Round 2: concurrently fetch top 3 HTTP pages when snippets are thin or general web scope.
+        let mut passages = Vec::new();
+        let should_fetch = !ranked.is_empty() && (sc == "web" || avg_snip < 140 || ranked.len() < 3);
+        if should_fetch {
+            let mut to_fetch = Vec::new();
+            for r in &ranked {
+                if to_fetch.len() >= 3 {
+                    break;
+                }
+                if r.url.starts_with("http") && !r.url.contains("news.google.com/rss") {
+                    to_fetch.push(r.clone());
+                }
+            }
+            let handles: Vec<_> = to_fetch
+                .into_iter()
+                .map(|r| {
+                    let s = self.clone();
+                    tokio::spawn(async move {
+                        let res = tokio::time::timeout(Duration::from_secs(6), s.fetch_url(&r.url)).await;
+                        (r, res)
+                    })
+                })
+                .collect();
+            for h in handles {
+                if let Ok((r, Ok(Ok(text)))) = h.await {
+                    let mined = crate::research::extract_top_passages(query, &r.url, &r.title, &text, 2);
+                    passages.extend(mined);
+                }
+            }
+        }
+
+        // Round 2b: automatic single follow-up query when coverage is still thin.
+        if ranked.len() < 3 || (passages.is_empty() && avg_snip < 90) {
+            let refined = compact_search_keywords(query, 5);
+            if !refined.is_empty() && !refined.eq_ignore_ascii_case(query.trim()) {
+                let (w2, c2, g2) = tokio::join!(
+                    self.search_duckduckgo_lite(&refined),
+                    self.search_context7(&refined),
+                    self.search_github(&refined),
+                );
+                for res in [w2, c2, g2] {
+                    if let Ok(more) = res {
+                        ranked.extend(more);
+                    }
+                }
+                ranked = crate::research::rank_search_results(query, ranked);
+            }
+        }
+
+        let top_hits: Vec<SearchResult> = ranked.into_iter().take(8).collect();
+        let count = top_hits.len();
+        let mut full = format_results_for_llm(&top_hits);
+        if !passages.is_empty() {
+            passages.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+            full.push_str("\n\n## Extracted Passages\n");
+            for p in passages.iter().take(6) {
+                full.push_str(&format!("\n- **{}** ({})\n  {}\n", p.title, p.url, p.text.trim()));
+            }
+        }
+        let compact = truncate_chars(&full, 3600);
+        Ok((compact, full, count))
+    }
+
+    async fn search_intent_fanout(&self, query: &str) -> Vec<SearchResult> {
+        let lower = query.to_lowercase();
+        let is_code = [
+            "api", "sdk", "crate", "rust", "python", "typescript", "javascript", "react", "vue",
+            "nextjs", "three.js", "threejs", "vite", "cargo", "npm", "pip", "openpyxl", "docx",
+            "pptx", "error", "exception", "compile", "borrow", "async", "tokio", "css", "html",
+            "sql", "regex", "json", "library", "docs", "function", "import",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+        let is_linux = [
+            "linux", "fedora", "arch", "ubuntu", "debian", "systemd", "flatpak", "dnf", "pacman",
+            "apt", "pipewire", "wayland", "gnome", "kde", "hyprland", "kernel", "nvidia", "amdgpu",
+            "grub", "btrfs", "wifi", "bluetooth", "audio", "driver", " линукс", "федора", "арч",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+        let is_news = [
+            "news", "today", "latest", "release", "2025", "2026", "новост", "сегодня", "релиз",
+        ]
+        .iter()
+        .any(|k| lower.contains(k));
+
+        let mut collected = Vec::new();
+        if is_code {
+            let (web, c7, gh, so) = tokio::join!(
+                self.search_web(query),
+                self.search_context7(query),
+                self.search_github(query),
+                self.search_stackexchange(query, "stackoverflow"),
+            );
+            for r in [web, c7, gh, so] {
+                if let Ok(items) = r {
+                    collected.extend(items);
+                }
+            }
+        } else if is_linux {
+            let (web, aw, ux, rd) = tokio::join!(
+                self.search_web(query),
+                self.search_archwiki(query),
+                self.search_stackexchange(query, "unix"),
+                self.search_reddit(query),
+            );
+            for r in [web, aw, ux, rd] {
+                if let Ok(items) = r {
+                    collected.extend(items);
+                }
+            }
+        } else if is_news {
+            let (web, news, wiki) = tokio::join!(
+                self.search_web(query),
+                self.search_google_news_rss(query),
+                self.search_wikipedia(query),
+            );
+            for r in [web, news, wiki] {
+                if let Ok(items) = r {
+                    collected.extend(items);
+                }
+            }
+        } else {
+            let (web, wiki, rd, hn) = tokio::join!(
+                self.search_web(query),
+                self.search_wikipedia(query),
+                self.search_reddit(query),
+                self.search_hn_algolia(query),
+            );
+            for r in [web, wiki, rd, hn] {
+                if let Ok(items) = r {
+                    collected.extend(items);
+                }
+            }
+        }
+        collected
+    }
+
+    /// Context7 REST API (`/api/v3/search`) for live framework/library documentation and code snippets.
+    async fn search_context7(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let encoded = urlencoding::encode(query);
+        let url = format!("https://context7.com/api/v3/search?query={encoded}&type=json");
+        let mut req = self.api_client.get(&url);
+        if let Some(key) = self
+            .config
+            .context7_api_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| std::env::var("CONTEXT7_API_KEY").ok().filter(|s| !s.trim().is_empty()))
+        {
+            req = req.bearer_auth(key.trim());
+        }
+        let resp = req.send().await.context("Context7 request failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("Context7 HTTP {}", resp.status()));
+        }
+        let body = resp.text().await?;
+        Ok(parse_context7_response(&body))
+    }
+
+    /// DuckDuckGo Lite HTML endpoint fallback when `html.duckduckgo.com` throttles with HTTP 202.
+    async fn search_duckduckgo_lite(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let encoded = urlencoding::encode(query);
+        let url = format!("https://lite.duckduckgo.com/lite/?q={encoded}");
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .context("DDG Lite request failed")?;
+        if resp.status().as_u16() != 200 {
+            return Err(anyhow!("DDG Lite HTTP {}", resp.status()));
+        }
+        let html = resp.text().await?;
+        let hits = parse_ddg_lite_html(&html, 6);
+        if hits.is_empty() {
+            return Err(anyhow!("DDG Lite returned no hits"));
+        }
+        Ok(hits)
+    }
+
+    async fn search_reddit(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let encoded = urlencoding::encode(query);
+        let url = format!("https://old.reddit.com/search.json?q={encoded}&limit=5&sort=relevance");
+        let resp = self
+            .api_client
+            .get(&url)
+            .send()
+            .await
+            .context("Reddit search failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("Reddit HTTP {}", resp.status()));
+        }
+        let json: serde_json::Value = resp.json().await?;
+        let mut out = Vec::new();
+        if let Some(children) = json.pointer("/data/children").and_then(|v| v.as_array()) {
+            for c in children.iter().take(5) {
+                let Some(d) = c.get("data") else { continue };
+                let title = d.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let permalink = d.get("permalink").and_then(|v| v.as_str()).unwrap_or("");
+                let sub = d.get("subreddit_name_prefixed").and_then(|v| v.as_str()).unwrap_or("");
+                let score = d.get("score").and_then(|v| v.as_i64()).unwrap_or(0);
+                let selftext = d.get("selftext").and_then(|v| v.as_str()).unwrap_or("");
+                if !title.is_empty() && !permalink.is_empty() {
+                    let snip = if !selftext.trim().is_empty() {
+                        truncate_chars(selftext.trim(), 220)
+                    } else {
+                        format!("{sub} · {score} pts")
+                    };
+                    out.push(SearchResult {
+                        title: format!("[{sub}] {title}"),
+                        url: format!("https://www.reddit.com{permalink}"),
+                        snippet: snip,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Searches crates.io, npm, PyPI, and Flathub in parallel.
+    async fn search_packages(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let enc = urlencoding::encode(query);
+        let crates_u = format!("https://crates.io/api/v1/crates?q={enc}&per_page=3");
+        let npm_u = format!("https://registry.npmjs.org/-/v1/search?text={enc}&size=3");
+        let pypi_name: String = query
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        let (cr, np, py, fh) = tokio::join!(
+            self.api_client.get(crates_u).send(),
+            self.api_client.get(npm_u).send(),
+            async {
+                if pypi_name.is_empty() {
+                    return None;
+                }
+                self.api_client
+                    .get(format!("https://pypi.org/pypi/{pypi_name}/json"))
+                    .send()
+                    .await
+                    .ok()
+            },
+            self.search_flathub(query),
+        );
+        let mut out = Vec::new();
+        if let Ok(r) = cr {
+            if let Ok(j) = r.json::<serde_json::Value>().await {
+                if let Some(arr) = j.get("crates").and_then(|v| v.as_array()) {
+                    for item in arr.iter().take(3) {
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let ver = item.get("max_version").and_then(|v| v.as_str()).unwrap_or("");
+                        let desc = item.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        if !name.is_empty() {
+                            out.push(SearchResult {
+                                title: format!("crate {name} {ver}"),
+                                url: format!("https://crates.io/crates/{name}"),
+                                snippet: truncate_chars(desc, 180),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(r) = np {
+            if let Ok(j) = r.json::<serde_json::Value>().await {
+                if let Some(arr) = j.get("objects").and_then(|v| v.as_array()) {
+                    for item in arr.iter().take(3) {
+                        if let Some(pkg) = item.get("package") {
+                            let name = pkg.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let ver = pkg.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                            let desc = pkg.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                            if !name.is_empty() {
+                                out.push(SearchResult {
+                                    title: format!("npm {name}@{ver}"),
+                                    url: format!("https://www.npmjs.com/package/{name}"),
+                                    snippet: truncate_chars(desc, 180),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(r) = py {
+            if r.status().is_success() {
+                if let Ok(j) = r.json::<serde_json::Value>().await {
+                    if let Some(info) = j.get("info") {
+                        let name = info.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let ver = info.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                        let sum = info.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                        if !name.is_empty() {
+                            out.push(SearchResult {
+                                title: format!("pypi {name} {ver}"),
+                                url: format!("https://pypi.org/project/{name}/"),
+                                snippet: truncate_chars(sum, 180),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(fh_hits) = fh {
+            out.extend(fh_hits.into_iter().take(2));
+        }
+        Ok(out)
     }
 
     async fn search_github(&self, query: &str) -> Result<Vec<SearchResult>> {
@@ -101,19 +442,21 @@ impl WebSearcher {
     }
 
     async fn search_local_docs(&self, query: &str) -> Result<Vec<SearchResult>> {
-        let topic = query
+        let tokens: Vec<String> = query
             .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            .collect::<String>();
-        if topic.is_empty() {
+            .map(|w| {
+                w.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    .collect::<String>()
+            })
+            .filter(|w| !w.is_empty())
+            .collect();
+        let Some(topic) = tokens.first().cloned() else {
             return Ok(Vec::new());
-        }
+        };
+        let filter_terms: Vec<String> = tokens[1..].iter().map(|s| s.to_lowercase()).collect();
         let mut results = Vec::new();
 
-        // Try `tldr` first for concise examples
         if let Ok(out) = tokio::process::Command::new("tldr")
             .arg(&topic)
             .stdin(Stdio::null())
@@ -133,25 +476,27 @@ impl WebSearcher {
             }
         }
 
-        // Fall back or supplement with `man -P cat`
-        if results.is_empty() {
-            if let Ok(out) = tokio::process::Command::new("man")
-                .args(["-P", "cat", &topic])
-                .env("MANWIDTH", "100")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .await
-            {
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !text.is_empty() {
-                        results.push(SearchResult {
-                            title: format!("man {topic}"),
-                            url: format!("local://man/{topic}"),
-                            snippet: truncate_chars(&text, 2500),
-                        });
-                    }
+        if let Ok(out) = tokio::process::Command::new("man")
+            .args(["-P", "cat", &topic])
+            .env("MANWIDTH", "100")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !text.is_empty() {
+                    let excerpt = if filter_terms.is_empty() {
+                        truncate_chars(&text, 2500)
+                    } else {
+                        extract_matching_lines(&text, &filter_terms, 2500)
+                    };
+                    results.push(SearchResult {
+                        title: format!("man {topic}"),
+                        url: format!("local://man/{topic}"),
+                        snippet: excerpt,
+                    });
                 }
             }
         }
@@ -218,8 +563,8 @@ impl WebSearcher {
         }
     }
 
-    /// Resilient zero-key search waterfall: tries paced DDG HTML first, then fans out across
-    /// StackExchange, Hacker News Algolia, Wikipedia, Google News RSS, and DDG Instant Answer.
+    /// Resilient zero-key search waterfall: DDG HTML -> DDG Lite -> parallel API fan-out
+    /// (StackExchange, Context7, Reddit, HN Algolia, Wikipedia, Google News RSS, DDG Instant).
     async fn search_builtin_web(&self, query: &str) -> Result<Vec<SearchResult>> {
         let mut collected: Vec<SearchResult> = Vec::new();
         if let Ok(ddg) = self.search_duckduckgo(query).await {
@@ -231,34 +576,44 @@ impl WebSearcher {
             }
             collected.extend(ddg);
         }
+        if let Ok(lite) = self.search_duckduckgo_lite(query).await {
+            if lite.len() >= 2 {
+                collected.extend(lite);
+                return Ok(crate::research::rank_search_results(query, collected)
+                    .into_iter()
+                    .take(6)
+                    .collect());
+            }
+            collected.extend(lite);
+        }
 
-        // Parallel zero-key API fallback fan-out
-        let (se, hn, wiki, news, ia) = tokio::join!(
+        let (se, hn, wiki, news, ia, rd) = tokio::join!(
             self.search_stackexchange(query, "unix"),
             self.search_hn_algolia(query),
             self.search_wikipedia(query),
             self.search_google_news_rss(query),
             self.search_ddg_instant(query),
+            self.search_reddit(query),
         );
-        for res in [se, hn, wiki, news, ia] {
+        for res in [se, hn, wiki, news, ia, rd] {
             if let Ok(items) = res {
                 collected.extend(items);
             }
         }
 
         let mut ranked = crate::research::rank_search_results(query, collected);
-        // Verbose multi-word LLM queries often miss strict API indexes; automatically retry core terms.
         if ranked.len() < 3 {
-            let short = compact_search_keywords(query, 4);
+            let short = compact_search_keywords(query, 5);
             if !short.is_empty() && !short.eq_ignore_ascii_case(query.trim()) {
-                let (se2, hn2, aw2, gh2) = tokio::join!(
-                    self.search_stackexchange(&short, "unix"),
+                let (se2, hn2, aw2, gh2, c7) = tokio::join!(
+                    self.search_stackexchange(&short, "stackoverflow"),
                     self.search_hn_algolia(&short),
                     self.search_archwiki(&short),
                     self.search_github(&short),
+                    self.search_context7(&short),
                 );
                 let mut extra = ranked;
-                for res in [se2, hn2, aw2, gh2] {
+                for res in [se2, hn2, aw2, gh2, c7] {
                     if let Ok(items) = res {
                         extra.extend(items);
                     }
@@ -554,7 +909,8 @@ impl WebSearcher {
                 "api_key": api_key,
                 "query": query,
                 "max_results": 6,
-                "search_depth": "basic"
+                "search_depth": "advanced",
+                "include_answer": true
             }))
             .send()
             .await
@@ -851,21 +1207,27 @@ fn parse_rss_items(xml: &str, max: usize) -> Vec<SearchResult> {
         let pub_date = extract_xml_tag(block, "pubDate");
         let source = extract_xml_tag(block, "source");
         if !title.is_empty() && link.starts_with("http") {
-            let mut snippet = String::new();
+            let desc = extract_xml_tag(block, "description");
+            let mut meta = String::new();
             if !source.is_empty() {
-                snippet.push_str(&source);
+                meta.push_str(&source);
             }
             if !pub_date.is_empty() {
-                if !snippet.is_empty() {
-                    snippet.push_str(" · ");
+                if !meta.is_empty() {
+                    meta.push_str(" · ");
                 }
                 let short_date: String = pub_date.chars().take(16).collect();
-                snippet.push_str(short_date.trim());
+                meta.push_str(short_date.trim());
             }
-            if snippet.is_empty() {
-                let desc = extract_xml_tag(block, "description");
-                snippet = truncate_chars(&desc, 220);
-            }
+            let snippet = if !desc.trim().is_empty() && desc.trim() != title.trim() {
+                if meta.is_empty() {
+                    truncate_chars(&desc, 220)
+                } else {
+                    format!("{meta} — {}", truncate_chars(&desc, 180))
+                }
+            } else {
+                meta
+            };
             out.push(SearchResult {
                 title,
                 url: link,
@@ -939,10 +1301,10 @@ fn extract_http_links(html: &str, base_url: &str, max: usize) -> Vec<(String, St
 }
 
 fn compact_search_keywords(query: &str, max_terms: usize) -> String {
+    // Keep distro names (fedora, arch, ubuntu, linux) and years (2025, 2026) intact.
     const NOISE: &[&str] = &[
         "the", "and", "for", "with", "how", "what", "why", "best", "top", "good",
-        "alternative", "alternatives", "guide", "tutorial", "list", "review",
-        "2023", "2024", "2025", "2026", "linux", "fedora", "ubuntu", "arch",
+        "guide", "tutorial", "list", "review", "please", "can", "you", "find",
     ];
     let kept: Vec<&str> = query
         .split_whitespace()
@@ -957,6 +1319,120 @@ fn compact_search_keywords(query: &str, max_terms: usize) -> String {
     } else {
         query.split_whitespace().take(max_terms).collect::<Vec<_>>().join(" ")
     }
+}
+
+fn extract_matching_lines(text: &str, terms: &[String], max_chars: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut picked = Vec::new();
+    let mut used = vec![false; lines.len()];
+    for (i, line) in lines.iter().enumerate() {
+        let lower = line.to_lowercase();
+        if terms.iter().any(|t| lower.contains(t.as_str())) {
+            let s = i.saturating_sub(1);
+            let e = (i + 3).min(lines.len());
+            for j in s..e {
+                if !used[j] {
+                    used[j] = true;
+                    picked.push(lines[j]);
+                }
+            }
+        }
+        if picked.len() >= 60 {
+            break;
+        }
+    }
+    if picked.is_empty() {
+        truncate_chars(text, max_chars)
+    } else {
+        truncate_chars(&picked.join("\n"), max_chars)
+    }
+}
+
+pub fn parse_context7_response(body: &str) -> Vec<SearchResult> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        for key in ["codeSnippets", "infoSnippets", "results"] {
+            if let Some(arr) = json.get(key).and_then(|v| v.as_array()) {
+                for item in arr.iter().take(4) {
+                    let title = item
+                        .get("codeTitle")
+                        .or_else(|| item.get("title"))
+                        .or_else(|| item.get("breadcrumb"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Context7 docs");
+                    let url = item
+                        .get("codeId")
+                        .or_else(|| item.get("url"))
+                        .or_else(|| item.get("pageId"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("https://context7.com");
+                    let content = item
+                        .get("content")
+                        .or_else(|| item.get("codeList").and_then(|a| a.get(0)).and_then(|o| o.get("code")))
+                        .or_else(|| item.get("codeDescription"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !content.trim().is_empty() {
+                        out.push(SearchResult {
+                            title: format!("[context7] {title}"),
+                            url: if url.starts_with("http") {
+                                url.to_string()
+                            } else {
+                                format!("https://context7.com/{}", url.trim_start_matches('/'))
+                            },
+                            snippet: truncate_chars(content.trim(), 480),
+                        });
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    // Plain-text Context7 v3 response fallback
+    out.push(SearchResult {
+        title: "[context7] docs".to_string(),
+        url: "https://context7.com".to_string(),
+        snippet: truncate_chars(trimmed, 1600),
+    });
+    out
+}
+
+pub fn parse_ddg_lite_html(html: &str, max: usize) -> Vec<SearchResult> {
+    let lower = html.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while out.len() < max {
+        let Some(rel) = lower[pos..].find("result-link") else {
+            break;
+        };
+        let marker = pos + rel;
+        let a_start = lower[..marker].rfind("<a").unwrap_or(marker);
+        let Some(gt_rel) = lower[a_start..].find('>') else {
+            break;
+        };
+        let gt = a_start + gt_rel;
+        let attrs_raw = &html[a_start..gt];
+        let attrs_low = &lower[a_start..gt];
+        let raw_href = extract_attr(attrs_raw, attrs_low, "href").unwrap_or_default();
+        let url = unwrap_ddg_redirect(&decode_html_entities(&raw_href));
+        let Some(close_rel) = lower[gt + 1..].find("</a>") else {
+            break;
+        };
+        let title = strip_tags(&html[gt + 1..gt + 1 + close_rel]);
+        let after_a = gt + 1 + close_rel + 4;
+        let snippet_end = lower[after_a..].find("result-link").map(|r| after_a + r).unwrap_or(html.len());
+        let region = &html[after_a..snippet_end];
+        let snippet = find_class_element_text(region, "result-snippet").unwrap_or_default();
+        if !title.is_empty() && url.starts_with("http") {
+            out.push(SearchResult { title, url, snippet });
+        }
+        pos = after_a;
+    }
+    out
 }
 
 pub fn format_results_for_llm(results: &[SearchResult]) -> String {
@@ -1154,15 +1630,16 @@ fn extract_clean_text(html: &str) -> String {
         .unwrap_or(html);
 
     let skip_tags = ["script", "style", "noscript", "svg", "nav", "footer", "header"];
+    let block_tags = ["p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "section"];
     let lower = slice.to_ascii_lowercase();
     let mut out = String::with_capacity(slice.len().min(8192));
     let mut pos = 0;
+    let mut in_pre = false;
 
     while pos < slice.len() {
         if let Some(rel) = slice[pos..].find('<') {
             let lt = pos + rel;
             out.push_str(&slice[pos..lt]);
-            out.push(' ');
             if slice[lt..].starts_with("<!--") {
                 pos = slice[lt + 4..]
                     .find("-->")
@@ -1176,22 +1653,32 @@ fn extract_clean_text(html: &str) -> String {
             };
             let gt = name_start + gt_rel;
             let tag_body = lower[name_start..gt].trim();
-            if !tag_body.starts_with('/') {
-                let tag_name = tag_body
-                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
-                    .next()
-                    .unwrap_or("");
-                if skip_tags.contains(&tag_name) && !tag_body.ends_with('/') {
-                    let close_pat = format!("</{tag_name}");
-                    if let Some(close_rel) = lower[gt + 1..].find(&close_pat) {
-                        let close_lt = gt + 1 + close_rel;
-                        if let Some(close_gt_rel) = slice[close_lt..].find('>') {
-                            pos = close_lt + close_gt_rel + 1;
-                            continue;
-                        }
+            let is_close = tag_body.starts_with('/');
+            let clean_body = tag_body.trim_start_matches('/');
+            let tag_name = clean_body
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            if !is_close && skip_tags.contains(&tag_name) && !tag_body.ends_with('/') {
+                let close_pat = format!("</{tag_name}");
+                if let Some(close_rel) = lower[gt + 1..].find(&close_pat) {
+                    let close_lt = gt + 1 + close_rel;
+                    if let Some(close_gt_rel) = slice[close_lt..].find('>') {
+                        pos = close_lt + close_gt_rel + 1;
+                        continue;
                     }
-                    break;
                 }
+                break;
+            }
+            if tag_name == "pre" {
+                in_pre = !is_close;
+                out.push_str("\n```\n");
+            } else if tag_name == "li" && !is_close {
+                out.push_str("\n- ");
+            } else if block_tags.contains(&tag_name) {
+                out.push('\n');
+            } else if !in_pre {
+                out.push(' ');
             }
             pos = gt + 1;
         } else {
@@ -1200,7 +1687,22 @@ fn extract_clean_text(html: &str) -> String {
         }
     }
 
-    collapse_whitespace(&decode_html_entities(&out))
+    let decoded = decode_html_entities(&out);
+    let mut cleaned_lines = Vec::new();
+    let mut prev_blank = false;
+    for raw in decoded.lines() {
+        let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            if !prev_blank {
+                cleaned_lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            cleaned_lines.push(collapsed);
+            prev_blank = false;
+        }
+    }
+    cleaned_lines.join("\n").trim().to_string()
 }
 
 fn extract_tag_inner<'a>(html: &'a str, tag: &str) -> Option<&'a str> {

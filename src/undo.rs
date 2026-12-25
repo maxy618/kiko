@@ -372,8 +372,14 @@ pub fn apply_file_edit_in(
     let id = format!("{ts}_{}_{seq}", std::process::id());
     let backup_file = if existed_before {
         let fname = format!("{id}.bak");
-        fs::write(store_dir.join(&fname), &current)
+        let bak_path = store_dir.join(&fname);
+        fs::write(&bak_path, &current)
             .with_context(|| format!("Failed writing backup for `{}`", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&bak_path, fs::Permissions::from_mode(0o600));
+        }
         Some(fname)
     } else {
         None

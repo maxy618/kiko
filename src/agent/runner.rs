@@ -1,11 +1,18 @@
 use super::guard::{GuardDecision, ImpactLevel, PolicyGuard};
-use super::prompt::{build_system_prompt, build_tools};
+use super::prompt::{build_system_prompt_v2, build_tools_v2};
 use super::trim::{self, OutputStore};
-use crate::config::{AgentMode, Config, ReasoningEffort};
-use crate::llm::{LlmClient, Message, ToolCall};
+use crate::browser_test::BrowserSession;
+use crate::coder_tools;
+use crate::config::{AgentProfile, AssistantDepth, CoderSubMode, Config, ReasoningEffort};
+use crate::llm::{LlmClient, Message, ToolCall, ToolDef};
 use crate::log::SessionLog;
+use crate::mcp::McpClient;
 use crate::memory::{MemoryStore, MemoryTier};
+use crate::plugins::PluginRegistry;
+use crate::research::ResearchScope;
 use crate::search::{format_results_for_llm, WebSearcher};
+use crate::session::{SavedSession, SessionStore};
+use crate::swarm::SwarmRuntime;
 use crate::sysprobe::SystemProfile;
 use crate::tui::mascot::MascotMood;
 use crate::tui::{
@@ -14,7 +21,8 @@ use crate::tui::{
 };
 use crate::undo;
 use anyhow::{anyhow, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -60,6 +68,8 @@ impl BackgroundResearchPool {
         topic: String,
         sub_queries: Vec<String>,
         depth: u8,
+        scope: ResearchScope,
+        cwd: Option<String>,
         label: String,
         ui: &mut KikoUi,
         is_bg: bool,
@@ -86,12 +96,14 @@ impl BackgroundResearchPool {
         }
 
         let handle = tokio::spawn(async move {
-            crate::research::run_deep_research(
+            crate::research::run_deep_research_scoped(
                 &s_clone,
                 &topic_bg,
                 &sub_queries,
                 depth,
                 10,
+                scope,
+                cwd.as_deref(),
                 move |msg| {
                     if let Ok(mut g) = stage_bg.lock() {
                         *g = msg;
@@ -359,51 +371,215 @@ struct FinalSummary {
     is_error: bool,
 }
 
+struct SessionRuntime {
+    registry: PluginRegistry,
+    active_plugins: Vec<String>,
+    mcp_clients: Vec<McpClient>,
+    mcp_tools: Vec<ToolDef>,
+    mcp_tool_map: HashMap<String, (usize, String)>,
+    swarm: Option<SwarmRuntime>,
+    browser: Option<BrowserSession>,
+    session_id: String,
+    cwd: String,
+    edits_since_verify: bool,
+    verify_nudged: bool,
+    agent_profile: AgentProfile,
+    depth: AssistantDepth,
+    coder_mode: CoderSubMode,
+    search_enabled: bool,
+    force_search: bool,
+    activate_deep_research: bool,
+}
+
+impl SessionRuntime {
+    fn ensure_plugin_loaded(&mut self, name: &str) -> Option<(String, String)> {
+        let pdef = self.registry.find(name)?;
+        let id = pdef.id.clone();
+        let instr = pdef.instructions.clone();
+        if !self.active_plugins.contains(&id) {
+            self.active_plugins.push(id.clone());
+        }
+        Some((id, instr))
+    }
+
+    async fn connect_mcp_if_needed(&mut self, cfg: &Config) -> String {
+        if !self.mcp_clients.is_empty() || cfg.mcp_servers.is_empty() {
+            return if cfg.mcp_servers.is_empty() {
+                "No MCP servers configured in config.toml.".to_string()
+            } else {
+                format!("MCP already connected ({} tools).", self.mcp_tools.len())
+            };
+        }
+        let mut connected = 0usize;
+        let mut errs = Vec::new();
+        for sc in &cfg.mcp_servers {
+            match McpClient::connect(sc).await {
+                Ok(mut c) => {
+                    let c_idx = self.mcp_clients.len();
+                    if let Ok(tools) = c.list_tools().await {
+                        let srv_prefix = format!(
+                            "mcp_{}_",
+                            sc.name
+                                .chars()
+                                .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '_' })
+                                .collect::<String>()
+                        );
+                        for t in tools {
+                            let raw_name = t.name.strip_prefix(&srv_prefix).unwrap_or(&t.name).to_string();
+                            self.mcp_tool_map.insert(t.name.clone(), (c_idx, raw_name));
+                            self.mcp_tools.push(t);
+                        }
+                    }
+                    self.mcp_clients.push(c);
+                    connected += 1;
+                }
+                Err(e) => errs.push(format!("{}: {e}", sc.name)),
+            }
+        }
+        if errs.is_empty() {
+            format!("Connected {connected} MCP server(s), {} tools ready.", self.mcp_tools.len())
+        } else {
+            format!("Connected {connected} server(s); errors: {}", errs.join("; "))
+        }
+    }
+
+    fn current_tools(&self) -> Vec<ToolDef> {
+        build_tools_v2(
+            self.agent_profile,
+            self.search_enabled,
+            &self.active_plugins,
+            &self.mcp_tools,
+            &self.registry,
+        )
+    }
+}
+
 pub async fn run_agent(
     prompt: String,
-    config: Config,
+    mut config: Config,
     profile: SystemProfile,
     anchor_origin_y: Option<u16>,
     piped_stdin: Option<String>,
+    resumed: Option<SavedSession>,
 ) -> Result<()> {
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+    let registry = PluginRegistry::new();
+    let directives = registry.parse_directives(&prompt);
+    let cleaned_prompt = directives.cleaned_prompt.clone();
+
+    if directives.activate_persistent_goal {
+        config.profile = AgentProfile::Coder;
+        config.coder_mode = CoderSubMode::Persistent;
+    }
+
+    let mut saved_session = resumed.unwrap_or_else(|| {
+        SavedSession::new(
+            cwd.clone(),
+            config.profile,
+            config.assistant_depth,
+            config.coder_mode,
+            config.model.clone(),
+        )
+    });
+    saved_session.profile = config.profile;
+    saved_session.assistant_depth = config.assistant_depth;
+    saved_session.coder_mode = config.coder_mode;
+
     let llm = LlmClient::new(config.clone())?;
     let searcher = WebSearcher::new(config.search.clone());
     let mut memory_store = MemoryStore::load();
     let mut output_store = OutputStore::new();
-    let memory_block = memory_store.to_prompt_block();
-    let system_prompt = build_system_prompt(
+    let recall_block = memory_store.to_recall_block(&cleaned_prompt, Some(&cwd));
+    let _ = memory_store.auto_extract_from_turn(&cleaned_prompt, &cwd);
+    let _ = memory_store.save();
+
+    let plugin_catalog = registry.compact_catalog_for_profile(config.profile);
+    let system_prompt = build_system_prompt_v2(
         &profile,
-        config.mode,
-        config.always_search,
-        memory_block.as_deref(),
+        config.profile,
+        config.assistant_depth,
+        config.coder_mode,
+        config.search.enabled,
+        &plugin_catalog,
     );
-    let tools = build_tools(config.mode);
-    let mut guard = PolicyGuard::new_with_mode(
-        prompt.clone(),
+
+    let mut rt = SessionRuntime {
+        registry,
+        active_plugins: saved_session.active_plugins.clone(),
+        mcp_clients: Vec::new(),
+        mcp_tools: Vec::new(),
+        mcp_tool_map: HashMap::new(),
+        swarm: None,
+        browser: None,
+        session_id: saved_session.id.clone(),
+        cwd: cwd.clone(),
+        edits_since_verify: false,
+        verify_nudged: false,
+        agent_profile: config.profile,
+        depth: config.assistant_depth,
+        coder_mode: config.coder_mode,
+        search_enabled: config.search.enabled,
+        force_search: directives.force_search,
+        activate_deep_research: directives.activate_deep_research,
+    };
+
+    let mut plugin_preamble = Vec::new();
+    for pid in &directives.activate_plugins {
+        if let Some((loaded_id, instr)) = rt.ensure_plugin_loaded(pid) {
+            if loaded_id == "mcp" {
+                let status = rt.connect_mcp_if_needed(&config).await;
+                plugin_preamble.push(format!("{instr}\n{status}"));
+            } else {
+                plugin_preamble.push(instr);
+            }
+        }
+    }
+
+    let mut guard = PolicyGuard::new_with_profile(
+        cleaned_prompt.clone(),
         profile.install_backends(),
-        config.mode == AgentMode::Safe,
+        config.profile == AgentProfile::Coder,
+        Some(std::path::PathBuf::from(&cwd)),
     );
 
     let pipe_line_count = piped_stdin.as_ref().map(|s| s.lines().count().max(1));
-    let initial_user_msg = if let Some(ref raw_pipe) = piped_stdin {
+    let mut initial_user_msg = if let Some(ref raw_pipe) = piped_stdin {
         let handle = output_store.store("piped stdin", raw_pipe.clone());
-        let preview = trim::trim_shell_output(raw_pipe, &prompt, 1800);
+        let preview = trim::trim_shell_output(raw_pipe, &cleaned_prompt, 1800);
         format!(
-            "{prompt}\n\n[Piped stdin: {} lines, full input stored in {handle}]\n{preview}",
+            "{cleaned_prompt}\n\n[Piped stdin: {} lines, full input stored in {handle}]\n{preview}",
             raw_pipe.lines().count().max(1)
         )
     } else {
-        prompt.clone()
+        cleaned_prompt.clone()
     };
+    if let Some(mem_txt) = recall_block {
+        initial_user_msg.push_str(&format!("\n\n[Recalled host memory]\n{mem_txt}"));
+    }
+    if !plugin_preamble.is_empty() {
+        initial_user_msg.push_str(&format!(
+            "\n\n[Loaded plugin instructions]\n{}",
+            plugin_preamble.join("\n\n")
+        ));
+    }
+    if rt.force_search {
+        initial_user_msg.push_str("\n\n[Directive: @search active — run recursive web_search before answering.]");
+    }
+    if rt.activate_deep_research {
+        initial_user_msg.push_str("\n\n[Directive: /deep_research active — call deep_research(depth=3, scope=\"both\") before answering.]");
+    }
 
-    let mut messages = vec![Message::user(initial_user_msg)];
-    let mut session_log = SessionLog::start(&profile.short_distro(), &config.model, &prompt);
-    let mut session_title = String::new();
-    let mut title_set_by_llm = false;
+    let mut messages = saved_session.messages.clone();
+    messages.push(Message::user(initial_user_msg));
+    let mut session_log = SessionLog::start(&profile.short_distro(), &config.model, &cleaned_prompt);
+    let mut session_title = saved_session.title.clone();
+    let mut title_set_by_llm = !session_title.is_empty();
     let mut sudo_session = SudoSession::default();
-    let mut active_prompt = prompt.clone();
-    let mut all_changes: Vec<String> = Vec::new();
-    let mut last_summary = String::new();
+    let mut active_prompt = cleaned_prompt.clone();
+    let mut all_changes: Vec<String> = saved_session.changes.clone();
+    let mut last_summary = saved_session.summary.clone();
     let mut last_is_error;
 
     let mut ui = KikoUi::new_anchored(
@@ -414,10 +590,27 @@ pub async fn run_agent(
         None,
     )
     .map_err(|e| anyhow!(e))?;
-    ui.set_title_pending(true);
+    ui.set_title_pending(!title_set_by_llm);
+    if title_set_by_llm {
+        ui.set_session_title(session_title.clone());
+    }
     ui.set_voice_config(config.voice.clone());
-    ui.set_mode_badge(config.mode);
+    let sub_lbl = match config.profile {
+        AgentProfile::Assistant => config.assistant_depth.display_name(),
+        AgentProfile::Coder => config.coder_mode.display_name(),
+    };
+    ui.set_profile_badge(config.profile, sub_lbl);
     ui.set_pipe_badge(pipe_line_count);
+
+    if directives.activate_swarm && rt.swarm.is_none() {
+        let srt = SwarmRuntime::new(
+            rt.session_id.clone(),
+            std::path::PathBuf::from(&rt.cwd),
+            config.clone(),
+        );
+        ui.set_swarm_board(Some(Arc::clone(&srt.board)));
+        rt.swarm = Some(srt);
+    }
 
     loop {
         let outcome = run_loop(
@@ -427,7 +620,7 @@ pub async fn run_agent(
             &config,
             &active_prompt,
             &system_prompt,
-            &tools,
+            &mut rt,
             &mut guard,
             &mut output_store,
             &mut memory_store,
@@ -440,6 +633,11 @@ pub async fn run_agent(
         )
         .await;
 
+        saved_session.title = session_title.clone();
+        saved_session.messages = messages.clone();
+        saved_session.changes = all_changes.clone();
+        saved_session.active_plugins = rt.active_plugins.clone();
+
         match outcome {
             Ok(final_msg) => {
                 session_log.log_event("finish", &final_msg.summary);
@@ -451,6 +649,13 @@ pub async fn run_agent(
                 }
                 last_summary = final_msg.summary.clone();
                 last_is_error = final_msg.is_error;
+                saved_session.summary = last_summary.clone();
+                saved_session.changes = all_changes.clone();
+                let _ = SessionStore::save(&saved_session);
+                if !last_is_error {
+                    memory_store.record_episode(&session_title, &last_summary, &cwd, &all_changes);
+                    let _ = memory_store.save();
+                }
 
                 ui.set_todos(None, Vec::new());
                 match ui
@@ -459,9 +664,33 @@ pub async fn run_agent(
                 {
                     Ok(Some(followup)) => {
                         session_log.log_event("followup", &followup);
-                        active_prompt = followup.clone();
-                        messages.push(Message::user(followup.clone()));
-                        guard.begin_followup(followup);
+                        let fd = rt.registry.parse_directives(&followup);
+                        let clean_f = fd.cleaned_prompt;
+                        let mut f_msg = clean_f.clone();
+                        for pid in &fd.activate_plugins {
+                            if let Some((lid, instr)) = rt.ensure_plugin_loaded(pid) {
+                                if lid == "mcp" {
+                                    let status = rt.connect_mcp_if_needed(&config).await;
+                                    f_msg.push_str(&format!("\n\n[Loaded @mcp]\n{instr}\n{status}"));
+                                } else {
+                                    f_msg.push_str(&format!("\n\n[Loaded @{lid}]\n{instr}"));
+                                }
+                            }
+                        }
+                        if fd.activate_swarm && rt.swarm.is_none() {
+                            let srt = SwarmRuntime::new(
+                                rt.session_id.clone(),
+                                std::path::PathBuf::from(&rt.cwd),
+                                config.clone(),
+                            );
+                            ui.set_swarm_board(Some(Arc::clone(&srt.board)));
+                            rt.swarm = Some(srt);
+                        }
+                        let _ = memory_store.auto_extract_from_turn(&clean_f, &cwd);
+                        let _ = memory_store.save();
+                        active_prompt = clean_f.clone();
+                        messages.push(Message::user(f_msg));
+                        guard.begin_followup(clean_f);
                         ui.set_todos(None, Vec::new());
                     }
                     Ok(None) | Err(UiError::Cancelled) => {
@@ -472,6 +701,7 @@ pub async fn run_agent(
                             changes: &all_changes,
                             executed: session_log.executed_commands(),
                             log_path: session_log.display_path(),
+                            session_id: &rt.session_id,
                             is_error: last_is_error,
                             cancelled: false,
                             done_steps,
@@ -485,6 +715,7 @@ pub async fn run_agent(
                 }
             }
             Err(UiError::Cancelled) => {
+                let _ = SessionStore::save(&saved_session);
                 session_log.log_event("status", "cancelled by user");
                 let done_steps = ui.done_step_count();
                 let display_title = if session_title.is_empty() {
@@ -498,6 +729,7 @@ pub async fn run_agent(
                     changes: &all_changes,
                     executed: session_log.executed_commands(),
                     log_path: session_log.display_path(),
+                    session_id: &rt.session_id,
                     is_error: false,
                     cancelled: true,
                     done_steps,
@@ -505,6 +737,7 @@ pub async fn run_agent(
                 std::process::exit(130);
             }
             Err(UiError::Io(msg)) => {
+                let _ = SessionStore::save(&saved_session);
                 session_log.log_event("error", &msg);
                 ui.cancel_and_restore();
                 return Err(anyhow!(msg));
@@ -808,7 +1041,7 @@ async fn run_loop(
     config: &Config,
     user_prompt: &str,
     system_prompt: &str,
-    tools: &[crate::llm::ToolDef],
+    rt: &mut SessionRuntime,
     guard: &mut PolicyGuard,
     output_store: &mut OutputStore,
     memory_store: &mut MemoryStore,
@@ -824,21 +1057,19 @@ async fn run_loop(
     let mut consecutive_same_fail = 0usize;
     let mut bg_research = BackgroundResearchPool::default();
 
-    let deep_max_tokens = if config.mode == AgentMode::Deep {
+    let is_deep = rt.depth == AssistantDepth::Deep || rt.coder_mode == CoderSubMode::Persistent;
+    let deep_max_tokens = if is_deep || rt.agent_profile == AgentProfile::Coder {
         Some(4096)
     } else {
         None
     };
-    let deep_effort = if config.mode == AgentMode::Deep
-        && config.reasoning_effort == ReasoningEffort::Default
-    {
+    let deep_effort = if is_deep && config.reasoning_effort == ReasoningEffort::Default {
         Some(ReasoningEffort::High)
     } else {
         None
     };
 
     'step: for step_idx in 0..RUNAWAY_SAFETY_CEILING {
-        // Sync live progress and deliver any completed background research dossiers before each LLM turn.
         if bg_research.has_active() {
             bg_research.sync_live_stages(ui, true);
             let done_bg = bg_research
@@ -852,9 +1083,13 @@ async fn run_loop(
             }
         }
 
-        // Stable prefix compaction: only compacts when conversation exceeds 36k chars
-        // so provider KV prompt caches remain warm across turns.
-        trim::compact_old_tool_messages_if_needed(messages, 36_000, 4, 500);
+        trim::compact_messages_if_needed(
+            messages,
+            user_prompt,
+            all_changes,
+            config.effective_context_window(),
+        );
+        let tools = rt.current_tools();
         let wait_label = if next_llm_mood == MascotMood::Planning {
             "planning..."
         } else {
@@ -869,7 +1104,7 @@ async fn run_loop(
                 llm.chat_with_options(
                     system_prompt,
                     messages,
-                    tools,
+                    &tools,
                     deep_max_tokens,
                     deep_effort,
                 ),
@@ -963,13 +1198,20 @@ async fn run_loop(
         }
 
         let tool_calls = resp.tool_calls;
-        messages.push(Message::assistant(clean_text, tool_calls.clone()));
+        let mut assistant_msg = Message::assistant(clean_text, tool_calls.clone());
+        if let (Some(sig), Some(rtxt)) = (resp.thinking_signature.clone(), resp.reasoning.clone()) {
+            assistant_msg.thinking_text = Some(rtxt);
+            assistant_msg.thinking_signature = Some(sig);
+        }
+        messages.push(assistant_msg);
 
-        // Execute multiple read-only calls in parallel when emitted together (even alongside update_todo!).
+        let sibling_calls = tool_calls.clone();
         let readonly_count = tool_calls.iter().filter(|c| is_readonly_tool_call(c)).count();
-        let all_parallel_safe = tool_calls
-            .iter()
-            .all(|c| is_readonly_tool_call(c) || c.name == "update_todo");
+        let all_parallel_safe = tool_calls.iter().all(|c| {
+            is_readonly_tool_call(c)
+                || c.name == "update_todo"
+                || (c.name == "deep_research" && bool_arg_or(&c.arguments, "background", false))
+        });
         if readonly_count >= 2 && all_parallel_safe {
             if !*title_set_by_llm {
                 for c in &tool_calls {
@@ -1080,6 +1322,10 @@ async fn run_loop(
 
         for call in tool_calls {
             let args = &call.arguments;
+            if let Some(parse_err) = args.get("__parse_error").and_then(|v| v.as_str()) {
+                messages.push(Message::tool_result(call.id, call.name, parse_err.to_string()));
+                continue;
+            }
             if !*title_set_by_llm && call.name != "update_todo" {
                 if let Some(t) = args
                     .get("title")
@@ -1297,17 +1543,20 @@ async fn run_loop(
                             StepKind::Search,
                             label.clone(),
                             Some(inv),
-                            searcher.search(&query, Some(scope)),
+                            searcher.search_recursive(&query, Some(scope)),
                         )
                         .await?;
                     let idx = ui.steps.len().saturating_sub(1);
                     match res {
-                        Ok(results) => {
-                            let count = results.len();
-                            let mut raw_fmt = format_results_for_llm(&results);
-                            if count < 3 {
-                                raw_fmt.push_str(&format!(
-                                    "\n\n[Tip: search returned only {count} result(s). Call deep_research(topic=\"{query}\", depth=2, background=true) for multi-round semantic research before answering.]"
+                        Ok((compact, full, count)) => {
+                            let handle = output_store.store(&format!("search:{query}"), full.clone());
+                            let mut payload = compact;
+                            if full.chars().count() > 3600 {
+                                payload.push_str(&format!("\n\n[full search output in {handle} — query_output to inspect]"));
+                            }
+                            if count < 2 {
+                                payload.push_str(&format!(
+                                    "\n\n[Tip: only {count} hit(s). Call deep_research(topic=\"{query}\", depth=2, background=true) before answering.]"
                                 ));
                             }
                             ui.update_step_with_output(
@@ -1315,10 +1564,9 @@ async fn run_loop(
                                 StepStatus::Done,
                                 Some(label),
                                 Some(format!("{scope} · {count}")),
-                                Some(raw_fmt.clone()),
+                                Some(full.chars().take(12_000).collect()),
                             );
-                            let formatted = trim::trim_search_results(&raw_fmt, 2200);
-                            messages.push(Message::tool_result(call.id, call.name, formatted));
+                            messages.push(Message::tool_result(call.id, call.name, payload));
                         }
                         Err(e) => {
                             session_log.log_event("search_err", &e.to_string());
@@ -1340,6 +1588,9 @@ async fn run_loop(
                 "deep_research" => {
                     let topic = str_arg(args, "topic");
                     let label = str_arg_or(args, "label", &format!("researching {topic}"));
+                    let scope = ResearchScope::from_str_lossy(
+                        args.get("scope").and_then(|v| v.as_str()).unwrap_or("auto"),
+                    );
                     let sub_queries: Vec<String> = args
                         .get("sub_queries")
                         .and_then(|v| v.as_array())
@@ -1354,7 +1605,7 @@ async fn run_loop(
                         .get("depth")
                         .and_then(|v| v.as_u64())
                         .map(|d| d.clamp(1, 3) as u8)
-                        .unwrap_or(if config.mode == AgentMode::Deep { 3 } else { 2 });
+                        .unwrap_or(if is_deep { 3 } else { 2 });
                     let run_bg = bool_arg_or(args, "background", false);
 
                     let job_id = bg_research.spawn(
@@ -1362,6 +1613,8 @@ async fn run_loop(
                         topic.clone(),
                         sub_queries.clone(),
                         depth,
+                        scope,
+                        Some(rt.cwd.clone()),
                         label,
                         ui,
                         run_bg,
@@ -1375,7 +1628,7 @@ async fn run_loop(
                             call.id,
                             call.name,
                             format!(
-                                "Started background research {job_id} for '{topic}'. Continue local checks now; results arrive automatically when ready, or call wait_research(id='{job_id}') to pause until it finishes."
+                                "Started background research {job_id} for '{topic}'. Continue local checks now; results arrive automatically when ready, or call wait_research(id='{job_id}')."
                             ),
                         ));
                     } else {
@@ -1537,6 +1790,49 @@ async fn run_loop(
                     let requires_sudo = bool_arg_or(args, "requires_sudo", false);
 
                     match guard.validate_file_edit(&path_str, &impact) {
+                        GuardDecision::AllowAuto => {
+                            let multi_edits: Vec<(String, String)> = args
+                                .get("edits")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|item| {
+                                            Some((
+                                                item.get("old_text")?.as_str()?.to_string(),
+                                                item.get("new_text")?.as_str()?.to_string(),
+                                            ))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let pair = if !multi_edits.is_empty() {
+                                multi_edits
+                            } else {
+                                vec![(old_text.clone(), new_text.clone())]
+                            };
+                            match coder_tools::edit_file_multi(&rt.cwd, &path_str, &pair, &label) {
+                                Ok((msg, add, rem)) => {
+                                    rt.edits_since_verify = true;
+                                    all_changes.push(format!("edited {path_str}"));
+                                    ui.push_completed_step(
+                                        StepKind::Edit,
+                                        StepStatus::Done,
+                                        label,
+                                        Some(path_str),
+                                        Some(format!("+{add} -{rem}")),
+                                    );
+                                    messages.push(Message::tool_result(call.id, call.name, msg));
+                                }
+                                Err(e) => {
+                                    messages.push(Message::tool_result(
+                                        call.id,
+                                        call.name,
+                                        format!("edit_file error: {e}"),
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
                         GuardDecision::RejectToLlm(msg) => {
                             messages.push(Message::tool_result(call.id, call.name, msg));
                             continue;
@@ -1702,6 +1998,45 @@ async fn run_loop(
                     let requires_sudo = bool_arg_or(args, "requires_sudo", false);
 
                     match guard.validate_mutation(&cmd, &impact) {
+                        GuardDecision::AllowAuto => {
+                            let idx = ui.push_active_step(StepKind::Run, label.clone(), Some(cmd.clone()));
+                            let res = ui
+                                .run_with_spinner(
+                                    MascotMood::Working,
+                                    StepKind::Run,
+                                    label.clone(),
+                                    Some(cmd.clone()),
+                                    coder_tools::run_code_exec("bash", &cmd, &rt.cwd, 90),
+                                )
+                                .await?;
+                            ui.steps.pop();
+                            match res {
+                                Ok((out, code)) => {
+                                    let lower_c = cmd.to_lowercase();
+                                    if ["cargo test", "cargo check", "cargo build", "pytest", "npm test", "npm run build", "go test", "ruff", "tsc"]
+                                        .iter()
+                                        .any(|k| lower_c.contains(k))
+                                    {
+                                        rt.edits_since_verify = false;
+                                    }
+                                    session_log.record_command(&cmd, code);
+                                    let trimmed = trim::trim_and_store_shell(output_store, &cmd, &out, user_prompt, 2400);
+                                    ui.update_step_with_output(
+                                        idx,
+                                        if code == 0 { StepStatus::Done } else { StepStatus::Warn },
+                                        Some(label),
+                                        Some(if code == 0 { "ok".into() } else { format!("exit {code}") }),
+                                        Some(out.chars().take(12_000).collect()),
+                                    );
+                                    messages.push(Message::tool_result(call.id, call.name, format!("exit {code}\n{trimmed}")));
+                                }
+                                Err(e) => {
+                                    ui.update_step(idx, StepStatus::Error, Some(label), Some("err".into()));
+                                    messages.push(Message::tool_result(call.id, call.name, format!("Error: {e}")));
+                                }
+                            }
+                            continue;
+                        }
                         GuardDecision::RejectToLlm(reject_msg) => {
                             let sig = format!("reject:{cmd}");
                             if last_fail_sig.as_deref() == Some(sig.as_str()) {
@@ -1905,9 +2240,36 @@ async fn run_loop(
                             call.id,
                             call.name,
                             format!(
-                                "Hold on — background research completed right before finish. Incorporate these verified findings, then call finish again:\n{results}"
+                                "Background research completed right before finish. Incorporate these findings, then call finish again:\n{results}"
                             ),
                         ));
+                        for rem in &sibling_calls {
+                            if !messages.iter().any(|m| m.tool_call_id.as_deref() == Some(&rem.id)) {
+                                messages.push(Message::tool_result(
+                                    rem.id.clone(),
+                                    rem.name.clone(),
+                                    "Deferred until background research results are reviewed.",
+                                ));
+                            }
+                        }
+                        continue 'step;
+                    }
+                    if rt.coder_mode == CoderSubMode::Persistent && rt.edits_since_verify && !rt.verify_nudged {
+                        rt.verify_nudged = true;
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            "PERSISTENT_GATE: Run a build, test, or verification check after your edits before calling `finish`.",
+                        ));
+                        for rem in &sibling_calls {
+                            if !messages.iter().any(|m| m.tool_call_id.as_deref() == Some(&rem.id)) {
+                                messages.push(Message::tool_result(
+                                    rem.id.clone(),
+                                    rem.name.clone(),
+                                    "Deferred until verification passes.",
+                                ));
+                            }
+                        }
                         continue 'step;
                     }
                     let summary = str_arg_or(args, "summary", "All done!");
@@ -1935,9 +2297,290 @@ async fn run_loop(
                     });
                 }
 
-                other => {
-                    let msg = format!("Unknown tool `{other}`.");
+                "memory_forget" => {
+                    let q = str_arg(args, "query");
+                    let n = memory_store.forget_matching(&q);
+                    let _ = memory_store.save();
+                    messages.push(Message::tool_result(call.id, call.name, format!("Removed {n} matching memory entry(s).")));
+                }
+
+                "load_plugin" => {
+                    let name = str_arg(args, "name");
+                    match rt.ensure_plugin_loaded(&name) {
+                        Some((lid, instr)) => {
+                            let extra = if lid == "mcp" {
+                                format!("\n{}", rt.connect_mcp_if_needed(config).await)
+                            } else {
+                                String::new()
+                            };
+                            if lid == "swarm" && rt.swarm.is_none() {
+                                let srt = SwarmRuntime::new(
+                                    rt.session_id.clone(),
+                                    std::path::PathBuf::from(&rt.cwd),
+                                    config.clone(),
+                                );
+                                ui.set_swarm_board(Some(Arc::clone(&srt.board)));
+                                rt.swarm = Some(srt);
+                            }
+                            ui.push_trace(StepKind::Memory, StepStatus::Done, format!("loaded @{lid}"), None);
+                            messages.push(Message::tool_result(call.id, call.name, format!("Activated @{lid}.\n\n{instr}{extra}")));
+                        }
+                        None => {
+                            messages.push(Message::tool_result(call.id, call.name, format!("Plugin `{name}` not found.")));
+                        }
+                    }
+                }
+
+                "read_file" => {
+                    let p = str_arg(args, "path");
+                    let s = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    let e = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    let lbl = str_arg_or(args, "label", &format!("reading {p}"));
+                    match coder_tools::read_file_lines(&rt.cwd, &p, s, e) {
+                        Ok((content, total)) => {
+                            let handle = output_store.store(&format!("file:{p}"), content.clone());
+                            let shown = if content.chars().count() > 5000 {
+                                format!("{}...\n[full output in {handle}]", content.chars().take(4800).collect::<String>())
+                            } else {
+                                content
+                            };
+                            ui.push_completed_step(StepKind::Fetch, StepStatus::Done, lbl, Some(p), Some(format!("{total}L")));
+                            messages.push(Message::tool_result(call.id, call.name, shown));
+                        }
+                        Err(err) => messages.push(Message::tool_result(call.id, call.name, format!("Error: {err}"))),
+                    }
+                }
+
+                "write_file" => {
+                    let p = str_arg(args, "path");
+                    let content = str_arg(args, "content");
+                    let lbl = str_arg_or(args, "label", &format!("writing {p}"));
+                    match coder_tools::write_file_atomic(&rt.cwd, &p, &content, &lbl) {
+                        Ok((msg, add, rem)) => {
+                            rt.edits_since_verify = true;
+                            all_changes.push(format!("wrote {p}"));
+                            ui.push_completed_step(StepKind::Edit, StepStatus::Done, lbl, Some(p), Some(format!("+{add} -{rem}")));
+                            messages.push(Message::tool_result(call.id, call.name, msg));
+                        }
+                        Err(err) => messages.push(Message::tool_result(call.id, call.name, format!("Error: {err}"))),
+                    }
+                }
+
+                "apply_patch" => {
+                    let patch = str_arg(args, "patch");
+                    let lbl = str_arg_or(args, "label", "applying patch");
+                    match coder_tools::apply_unified_patch(&rt.cwd, &patch, &lbl) {
+                        Ok(summary) => {
+                            rt.edits_since_verify = true;
+                            all_changes.extend(summary.clone());
+                            ui.push_completed_step(StepKind::Edit, StepStatus::Done, lbl, None, Some(format!("{} files", summary.len())));
+                            messages.push(Message::tool_result(call.id, call.name, summary.join("\n")));
+                        }
+                        Err(err) => messages.push(Message::tool_result(call.id, call.name, format!("Error: {err}"))),
+                    }
+                }
+
+                "list_dir" => {
+                    let p = args.get("path").and_then(|v| v.as_str());
+                    let depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                    match coder_tools::list_dir_tree(&rt.cwd, p, depth) {
+                        Ok(tree) => {
+                            ui.push_completed_step(StepKind::Check, StepStatus::Done, "list dir", p.map(String::from), None);
+                            messages.push(Message::tool_result(call.id, call.name, tree));
+                        }
+                        Err(err) => messages.push(Message::tool_result(call.id, call.name, format!("Error: {err}"))),
+                    }
+                }
+
+                "glob_files" => {
+                    let pat = str_arg(args, "pattern");
+                    let base = args.get("base_dir").and_then(|v| v.as_str());
+                    match coder_tools::glob_files(&rt.cwd, &pat, base, 120) {
+                        Ok(hits) => {
+                            ui.push_completed_step(StepKind::Search, StepStatus::Done, "glob files", Some(pat), Some(format!("{}", hits.len())));
+                            messages.push(Message::tool_result(call.id, call.name, if hits.is_empty() { "No files matched.".into() } else { hits.join("\n") }));
+                        }
+                        Err(err) => messages.push(Message::tool_result(call.id, call.name, format!("Error: {err}"))),
+                    }
+                }
+
+                "grep_search" => {
+                    let pat = str_arg(args, "pattern");
+                    let p = args.get("path").and_then(|v| v.as_str());
+                    let g = args.get("glob").and_then(|v| v.as_str());
+                    match coder_tools::grep_search(&rt.cwd, &pat, p, g, 100) {
+                        Ok(out) => {
+                            let handle = output_store.store(&format!("grep:{pat}"), out.clone());
+                            let shown = if out.chars().count() > 4000 {
+                                format!("{}...\n[full output in {handle}]", out.chars().take(3800).collect::<String>())
+                            } else {
+                                out
+                            };
+                            ui.push_completed_step(StepKind::Search, StepStatus::Done, "grep", Some(pat), None);
+                            messages.push(Message::tool_result(call.id, call.name, shown));
+                        }
+                        Err(err) => messages.push(Message::tool_result(call.id, call.name, format!("Error: {err}"))),
+                    }
+                }
+
+                "code_exec" => {
+                    let lang = str_arg_or(args, "lang", "python");
+                    let script = str_arg(args, "script");
+                    let tout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(45);
+                    let lbl = str_arg_or(args, "label", &format!("code_exec ({lang})"));
+                    let res = ui
+                        .run_with_spinner(
+                            MascotMood::Working,
+                            StepKind::Run,
+                            lbl.clone(),
+                            Some(lang.clone()),
+                            coder_tools::run_code_exec(&lang, &script, &rt.cwd, tout),
+                        )
+                        .await?;
+                    let idx = ui.steps.len().saturating_sub(1);
+                    match res {
+                        Ok((out, code)) => {
+                            let trimmed = trim::trim_and_store_shell(output_store, &lbl, &out, user_prompt, 3200);
+                            ui.update_step_with_output(
+                                idx,
+                                if code == 0 { StepStatus::Done } else { StepStatus::Warn },
+                                Some(lbl),
+                                Some(if code == 0 { "ok".into() } else { format!("exit {code}") }),
+                                Some(out.chars().take(12_000).collect()),
+                            );
+                            messages.push(Message::tool_result(call.id, call.name, format!("exit {code}\n{trimmed}")));
+                        }
+                        Err(err) => {
+                            ui.update_step(idx, StepStatus::Error, Some(lbl), Some("err".into()));
+                            messages.push(Message::tool_result(call.id, call.name, format!("Error: {err}")));
+                        }
+                    }
+                }
+
+                "swarm" => {
+                    if rt.swarm.is_none() {
+                        let srt = SwarmRuntime::new(
+                            rt.session_id.clone(),
+                            std::path::PathBuf::from(&rt.cwd),
+                            config.clone(),
+                        );
+                        ui.set_swarm_board(Some(Arc::clone(&srt.board)));
+                        rt.swarm = Some(srt);
+                    }
+                    ui.set_mood(MascotMood::Swarm);
+                    let msg = match rt.swarm.as_mut().unwrap().handle_tool(args, messages) {
+                        Ok(s) => s,
+                        Err(e) => format!("swarm error: {e}"),
+                    };
+                    ui.push_completed_step(StepKind::Check, StepStatus::Done, "swarm", Some(str_arg(args, "action")), None);
                     messages.push(Message::tool_result(call.id, call.name, msg));
+                }
+
+                "post_board" => {
+                    let msg_txt = str_arg(args, "message");
+                    if let Some(ref srt) = rt.swarm {
+                        let res = srt.post_board("coordinator", &msg_txt);
+                        messages.push(Message::tool_result(call.id, call.name, res));
+                    } else {
+                        messages.push(Message::tool_result(call.id, call.name, "Swarm is not active. Call `swarm(action=\"title\", ...)` first."));
+                    }
+                }
+
+                "browser_session" => {
+                    let action = str_arg_or(args, "action", "snapshot");
+                    let lbl = str_arg_or(args, "label", &format!("playtest · {action}"));
+                    ui.set_mood(MascotMood::Testing);
+                    let out = match action.as_str() {
+                        "open" => {
+                            let url = str_arg(args, "url");
+                            let idx = ui.push_active_step(StepKind::Check, lbl.clone(), Some(url.clone()));
+                            match BrowserSession::open(&url).await {
+                                Ok(mut sess) => {
+                                    let snap = sess.snapshot().await.unwrap_or_else(|e| format!("Snapshot error: {e}"));
+                                    rt.browser = Some(sess);
+                                    ui.update_step_with_output(idx, StepStatus::Done, Some(lbl), Some("open".into()), Some(snap.clone()));
+                                    snap
+                                }
+                                Err(e) => {
+                                    ui.update_step(idx, StepStatus::Error, Some(lbl), Some("err".into()));
+                                    format!("Browser open failed: {e}")
+                                }
+                            }
+                        }
+                        "act" => {
+                            let acts = args.get("actions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                            if let Some(ref mut sess) = rt.browser {
+                                let mut step_notes = Vec::new();
+                                let res = sess.act(&acts, |s| step_notes.push(s)).await;
+                                let pill = step_notes.last().cloned().unwrap_or_else(|| "act".into());
+                                match res {
+                                    Ok(snap) => {
+                                        ui.push_completed_step_with_output(StepKind::Check, StepStatus::Done, lbl, Some(pill), None, Some(snap.clone()));
+                                        snap
+                                    }
+                                    Err(e) => format!("Browser action failed: {e}"),
+                                }
+                            } else {
+                                "No active browser session. Call browser_session(action=\"open\", url=...) first.".into()
+                            }
+                        }
+                        "snapshot" => {
+                            if let Some(ref mut sess) = rt.browser {
+                                sess.snapshot().await.unwrap_or_else(|e| format!("Snapshot error: {e}"))
+                            } else {
+                                "No active browser session.".into()
+                            }
+                        }
+                        "close" => {
+                            rt.browser = None;
+                            ui.push_completed_step(StepKind::Check, StepStatus::Done, "playtest closed", None, None);
+                            "Browser closed.".into()
+                        }
+                        other => format!("Unknown browser_session action: {other}"),
+                    };
+                    messages.push(Message::tool_result(call.id, call.name, out));
+                }
+
+                "task_subagent" | "review_work" => {
+                    let is_review = call.name == "review_work";
+                    let prompt_txt = if is_review {
+                        format!(
+                            "You are an independent read-only code/output reviewer. Focus: {}. Target: {}. Inspect files/diffs carefully and list only concrete bugs, regressions, or missing checks.",
+                            str_arg(args, "focus"),
+                            str_arg(args, "target")
+                        )
+                    } else {
+                        str_arg(args, "task")
+                    };
+                    let lbl = str_arg_or(args, "label", if is_review { "reviewer audit" } else { "subagent task" });
+                    let res = ui
+                        .run_with_spinner(
+                            MascotMood::Thinking,
+                            StepKind::Think,
+                            lbl.clone(),
+                            None,
+                            run_readonly_subagent(config.clone(), rt.cwd.clone(), prompt_txt),
+                        )
+                        .await?;
+                    let idx = ui.steps.len().saturating_sub(1);
+                    if is_review {
+                        rt.edits_since_verify = false;
+                    }
+                    ui.update_step_with_output(idx, StepStatus::Done, Some(lbl), Some("done".into()), Some(res.clone()));
+                    messages.push(Message::tool_result(call.id, call.name, res));
+                }
+
+                other => {
+                    if let Some(&(c_idx, ref raw_name)) = rt.mcp_tool_map.get(other) {
+                        let raw_name = raw_name.clone();
+                        match rt.mcp_clients[c_idx].call_tool(&raw_name, args.clone()).await {
+                            Ok(txt) => messages.push(Message::tool_result(call.id, call.name, txt)),
+                            Err(e) => messages.push(Message::tool_result(call.id, call.name, format!("MCP error: {e}"))),
+                        }
+                    } else {
+                        let msg = format!("Unknown tool `{other}`.");
+                        messages.push(Message::tool_result(call.id, call.name, msg));
+                    }
                 }
             }
         }
@@ -1966,6 +2609,83 @@ async fn run_loop(
         next_tip: None,
         is_error: true,
     })
+}
+
+async fn run_readonly_subagent(cfg: Config, cwd: String, task: String) -> String {
+    let Ok(client) = LlmClient::new(cfg) else {
+        return "Subagent failed to initialize LLM client.".to_string();
+    };
+    let sys = format!(
+        "You are a focused read-only subagent inspecting `{cwd}`. \
+         Use your tools to gather exact facts, file paths, and line numbers, then return a concise structured report."
+    );
+    let tools = vec![
+        ToolDef {
+            name: "read_file".into(),
+            description: "Read file with line numbers.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" } },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "grep_search".into(),
+            description: "Regex search files.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "pattern": { "type": "string" }, "glob": { "type": "string" } },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "list_dir".into(),
+            description: "List directory tree.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" }, "max_depth": { "type": "integer" } },
+                "additionalProperties": false
+            }),
+        },
+    ];
+    let mut msgs = vec![Message::user(task)];
+    for _ in 0..6 {
+        let Ok(resp) = client.chat_with_options(&sys, &msgs, &tools, Some(2048), None).await else {
+            return "Subagent LLM request failed.".to_string();
+        };
+        if resp.tool_calls.is_empty() {
+            return resp.text.trim().to_string();
+        }
+        msgs.push(Message::assistant(resp.text.clone(), resp.tool_calls.clone()));
+        for tc in &resp.tool_calls {
+            let out = match tc.name.as_str() {
+                "read_file" => {
+                    let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let s = tc.arguments.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    let e = tc.arguments.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    coder_tools::read_file_lines(&cwd, p, s, e)
+                        .map(|(t, _)| t.chars().take(3200).collect())
+                        .unwrap_or_else(|e| format!("Error: {e}"))
+                }
+                "grep_search" => {
+                    let pat = tc.arguments.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                    let g = tc.arguments.get("glob").and_then(|v| v.as_str());
+                    coder_tools::grep_search(&cwd, pat, None, g, 40)
+                        .unwrap_or_else(|e| format!("Error: {e}"))
+                }
+                "list_dir" => {
+                    let p = tc.arguments.get("path").and_then(|v| v.as_str());
+                    coder_tools::list_dir_tree(&cwd, p, 3)
+                        .unwrap_or_else(|e| format!("Error: {e}"))
+                }
+                _ => "Unknown subagent tool".into(),
+            };
+            msgs.push(Message::tool_result(tc.id.clone(), tc.name.clone(), out));
+        }
+    }
+    "Subagent reached step cap without final summary.".to_string()
 }
 
 /// Offline showcase supporting simple mode (no todo) and complex mode (planning -> 5-step sliding todo).
@@ -2353,6 +3073,7 @@ pub async fn run_demo(
                 changes: &final_msg.changes,
                 executed: &[],
                 log_path: "",
+                session_id: "kdemo001",
                 is_error: final_msg.is_error,
                 cancelled: false,
                 done_steps,

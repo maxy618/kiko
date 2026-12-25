@@ -1,7 +1,8 @@
 use super::settings::{change_provider_interactive, change_search_interactive, pick_model_interactive};
 use super::{KikoUi, UiResult};
 use crate::config::{
-    AgentMode, Config, ProviderKind, ReasoningEffort, SearchConfig, UiConfig, VoiceConfig,
+    AgentMode, AgentProfile, AssistantDepth, CoderSubMode, Config, ProviderKind, ReasoningEffort,
+    SearchConfig, UiConfig, VoiceConfig,
 };
 use crate::sysprobe::SystemProfile;
 
@@ -9,18 +10,23 @@ pub async fn run_setup_wizard(profile: &SystemProfile) -> UiResult<Config> {
     let mut cfg = Config {
         provider: ProviderKind::OpenRouter,
         model: String::new(),
-        mode: AgentMode::Normal,
+        profile: AgentProfile::Assistant,
+        assistant_depth: AssistantDepth::Auto,
+        coder_mode: CoderSubMode::Normal,
+        mode: AgentMode::Auto,
         always_search: true,
         auto_check_updates: true,
         reasoning_effort: ReasoningEffort::Default,
         api_key: None,
         base_url: None,
         custom_models: Vec::new(),
+        mcp_servers: Vec::new(),
         search: SearchConfig::default(),
         voice: VoiceConfig::default(),
         ui: UiConfig::default(),
         effort_cache_model: None,
         supported_efforts: Vec::new(),
+        context_window_cache: None,
     };
 
     let mut ui = KikoUi::new_anchored(

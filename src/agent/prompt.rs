@@ -1,5 +1,6 @@
-use crate::config::AgentMode;
+use crate::config::{AgentMode, AgentProfile, AssistantDepth, CoderSubMode};
 use crate::llm::ToolDef;
+use crate::plugins::PluginRegistry;
 use crate::sysprobe::SystemProfile;
 use serde_json::json;
 
@@ -15,113 +16,167 @@ impl PromptBudget {
 }
 
 pub fn measure_prompt_budget(profile: &SystemProfile) -> PromptBudget {
-    measure_prompt_budget_for_mode(profile, AgentMode::Normal, false)
-}
-
-pub fn measure_prompt_budget_for_mode(
-    profile: &SystemProfile,
-    mode: AgentMode,
-    always_search: bool,
-) -> PromptBudget {
-    let sys = build_system_prompt(profile, mode, always_search, None);
-    let tools = build_tools(mode);
-    let tools_json = json!(tools
-        .iter()
-        .map(|t| json!({
-            "name": t.name,
-            "description": t.description,
-            "parameters": t.parameters
-        }))
-        .collect::<Vec<_>>());
-    let tools_str = tools_json.to_string();
+    let reg = PluginRegistry::new();
+    let cat = reg.compact_catalog_for_profile(AgentProfile::Assistant);
+    let sys = build_system_prompt_v2(
+        profile,
+        AgentProfile::Assistant,
+        AssistantDepth::Auto,
+        CoderSubMode::Normal,
+        true,
+        &cat,
+    );
+    let tools = build_tools_v2(AgentProfile::Assistant, true, &[], &[], &reg);
+    let tools_str = serde_json::to_string(
+        &tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_default();
     PromptBudget {
         system_tokens_est: (sys.chars().count() + 3) / 4,
         tools_tokens_est: (tools_str.chars().count() + 3) / 4,
     }
 }
 
+/// Legacy signature kept for existing callers/tests.
+#[allow(dead_code)]
 pub fn build_system_prompt(
     profile: &SystemProfile,
     mode: AgentMode,
     always_search: bool,
     memory_block: Option<&str>,
 ) -> String {
+    let reg = PluginRegistry::new();
+    let cat = reg.compact_catalog_for_profile(AgentProfile::Assistant);
+    let mut base = build_system_prompt_v2(
+        profile,
+        AgentProfile::Assistant,
+        mode.to_depth(),
+        CoderSubMode::Normal,
+        always_search,
+        &cat,
+    );
+    if let Some(m) = memory_block.filter(|s| !s.trim().is_empty()) {
+        base.push_str(&format!("\n\n## Host Memory\n{m}"));
+    }
+    base
+}
+
+/// Static, KV-cache-invariant system prompt for both Assistant and Coder profiles.
+/// Volatile context (recalled memories, loaded plugin guides) goes into user/tool turns.
+pub fn build_system_prompt_v2(
+    profile: &SystemProfile,
+    agent_profile: AgentProfile,
+    depth: AssistantDepth,
+    coder_mode: CoderSubMode,
+    search_enabled: bool,
+    plugin_catalog: &str,
+) -> String {
     let sys_block = profile.to_prompt_block();
     let backends = profile.install_backends().join(", ");
 
-    let mode_section = match mode {
-        AgentMode::Fast => {
-            "## Mode: FAST\n\
-             - Optimize for minimum turns and lowest latency.\n\
-             - Combine all initial checks/searches into ONE `research_batch` call.\n\
-             - Skip `update_todo` unless the task genuinely has 5+ distinct steps.\n\
-             - Execute directly once verified; finish in 1-2 crisp lines."
-        }
-        AgentMode::Normal => {
-            "## Mode: NORMAL\n\
-             - For any 2+ step task, call `update_todo(reason, items)` first with 3-6 short ordered steps (1-3 word `text` + optional `note`), updating status as you go.\n\
-             - Batch independent read-only inspections/searches via `research_batch` to save round-trips.\n\
-             - Verify state before acting and spot-check after changes."
-        }
-        AgentMode::Deep => {
-            "## Mode: DEEP (exhaustive engineering audit)\n\
-             - PLAN FIRST: Call `update_todo(reason, items)` with 4-8 ordered steps covering audit, research, verification, execution, and post-change checks.\n\
-             - VERIFY THOROUGHLY: Cross-check primary docs, upstream repos, wikis, and issue threads (`web_search`, `deep_research`, `fetch_url`) until every flag, package, and edge case is confirmed. On Turn 1, launch `deep_research(background=true)` alongside your local `check_system` audits whenever external recommendations, compatibility, packages, or bugs are involved.\n\
-             - DEEP INSPECTION: Check configs, systemd units, logs, kernel params, `memory_read`, and `query_output` on `#N`. Never guess from memory or thin snippets.\n\
-             - POST-CHANGE AUDIT: Verify active, persisted, error-free state after every mutation before calling `finish`.\n\
-             - Surface caveats, trade-offs, and rollback steps cleanly in `finish.summary` (<= 6 lines)."
-        }
-        AgentMode::Safe => {
-            "## Mode: SAFE (strict read-only audit)\n\
-             - You CANNOT execute mutating commands or edit files in this mode.\n\
-             - Thoroughly inspect the machine (`check_system`, `research_batch`, `web_search`, `fetch_url`, `query_output`, `memory_read`).\n\
-             - Give an exact diagnosis and copy-pasteable commands in `finish.summary`."
-        }
-    };
-
-    let search_line = if always_search {
-        "- **Turn-1 prefetch & search (always-search ON):** On Turn 1, alongside your `title`, issue your own targeted English `research_batch` (combining `searches` + `checks`) ONLY when the task needs external facts, packages, docs, distro quirks, or news. NEVER search or call tools for greetings, chitchat, or questions about yourself (e.g. 'hi', 'привет ты кто', 'who are you')—reply directly with `[title: ...]` in 1-2 lines. Skip web search for purely local checks or vague/ambiguous requests (call `ask_user` first instead of guessing)."
+    let search_rule = if search_enabled {
+        "- **Search on any uncertainty:** Whenever you are even slightly unsure about a package, API, flag, version, config, or current fact, call `web_search` immediately. It runs recursive multi-engine search (web, DDG Lite, Context7 docs, GitHub, StackExchange, ArchWiki, package registries) and reads top pages in ONE call. Skip search only for greetings or pure local checks. For exhaustive multi-round web+local research, call `deep_research(background=true)`."
     } else {
-        "- **Search policy:** Verify uncertainty with `web_search` (`web`/`flathub`/`archwiki`/`github`/`docs`) or `research_batch` + `fetch_url` instead of guessing from memory. NEVER call tools for greetings, chitchat, or questions about yourself—reply directly with `[title: ...]`. If a request is vague or ambiguous, call `ask_user` first."
+        "- **Web search disabled in Settings.** Use local inspection tools (`check_system`, `read_file`, `grep_search`) and tell the user if live web data is required."
     };
 
-    let memory_section = match memory_block.filter(|s| !s.trim().is_empty()) {
-        Some(block) => format!("\n\n## Host Memory\n{block}"),
-        None => String::new(),
-    };
-
-    let mutation_rule = if mode == AgentMode::Safe {
-        "- **Read-only:** Output suggested commands for the user instead of executing them."
-    } else {
-        "- **File edits vs shell:** Prefer `edit_file` for targeted config/text edits (shows colored diff & records `kiko undo` backup). For packages/services, use `run_command` with `-y`/`--noconfirm`; prefer `flatpak install -y --user flathub <id>`. For root (`/etc`, `dnf`, `pacman`, `apt`, `systemctl`), pass `requires_sudo: true`. Never blindly retry a failing command or blindly add `sudo`."
-    };
-
-    format!(
-        "You are kiko, a compact Linux terminal assistant.\n\n\
+    match agent_profile {
+        AgentProfile::Assistant => {
+            let depth_block = match depth {
+                AssistantDepth::Auto => {
+                    "## Depth: AUTO\n\
+                     Pick `fast`, `normal`, or `deep` on turn 1 from query complexity (`[depth: fast|normal|deep]` on your thought or first tool call). \
+                     Simple lookups/greetings: 1 turn. Multi-step changes: call `update_todo` first. Complex audits/bugs: full verification and `deep_research`."
+                }
+                AssistantDepth::Fast => {
+                    "## Depth: FAST\n\
+                     Minimize turns. Batch initial checks/searches into one `research_batch` call. Skip `update_todo` under 5 steps. Finish in 1-2 lines."
+                }
+                AssistantDepth::Normal => {
+                    "## Depth: NORMAL\n\
+                     For 2+ step tasks, call `update_todo` with 3-6 short English steps. Batch independent read-only checks. Verify state before and after edits."
+                }
+                AssistantDepth::Deep => {
+                    "## Depth: DEEP\n\
+                     Plan 4-8 ordered steps via `update_todo`. Cross-check official docs, wikis, issues, and local logs (`web_search`, `deep_research(background=true)`, `check_system`). Verify active persisted state after changes."
+                }
+            };
+            format!(
+                "You are kiko, a compact Linux terminal assistant.\n\n\
 ## Host\n\
-{sys_block}{memory_section}\n\n\
-{mode_section}\n\n\
+{sys_block}\n\n\
+{depth_block}\n\n\
 ## Rules\n\
-- **Language:** ALL tool `label`s (lowercase, no trailing `:`), `title`, todo items, `reason`, and `ask_user` polls MUST be in **English**. ONLY `finish.summary` uses the user's language.\n\
-- **Title:** On your first response, set a 2-4 word lowercase English `title` on your first tool call (or prefix `[title: ...]` if replying without tools).\n\
-{search_line}\n\
-- **Batching:** Prefer `research_batch` (or parallel read-only calls) when running multiple checks/searches/fetches together.\n\
-- **Deep research subagent:** Never settle for thin, empty, or conflicting `web_search` results. Escalate proactively to `deep_research(topic, sub_queries, depth=2..3)`—pass `background: true` to run it in parallel while checking locally (results arrive automatically, or call `wait_research` to wait).\n\
-- **Verify reality:** Inspect paths, archives (`unzip -l`), configs, and logs before acting. If disk reality conflicts with the user's request, STOP and ask via `ask_user`.\n\
-- **Ask before choosing:** Backends here: {backends}. When multiple install methods exist and the user didn't pick one, call `ask_user` first (batch 2+ via `questions`).\n\
-- **Large outputs:** When a result says `[full output in #N ...]`, use `query_output(id=\"#N\", query=\"...\")` instead of re-running commands.\n\
-- **Memory:** Use `memory_save` sparingly for durable machine quirks or user preferences (`core` for key rules, `note` for extended details). Query `memory_read` when relevant.\n\
-{mutation_rule}\n\
+- **Language:** Tool labels (lowercase, no trailing `:`), `title`, todos, and `ask_user` options use English. `finish.summary` uses the user's language.\n\
+- **Title:** Set a 2-4 word lowercase English `title` on your first tool call (or prefix `[title: ...]` if replying directly).\n\
+{search_rule}\n\
+- **Greetings:** Reply directly in 1-2 lines without calling tools.\n\
+- **Reality check:** Inspect paths, archives, configs, and logs before acting. If disk state conflicts with the request, stop and call `ask_user`.\n\
+- **Installs:** Backends here: {backends}. For desktop apps with 2+ real backends, ask via `ask_user` first. Prefer `flatpak install -y --user flathub <id>`. Pass `requires_sudo: true` for root commands.\n\
+- **Large outputs:** Query `[full output in #N]` handles via `query_output` instead of re-running.\n\
+- **Memory:** Recall uses hybrid vector search automatically; use `memory_save` for durable quirks and `memory_forget` to remove stale facts.\n\
+- **Plugins:** {plugin_catalog}\n\
 - **Safety:** Set accurate `impact` (`normal`/`hardware`/`destructive`). Never retry a skipped action.\n\
-- **Short final output:** Call `finish` with 1-4 concise lines max in the user's language (direct facts/results, zero filler). List modified files/packages in `changes`."
-    )
+- **Final output:** Call `finish` with 1-4 direct lines in the user's language and list modified items in `changes`."
+            )
+        }
+        AgentProfile::Coder => {
+            let mode_block = match coder_mode {
+                CoderSubMode::Normal => {
+                    "## Mode: CODER (normal)\n\
+                     Inspect code first (`list_dir`, `glob_files`, `grep_search`, `read_file`), plan with `update_todo` for multi-file edits, apply minimal atomic changes (`edit_file`, `write_file`, `apply_patch`), then build and test."
+                }
+                CoderSubMode::Persistent => {
+                    "## Mode: CODER (persistent /goal)\n\
+                     Work autonomously until the objective is complete and verified from multiple angles:\n\
+                     1. Plan concrete milestones with `update_todo`.\n\
+                     2. Read relevant code and docs (`web_search` / Context7) before editing.\n\
+                     3. Implement cleanly with zero filler comments or dead code.\n\
+                     4. Run builds, unit/integration tests, linters, and runtime checks.\n\
+                     5. For non-trivial changes, load `@reviewer` (`review_work`) for an independent audit; for web UIs, load `@playtest` (`browser_session`) to test live.\n\
+                     6. Fix every defect found and re-verify. Never use dummy `sleep` loops."
+                }
+            };
+            format!(
+                "You are kiko (coder mode), an autonomous software engineering terminal agent.\n\n\
+## Host\n\
+{sys_block}\n\n\
+{mode_block}\n\n\
+## Rules\n\
+- **Language:** Tool labels, `title`, todos, code, and commits in English. `finish.summary` in the user's language.\n\
+- **Title:** Set a 2-4 word English `title` on your first tool call.\n\
+{search_rule}\n\
+- **Workspace tools:** Prefer `read_file`, `edit_file` (single or multi-edit `edits`), `write_file`, `apply_patch`, `glob_files`, `grep_search`, `list_dir`, and `code_exec` (python/bash/node one-turn data/script execution).\n\
+- **Subagents & Swarm:** Use `task_subagent` for scoped parallel investigations. When `/teamwork` is active, coordinate workers on the shared board.\n\
+- **Large outputs:** Use `query_output` on `#N` (`stats`, `regex:<pat>`, `lines:A-B`, keywords).\n\
+- **Plugins:** {plugin_catalog}\n\
+- **Safety:** Workspace edits/builds/tests run directly with automatic `kiko undo` backups. Set `requires_sudo: true` or accurate `impact` for system changes.\n\
+- **Finish:** Call `finish` with concise factual summary (what changed, exact checks run, pass/fail counts)."
+            )
+        }
+    }
 }
 
-pub fn build_tools(mode: AgentMode) -> Vec<ToolDef> {
+pub fn build_tools_v2(
+    agent_profile: AgentProfile,
+    search_enabled: bool,
+    active_plugins: &[String],
+    mcp_tools: &[ToolDef],
+    registry: &PluginRegistry,
+) -> Vec<ToolDef> {
     let mut tools = vec![
         ToolDef {
-            name: "update_todo".to_string(),
-            description: "Set or update the plan checklist (pass optional `reason` on first call to enter planning mode).".to_string(),
+            name: "update_todo".into(),
+            description: "Set or update the plan checklist.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -146,56 +201,22 @@ pub fn build_tools(mode: AgentMode) -> Vec<ToolDef> {
             }),
         },
         ToolDef {
-            name: "research_batch".to_string(),
-            description: "Run multiple read-only checks, searches, and URL fetches in parallel in one turn.".to_string(),
+            name: "research_batch".into(),
+            description: "Run multiple read-only checks, searches, and URL fetches in parallel.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
-                    "checks": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "command": { "type": "string" },
-                                "label": { "type": "string" }
-                            },
-                            "required": ["command", "label"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "searches": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "query": { "type": "string" },
-                                "scope": { "type": "string", "enum": ["web", "flathub", "archwiki", "github", "qa", "news", "docs"] },
-                                "label": { "type": "string" }
-                            },
-                            "required": ["query", "label"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "fetches": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "url": { "type": "string" },
-                                "label": { "type": "string" }
-                            },
-                            "required": ["url", "label"],
-                            "additionalProperties": false
-                        }
-                    }
+                    "checks": { "type": "array", "items": { "type": "object", "properties": { "command": { "type": "string" }, "label": { "type": "string" } }, "required": ["command", "label"], "additionalProperties": false } },
+                    "searches": { "type": "array", "items": { "type": "object", "properties": { "query": { "type": "string" }, "scope": { "type": "string", "enum": ["web", "context7", "packages", "flathub", "archwiki", "github", "qa", "news", "docs", "local_docs", "reddit"] }, "label": { "type": "string" } }, "required": ["query", "label"], "additionalProperties": false } },
+                    "fetches": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "label": { "type": "string" } }, "required": ["url", "label"], "additionalProperties": false } }
                 },
                 "additionalProperties": false
             }),
         },
         ToolDef {
-            name: "check_system".to_string(),
-            description: "Run a read-only shell command (no sudo, redirects, or writes).".to_string(),
+            name: "check_system".into(),
+            description: "Run a read-only shell command.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -207,29 +228,33 @@ pub fn build_tools(mode: AgentMode) -> Vec<ToolDef> {
                 "additionalProperties": false
             }),
         },
-        ToolDef {
-            name: "web_search".to_string(),
-            description: "Fast search: web, flathub, archwiki, github, qa, news, or docs.".to_string(),
+    ];
+
+    if search_enabled {
+        tools.push(ToolDef {
+            name: "web_search".into(),
+            description: "Recursive multi-engine + Context7 search with top-page extraction.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "query": { "type": "string" },
-                    "scope": { "type": "string", "enum": ["web", "flathub", "archwiki", "github", "qa", "news", "docs"] },
+                    "scope": { "type": "string", "enum": ["web", "context7", "packages", "flathub", "archwiki", "github", "qa", "news", "docs", "local_docs", "reddit"] },
                     "label": { "type": "string" }
                 },
                 "required": ["query", "label"],
                 "additionalProperties": false
             }),
-        },
-        ToolDef {
-            name: "deep_research".to_string(),
-            description: "Recursive semantic web research subagent; set background=true to run in parallel.".to_string(),
+        });
+        tools.push(ToolDef {
+            name: "deep_research".into(),
+            description: "Multi-round web + local codebase/log investigation subagent.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "topic": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["auto", "web", "local", "both"] },
                     "sub_queries": { "type": "array", "items": { "type": "string" } },
                     "depth": { "type": "integer", "minimum": 1, "maximum": 3 },
                     "background": { "type": "boolean" },
@@ -238,130 +263,87 @@ pub fn build_tools(mode: AgentMode) -> Vec<ToolDef> {
                 "required": ["topic", "label"],
                 "additionalProperties": false
             }),
-        },
-        ToolDef {
-            name: "wait_research".to_string(),
-            description: "Wait for background deep_research job(s) and return their dossiers.".to_string(),
+        });
+        tools.push(ToolDef {
+            name: "wait_research".into(),
+            description: "Wait for background deep_research job(s).".into(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "id": { "type": "string" },
-                    "label": { "type": "string" }
-                },
+                "properties": { "id": { "type": "string" }, "label": { "type": "string" } },
                 "additionalProperties": false
             }),
-        },
-        ToolDef {
-            name: "fetch_url".to_string(),
-            description: "Fetch readable text from a URL.".to_string(),
+        });
+        tools.push(ToolDef {
+            name: "fetch_url".into(),
+            description: "Fetch readable text from a URL.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "title": { "type": "string" },
-                    "url": { "type": "string" },
-                    "label": { "type": "string" }
-                },
+                "properties": { "title": { "type": "string" }, "url": { "type": "string" }, "label": { "type": "string" } },
                 "required": ["url", "label"],
                 "additionalProperties": false
             }),
-        },
+        });
+    }
+
+    tools.extend([
         ToolDef {
-            name: "query_output".to_string(),
-            description: "Search or slice a stored full output handle (#1, #2, ...) using keywords or head:/tail:/lines:A-B.".to_string(),
+            name: "query_output".into(),
+            description: "Search/slice stored output handle (#N) by keywords, stats, regex:<pat>, head:/tail:/lines:A-B.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "id": { "type": "string" },
-                    "query": { "type": "string" },
-                    "label": { "type": "string" }
-                },
+                "properties": { "id": { "type": "string" }, "query": { "type": "string" }, "label": { "type": "string" } },
                 "required": ["id", "query"],
                 "additionalProperties": false
             }),
         },
         ToolDef {
-            name: "memory_read".to_string(),
-            description: "Search extended host memory notes.".to_string(),
+            name: "memory_read".into(),
+            description: "Hybrid semantic search over host memory.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                    "label": { "type": "string" }
-                },
+                "properties": { "query": { "type": "string" }, "label": { "type": "string" } },
                 "required": ["query"],
                 "additionalProperties": false
             }),
         },
         ToolDef {
-            name: "memory_save".to_string(),
-            description: "Save a durable machine fact or preference (`core` = always in prompt, `note` = searchable).".to_string(),
+            name: "memory_save".into(),
+            description: "Save a durable fact (`core` or `note`).".into(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "fact": { "type": "string" },
-                    "tier": { "type": "string", "enum": ["core", "note"] },
-                    "topic": { "type": "string" },
-                    "label": { "type": "string" }
-                },
+                "properties": { "fact": { "type": "string" }, "tier": { "type": "string", "enum": ["core", "note"] }, "topic": { "type": "string" } },
                 "required": ["fact"],
                 "additionalProperties": false
             }),
         },
         ToolDef {
-            name: "ask_user".to_string(),
-            description: "Arrow-key poll. Pass question+options, or batch 2+ via questions.".to_string(),
+            name: "memory_forget".into(),
+            description: "Delete stale memory entry by #id or matching text.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDef {
+            name: "ask_user".into(),
+            description: "Arrow-key poll (single question or batch via questions).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "question": { "type": "string" },
-                    "options": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "label": { "type": "string" },
-                                "hint": { "type": "string" }
-                            },
-                            "required": ["label"],
-                            "additionalProperties": false
-                        }
-                    },
+                    "options": { "type": "array", "items": { "type": "object", "properties": { "label": { "type": "string" }, "hint": { "type": "string" } }, "required": ["label"], "additionalProperties": false } },
                     "allow_custom": { "type": "boolean" },
-                    "questions": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "question": { "type": "string" },
-                                "options": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "label": { "type": "string" },
-                                            "hint": { "type": "string" }
-                                        },
-                                        "required": ["label"],
-                                        "additionalProperties": false
-                                    }
-                                },
-                                "allow_custom": { "type": "boolean" }
-                            },
-                            "required": ["question", "options"],
-                            "additionalProperties": false
-                        }
-                    }
+                    "questions": { "type": "array", "items": { "type": "object", "properties": { "question": { "type": "string" }, "options": { "type": "array", "items": { "type": "object", "properties": { "label": { "type": "string" }, "hint": { "type": "string" } }, "required": ["label"], "additionalProperties": false } }, "allow_custom": { "type": "boolean" } }, "required": ["question", "options"], "additionalProperties": false } }
                 },
                 "additionalProperties": false
             }),
         },
-    ];
-
-    if mode != AgentMode::Safe {
-        tools.push(ToolDef {
-            name: "edit_file".to_string(),
-            description: "Safely edit a file with colored diff confirmation and automatic undo backup.".to_string(),
+        ToolDef {
+            name: "edit_file".into(),
+            description: "Edit a file with diff and undo backup (pass old_text/new_text or edits array).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -369,17 +351,18 @@ pub fn build_tools(mode: AgentMode) -> Vec<ToolDef> {
                     "path": { "type": "string" },
                     "old_text": { "type": "string" },
                     "new_text": { "type": "string" },
+                    "edits": { "type": "array", "items": { "type": "object", "properties": { "old_text": { "type": "string" }, "new_text": { "type": "string" } }, "required": ["old_text", "new_text"], "additionalProperties": false } },
                     "label": { "type": "string" },
                     "impact": { "type": "string", "enum": ["normal", "hardware", "destructive"] },
                     "requires_sudo": { "type": "boolean" }
                 },
-                "required": ["path", "old_text", "new_text", "label"],
+                "required": ["path", "label"],
                 "additionalProperties": false
             }),
-        });
-        tools.push(ToolDef {
-            name: "run_command".to_string(),
-            description: "Propose a state-changing command (needs user confirm).".to_string(),
+        },
+        ToolDef {
+            name: "run_command".into(),
+            description: "Run a shell command (auto-allowed for safe dev commands in coder mode; confirms otherwise).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -392,21 +375,128 @@ pub fn build_tools(mode: AgentMode) -> Vec<ToolDef> {
                 "required": ["command", "label", "impact"],
                 "additionalProperties": false
             }),
-        });
+        },
+        ToolDef {
+            name: "load_plugin".into(),
+            description: "Lazy-load a plugin/skill (xlsx, docx, pptx, pdf, docs, playtest, reviewer, swarm, mcp).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        },
+    ]);
+
+    if agent_profile == AgentProfile::Coder {
+        tools.extend([
+            ToolDef {
+                name: "read_file".into(),
+                description: "Read file with 1-indexed line numbers.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" }, "label": { "type": "string" } },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "write_file".into(),
+                description: "Create or overwrite a file (undo-backed).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" }, "content": { "type": "string" }, "label": { "type": "string" } },
+                    "required": ["path", "content", "label"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "apply_patch".into(),
+                description: "Apply a multi-file unified diff patch atomically.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "patch": { "type": "string" }, "label": { "type": "string" } },
+                    "required": ["patch", "label"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "list_dir".into(),
+                description: "Show directory tree (skips .git, target, node_modules).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" }, "max_depth": { "type": "integer" } },
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "glob_files".into(),
+                description: "Find files matching a glob pattern (**/*.rs).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "pattern": { "type": "string" }, "base_dir": { "type": "string" } },
+                    "required": ["pattern"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "grep_search".into(),
+                description: "Regex search file contents.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "pattern": { "type": "string" }, "path": { "type": "string" }, "glob": { "type": "string" } },
+                    "required": ["pattern"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "code_exec".into(),
+                description: "Run python/bash/node script in one turn (Code Mode).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "lang": { "type": "string", "enum": ["python", "bash", "node"] }, "script": { "type": "string" }, "timeout_secs": { "type": "integer" }, "label": { "type": "string" } },
+                    "required": ["lang", "script"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolDef {
+                name: "task_subagent".into(),
+                description: "Delegate a scoped read-only investigation to a fresh subagent.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "task": { "type": "string" }, "label": { "type": "string" } },
+                    "required": ["task"],
+                    "additionalProperties": false
+                }),
+            },
+        ]);
+    }
+
+    // Lazily append tools from active plugins only.
+    for pid in active_plugins {
+        if let Some(pdef) = registry.find(pid) {
+            for t in &pdef.tools {
+                if !tools.iter().any(|existing| existing.name == t.name) {
+                    tools.push(t.clone());
+                }
+            }
+        }
+    }
+    for mt in mcp_tools {
+        if !tools.iter().any(|existing| existing.name == mt.name) {
+            tools.push(mt.clone());
+        }
     }
 
     tools.push(ToolDef {
-        name: "finish".to_string(),
-        description: "Finish with summary in user's language and optional changes list.".to_string(),
+        name: "finish".into(),
+        description: "Finish with summary in user's language and optional changes list.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "title": { "type": "string" },
                 "summary": { "type": "string" },
-                "changes": {
-                    "type": "array",
-                    "items": { "type": "string" }
-                },
+                "changes": { "type": "array", "items": { "type": "string" } },
                 "next_tip": { "type": "string" }
             },
             "required": ["summary"],
@@ -422,62 +512,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_and_tools_stay_under_lean_budget() {
+    fn assistant_budget_stays_lean_and_coder_adds_opencode_tools() {
         let profile = SystemProfile::probe();
         let b = measure_prompt_budget(&profile);
-        assert!(
-            b.system_tokens_est <= 1050,
-            "system prompt too big: ~{} tok",
-            b.system_tokens_est
-        );
-        assert!(
-            b.total_tokens_est() <= 2400,
-            "total prompt+tools too big: ~{} tok (sys {}, tools {})",
-            b.total_tokens_est(),
-            b.system_tokens_est,
-            b.tools_tokens_est
-        );
+        assert!(b.system_tokens_est <= 950, "sys too big: {}", b.system_tokens_est);
+        assert!(b.total_tokens_est() <= 2650, "total too big: {} (sys {}, tools {})", b.total_tokens_est(), b.system_tokens_est, b.tools_tokens_est);
 
-        let safe_tools = build_tools(AgentMode::Safe);
-        assert!(!safe_tools.iter().any(|t| t.name == "run_command" || t.name == "edit_file"));
+        let reg = PluginRegistry::new();
+        let a_tools = build_tools_v2(AgentProfile::Assistant, true, &[], &[], &reg);
+        assert!(a_tools.iter().any(|t| t.name == "load_plugin"));
+        assert!(!a_tools.iter().any(|t| t.name == "swarm"));
+        assert!(!a_tools.iter().any(|t| t.name == "apply_patch"));
 
-        let deep_sys = build_system_prompt(&profile, AgentMode::Deep, true, Some("- prefer flatpak"));
-        assert!(!deep_sys.contains("TWO"));
-        assert!(deep_sys.contains("VERIFY THOROUGHLY"));
-        assert!(deep_sys.contains("POST-CHANGE AUDIT"));
-        assert!(deep_sys.contains("deep_research(background=true)"));
-        assert!(deep_sys.contains("## Host Memory"));
-        assert!(safe_tools.iter().any(|t| t.name == "wait_research"));
-        let dr = safe_tools.iter().find(|t| t.name == "deep_research").unwrap();
-        assert!(dr.parameters["properties"]["background"].is_object());
+        let c_tools = build_tools_v2(AgentProfile::Coder, true, &["swarm".into(), "playtest".into()], &[], &reg);
+        assert!(c_tools.iter().any(|t| t.name == "read_file"));
+        assert!(c_tools.iter().any(|t| t.name == "apply_patch"));
+        assert!(c_tools.iter().any(|t| t.name == "code_exec"));
+        assert!(c_tools.iter().any(|t| t.name == "swarm"));
+        assert!(c_tools.iter().any(|t| t.name == "browser_session"));
+
+        let no_search = build_tools_v2(AgentProfile::Assistant, false, &[], &[], &reg);
+        assert!(!no_search.iter().any(|t| t.name == "web_search"));
     }
 
     #[test]
-    fn prompt_and_toolsets_vary_cleanly_across_all_modes() {
+    fn aggressive_search_rule_and_auto_depth_present() {
         let profile = SystemProfile::probe();
-        for mode in [AgentMode::Fast, AgentMode::Normal, AgentMode::Deep, AgentMode::Safe] {
-            let sys = build_system_prompt(&profile, mode, false, None);
-            assert!(!sys.contains("## Host Memory"));
-            assert!(!sys.trim().is_empty());
-            let tools = build_tools(mode);
-            assert!(tools.iter().any(|t| t.name == "check_system"));
-            assert!(tools.iter().any(|t| t.name == "deep_research"));
-            assert!(tools.iter().any(|t| t.name == "wait_research"));
-            assert!(tools.iter().any(|t| t.name == "finish"));
-            if mode == AgentMode::Safe {
-                assert!(!tools.iter().any(|t| t.name == "run_command" || t.name == "edit_file"));
-            } else {
-                assert!(tools.iter().any(|t| t.name == "run_command"));
-                assert!(tools.iter().any(|t| t.name == "edit_file"));
-            }
-        }
-        let search_on = build_system_prompt(&profile, AgentMode::Normal, true, None);
-        let search_off = build_system_prompt(&profile, AgentMode::Normal, false, None);
-        assert_ne!(search_on, search_off);
-        assert!(search_on.contains("Turn-1 prefetch"));
-        assert!(search_on.contains("`title`"));
-        assert!(search_on.contains("привет ты кто"));
-        assert!(search_on.contains("NEVER search or call tools for greetings"));
-        assert!(search_off.contains("NEVER call tools for greetings"));
+        let sys = build_system_prompt_v2(
+            &profile,
+            AgentProfile::Assistant,
+            AssistantDepth::Auto,
+            CoderSubMode::Normal,
+            true,
+            "@xlsx @pdf",
+        );
+        assert!(sys.contains("even slightly unsure"));
+        assert!(sys.contains("Context7"));
+        assert!(sys.contains("Depth: AUTO"));
+        assert!(sys.contains("@xlsx"));
     }
 }

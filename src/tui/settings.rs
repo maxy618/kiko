@@ -3,8 +3,8 @@ use super::{
     ModelPickerOutcome, KikoUi, PollAnswer, PollOption, StepKind, StepStatus, UiResult,
 };
 use crate::config::{
-    hotkey_display, AgentMode, Config, ProviderKind, ReasoningEffort, SearchProviderKind,
-    PRESET_VOICE_HOTKEYS, PROVIDER_PRESETS, VOICE_LANGUAGES,
+    hotkey_display, AgentMode, AgentProfile, AssistantDepth, CoderSubMode, Config, ProviderKind,
+    ReasoningEffort, SearchProviderKind, PRESET_VOICE_HOTKEYS, PROVIDER_PRESETS, VOICE_LANGUAGES,
 };
 use crate::llm::models::{
     fallback_effort_spec, fetch_model_effort_spec, fetch_provider_models_detailed, ModelEffortSpec,
@@ -81,6 +81,9 @@ async fn pick_model_with_cache(
     {
         ModelPickerOutcome::Selected(id) => {
             cfg.model = id.clone();
+            if let Some(ctx_len) = models.iter().find(|m| m.id == id).and_then(|m| m.context_length) {
+                cfg.context_window_cache = Some(ctx_len);
+            }
             if let Some(spec) = spec_lookup(&id) {
                 cfg.set_supported_efforts(&id, spec.options.clone());
                 *effort_cache = Some((id.clone(), spec));
@@ -251,6 +254,7 @@ pub async fn pick_effort_interactive(
     }
 }
 
+#[allow(dead_code)]
 async fn pick_mode_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
     let opts: Vec<PollOption> = AgentMode::ALL
         .iter()
@@ -535,7 +539,27 @@ async fn run_settings_menu_inner(
             cfg.voice.language,
             hotkey_display(&cfg.voice.hotkey)
         );
-        let mem_count = MemoryStore::load().total_count();
+        let mem_store = MemoryStore::load();
+        let mem_hint = format!(
+            "{} core · {} semantic · {} episodic",
+            mem_store.core.len(),
+            mem_store.notes.len(),
+            mem_store.episodic.len()
+        );
+        let sub_hint = match cfg.profile {
+            AgentProfile::Assistant => format!(
+                "{} · {}",
+                cfg.assistant_depth.display_name(),
+                cfg.assistant_depth.hint()
+            ),
+            AgentProfile::Coder => format!(
+                "{} · {}",
+                cfg.coder_mode.display_name(),
+                cfg.coder_mode.hint()
+            ),
+        };
+        let search_state = if cfg.search.enabled { "auto on" } else { "off" };
+        let plugin_count = crate::plugins::PluginRegistry::new().all().len();
 
         let opts = vec![
             PollOption {
@@ -543,8 +567,12 @@ async fn run_settings_menu_inner(
                 hint: Some(cfg.model.clone()),
             },
             PollOption {
-                label: "Mode".to_string(),
-                hint: Some(format!("{} · {}", cfg.mode.display_name(), cfg.mode.hint())),
+                label: "Profile".to_string(),
+                hint: Some(format!("{} · {}", cfg.profile.display_name(), cfg.profile.hint())),
+            },
+            PollOption {
+                label: "Depth / Sub-mode".to_string(),
+                hint: Some(sub_hint),
             },
             PollOption {
                 label: "Reasoning effort".to_string(),
@@ -555,20 +583,12 @@ async fn run_settings_menu_inner(
                 )),
             },
             PollOption {
-                label: "Always search".to_string(),
-                hint: Some(if cfg.always_search {
-                    "on · prefetch & verify".to_string()
-                } else {
-                    "off · search when unsure".to_string()
-                }),
-            },
-            PollOption {
                 label: "Provider & API key".to_string(),
                 hint: Some(provider_hint),
             },
             PollOption {
                 label: "Web search".to_string(),
-                hint: Some(search_hint),
+                hint: Some(format!("{search_state} · {search_hint}")),
             },
             PollOption {
                 label: "Voice".to_string(),
@@ -576,7 +596,11 @@ async fn run_settings_menu_inner(
             },
             PollOption {
                 label: "Memory".to_string(),
-                hint: Some(format!("{mem_count} saved")),
+                hint: Some(mem_hint),
+            },
+            PollOption {
+                label: "Plugins & MCP".to_string(),
+                hint: Some(format!("{plugin_count} plugins · {} MCP", cfg.mcp_servers.len())),
             },
             PollOption {
                 label: "Auto-update".to_string(),
@@ -617,23 +641,23 @@ async fn run_settings_menu_inner(
             }
             Some(PollAnswer::Selected(1, _)) => {
                 menu_cursor = 1;
-                if pick_mode_interactive(&mut ui, cfg).await? {
-                    let _ = cfg.save();
-                    any_changed = true;
-                }
+                cfg.profile = cfg.profile.toggle();
+                let _ = cfg.save();
+                any_changed = true;
             }
             Some(PollAnswer::Selected(2, _)) => {
                 menu_cursor = 2;
-                if pick_effort_interactive(&mut ui, cfg, &mut effort_cache).await? {
+                if pick_submode_interactive(&mut ui, cfg).await? {
                     let _ = cfg.save();
                     any_changed = true;
                 }
             }
             Some(PollAnswer::Selected(3, _)) => {
                 menu_cursor = 3;
-                cfg.always_search = !cfg.always_search;
-                let _ = cfg.save();
-                any_changed = true;
+                if pick_effort_interactive(&mut ui, cfg, &mut effort_cache).await? {
+                    let _ = cfg.save();
+                    any_changed = true;
+                }
             }
             Some(PollAnswer::Selected(4, _)) => {
                 menu_cursor = 4;
@@ -665,19 +689,23 @@ async fn run_settings_menu_inner(
             }
             Some(PollAnswer::Selected(8, _)) => {
                 menu_cursor = 8;
+                view_plugins_and_mcp(&mut ui, cfg).await?;
+            }
+            Some(PollAnswer::Selected(9, _)) => {
+                menu_cursor = 9;
                 if manage_updates_interactive(&mut ui, cfg).await? {
                     let _ = cfg.save();
                     any_changed = true;
                 }
             }
-            Some(PollAnswer::Selected(9, _)) => {
-                menu_cursor = 9;
+            Some(PollAnswer::Selected(10, _)) => {
+                menu_cursor = 10;
                 cfg.ui.show_mascot = !cfg.ui.show_mascot;
                 let _ = cfg.save();
                 ui.set_mascot_enabled(cfg.ui.show_mascot);
                 any_changed = true;
             }
-            None | Some(PollAnswer::Selected(10, _)) | Some(_) => {
+            None | Some(PollAnswer::Selected(11, _)) | Some(_) => {
                 match cfg.save() {
                     Ok(path) => {
                         if standalone {
@@ -807,15 +835,96 @@ pub async fn change_provider_interactive(ui: &mut KikoUi, cfg: &mut Config) -> U
     Ok(true)
 }
 
+async fn pick_submode_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
+    match cfg.profile {
+        AgentProfile::Assistant => {
+            let opts: Vec<PollOption> = AssistantDepth::ALL
+                .iter()
+                .map(|d| PollOption {
+                    label: d.display_name().to_string(),
+                    hint: Some(d.hint().to_string()),
+                })
+                .collect();
+            let cur = AssistantDepth::ALL
+                .iter()
+                .position(|&d| d == cfg.assistant_depth)
+                .unwrap_or(0);
+            if let Some(PollAnswer::Selected(idx, _)) = ui
+                .ask_menu_backable("Assistant depth".to_string(), opts, cur)
+                .await?
+            {
+                cfg.set_assistant_depth(AssistantDepth::ALL[idx]);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        AgentProfile::Coder => {
+            let opts = vec![
+                PollOption {
+                    label: "normal".to_string(),
+                    hint: Some(CoderSubMode::Normal.hint().to_string()),
+                },
+                PollOption {
+                    label: "persistent".to_string(),
+                    hint: Some(CoderSubMode::Persistent.hint().to_string()),
+                },
+            ];
+            let cur = usize::from(cfg.coder_mode == CoderSubMode::Persistent);
+            if let Some(PollAnswer::Selected(idx, _)) = ui
+                .ask_menu_backable("Coder sub-mode".to_string(), opts, cur)
+                .await?
+            {
+                cfg.coder_mode = if idx == 1 {
+                    CoderSubMode::Persistent
+                } else {
+                    CoderSubMode::Normal
+                };
+                return Ok(true);
+            }
+            Ok(false)
+        }
+    }
+}
+
+async fn view_plugins_and_mcp(ui: &mut KikoUi, cfg: &Config) -> UiResult<()> {
+    let reg = crate::plugins::PluginRegistry::new();
+    let mut opts: Vec<PollOption> = reg
+        .all()
+        .iter()
+        .map(|p| PollOption {
+            label: format!("@{}", p.id),
+            hint: Some(p.description.clone()),
+        })
+        .collect();
+    for s in &cfg.mcp_servers {
+        opts.push(PollOption {
+            label: format!("mcp:{}", s.name),
+            hint: Some(format!("{} {}", s.command, s.args.join(" "))),
+        });
+    }
+    opts.push(PollOption {
+        label: "Back".to_string(),
+        hint: Some(format!("user dir: {}", crate::plugins::PluginRegistry::plugins_dir().display())),
+    });
+    let _ = ui
+        .ask_menu_backable("Plugins & MCP (lazy-loaded)".to_string(), opts, 0)
+        .await?;
+    Ok(())
+}
+
 pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
     let search_opts = vec![
         PollOption {
+            label: format!("Auto search: {}", if cfg.search.enabled { "ON" } else { "OFF" }),
+            hint: Some("toggle automatic recursive web search".to_string()),
+        },
+        PollOption {
             label: "Built-in (no key)".to_string(),
-            hint: Some("duckduckgo · flathub · archwiki".to_string()),
+            hint: Some("DDG + Lite + Context7 + StackExchange + ArchWiki + GH".to_string()),
         },
         PollOption {
             label: "Tavily API".to_string(),
-            hint: Some("AI search API".to_string()),
+            hint: Some("AI search API (advanced depth)".to_string()),
         },
         PollOption {
             label: "Brave Search API".to_string(),
@@ -825,24 +934,52 @@ pub async fn change_search_interactive(ui: &mut KikoUi, cfg: &mut Config) -> UiR
             label: "Self-hosted SearXNG".to_string(),
             hint: Some("private custom URL".to_string()),
         },
+        PollOption {
+            label: "Context7 API key (optional)".to_string(),
+            hint: Some(if cfg.search.context7_api_key.is_some() {
+                "configured".to_string()
+            } else {
+                "none (uses public demo tier)".to_string()
+            }),
+        },
     ];
 
-    let initial = match cfg.search.provider {
-        SearchProviderKind::Builtin => 0,
-        SearchProviderKind::Tavily => 1,
-        SearchProviderKind::Brave => 2,
-        SearchProviderKind::Searxng => 3,
-    };
-
-    let next_provider = match ui
-        .ask_menu_backable("Web search backend".to_string(), search_opts, initial)
+    let picked = match ui
+        .ask_menu_backable("Web search".to_string(), search_opts, 0)
         .await?
     {
         None => return Ok(false),
-        Some(PollAnswer::Selected(1, _)) => SearchProviderKind::Tavily,
-        Some(PollAnswer::Selected(2, _)) => SearchProviderKind::Brave,
-        Some(PollAnswer::Selected(3, _)) => SearchProviderKind::Searxng,
-        Some(_) => SearchProviderKind::Builtin,
+        Some(PollAnswer::Selected(i, _)) => i,
+        _ => return Ok(false),
+    };
+
+    if picked == 0 {
+        cfg.search.enabled = !cfg.search.enabled;
+        cfg.always_search = cfg.search.enabled;
+        return Ok(true);
+    }
+    if picked == 5 {
+        if let Some(k) = ui
+            .prompt_text_backable(
+                "Context7 API key".to_string(),
+                "key ›".to_string(),
+                String::new(),
+                true,
+                "Leave blank to clear (public tier still works)".to_string(),
+            )
+            .await?
+        {
+            cfg.search.context7_api_key = if k.trim().is_empty() { None } else { Some(k.trim().to_string()) };
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    let next_provider = match picked {
+        2 => SearchProviderKind::Tavily,
+        3 => SearchProviderKind::Brave,
+        4 => SearchProviderKind::Searxng,
+        _ => SearchProviderKind::Builtin,
     };
 
     match next_provider {

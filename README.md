@@ -1,19 +1,18 @@
 <div align="center">
   <img src="assets/kiko-hero.gif" alt="kiko" width="460" />
 
-  <p>Distro-aware Linux terminal assistant in Rust.</p>
+  <p>Linux terminal assistant and coding agent in Rust.</p>
 
   <p>
     <a href="https://github.com/maxy618/kiko/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/maxy618/kiko?style=flat-square&labelColor=1e2130&color=c084fc" /></a>
-    <img alt="binary size" src="https://img.shields.io/badge/binary-4.4_MB_musl-38bdf8?style=flat-square&labelColor=1e2130" />
     <img alt="platform" src="https://img.shields.io/badge/linux-x86__64_%C2%B7_aarch64-4ade80?style=flat-square&labelColor=1e2130" />
     <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-CC--BY--NC--ND--4.0-94a3b8?style=flat-square&labelColor=1e2130" /></a>
   </p>
 
   <p>
     <a href="#install">Install</a> ·
-    <a href="#demos">Demos</a> ·
-    <a href="#modes">Modes</a> ·
+    <a href="#profiles">Profiles</a> ·
+    <a href="#workflows-and-plugins">Workflows</a> ·
     <a href="#commands">Commands</a> ·
     <a href="#shortcuts">Shortcuts</a> ·
     <a href="#architecture">Architecture</a> ·
@@ -23,13 +22,13 @@
 
 ---
 
-`kiko` probes your distro, kernel, CPU, RAM, GPU, desktop session, and package managers from `/etc` and `/proc`. It inspects files and system state before proposing edits, shows diffs or commands for approval, and leaves your scrollback clear when you exit.
+`kiko` runs in a full-screen alternate-screen terminal frame and restores your prior scrollback on exit with a compact change summary and session ID. At startup, it probes your distro, kernel, CPU, RAM, GPU, desktop session, and package managers from `/etc` and `/proc`.
 
 | Metric | Value |
 | --- | --- |
-| Stripped binary | `4.4 MB` (`libc`, `libm`, `libgcc_s`, no runtime) |
-| Prompt budget | `~834` system tokens + `~1,467` tool tokens (`~2,301` total) |
-| Background services | None (no daemon, no telemetry) |
+| Prompt budget | `~665` system tokens + `~1,613` tool tokens (`~2,278` total) |
+| Runtime | Static Rust binary (`musl`), zero daemon, zero telemetry |
+| Layouts | Wide (`>=92` cols), standard (`62..91` cols), narrow (`34..61` cols) |
 
 ## Install
 
@@ -37,7 +36,7 @@
 curl -fsSL https://raw.githubusercontent.com/maxy618/kiko/main/install.sh | sh
 ```
 
-The installer places `kiko` in `~/.local/bin`, updates your shell `PATH` (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, or `~/.profile`), and launches `kiko setup` on first install. Setup asks for your provider, API key, and model from a live searchable list (with custom model entry at the top), then saves `~/.config/kiko/config.toml` with mode `0600`.
+The installer copies `kiko` to `~/.local/bin`, updates your shell `PATH` (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, or `~/.profile`), and opens `kiko setup` on first install. Setup asks for your provider, API key, and model from a live searchable list, then saves `~/.config/kiko/config.toml` with mode `0600`.
 
 <details>
 <summary><b>Installer flags</b></summary>
@@ -61,8 +60,6 @@ install -m 0755 target/release/kiko ~/.local/bin/kiko
 <details>
 <summary><b>Arch Linux (PKGBUILD)</b></summary>
 
-Use [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD):
-
 ```sh
 cd packaging/aur
 makepkg -si
@@ -70,106 +67,120 @@ makepkg -si
 
 </details>
 
-## Demos
+## Profiles
 
-Recorded live at `80×24` on OpenRouter using `nvidia/nemotron-3.5-super-vl:free`.
+Switch profiles with <kbd>Tab</kbd> and cycle sub-modes with <kbd>Ctrl</kbd>+<kbd>G</kbd>.
 
-<div align="center">
-  <img src="assets/demo.gif" alt="kiko system check" width="700" />
-  <br /><sub>System check</sub>
-  <br /><br />
+| Profile | Sub-modes | Purpose |
+| --- | --- | --- |
+| `assistant` | `auto` (default), `fast`, `normal`, `deep` | Inspect Linux systems, install packages, read logs, and run web research. In `auto`, the model picks depth on Turn 1. |
+| `coder` | `normal`, `persistent` (`/goal`) | Edit code with `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob_files`, `grep_search`, `code_exec`, and git worktree swarms. `persistent` keeps working and running tests until verification passes. |
 
-  <img src="assets/medium.gif" alt="kiko package install" width="700" />
-  <br /><sub>Package install</sub>
-  <br /><br />
+## Workflows and plugins
 
-  <img src="assets/complex.gif" alt="kiko multi-step task" width="700" />
-  <br /><sub>Multi-step task in <code>/tmp/kiko-sandbox</code></sub>
-  <br /><br />
+Type `/` for multi-step workflows and commands, or `@` to load a plugin on demand. Base prompts carry a one-line plugin catalog; full tool schemas load only after you invoke a plugin or the model calls `load_plugin`.
 
-  <img src="assets/settings.gif" alt="kiko settings and model picker" width="700" />
-  <br /><sub>Settings and model picker</sub>
-</div>
+### `/` workflows
 
-## Modes
-
-| Mode | Behavior |
+| Command | Action |
 | --- | --- |
-| `fast` | Batches read-only checks into one turn with minimal narration. |
-| `normal` | Plans multi-step tasks, previews edits, and verifies changes. |
-| `deep` | Audits configs, units, and logs, cross-checks primary docs and upstream sources via recursive research, executes changes, and verifies active state after every edit. |
-| `safe` | Blocks writes and command execution; returns commands for you to copy and run. |
+| `/teamwork` | Start a swarm of parallel workers on a shared board with `@mention` wakeups and git worktree isolation (`/swarm`, `/roy` aliases). |
+| `/deep_research` | Run multi-round recursive web and local codebase research (`/research` alias). |
+| `/goal <task>` | Enable `coder` `persistent` mode with verification gates before exit. |
+| `/sessions` | Browse and resume saved local sessions. |
+| `/plugins` | List built-in and custom user plugins. |
+| `/settings` | Open the settings screen. |
+| `/model` | Open the searchable model picker. |
+| `/undo` | Inspect and restore saved file edits. |
+| `/remember <fact>` | Save a core memory fact. |
+| `/update` | Check GitHub releases and install the newest build. |
+
+### `@` lazy-loaded plugins
+
+| Plugin | Action |
+| --- | --- |
+| `@search` | Run recursive search with Context7 docs, DuckDuckGo, StackExchange, Reddit, Wikipedia, and package registries. |
+| `@xlsx` | Build formula-backed Excel workbooks via `openpyxl` in a lazy venv (`~/.local/share/kiko/docvenv`). |
+| `@docx` | Generate formatted Word documents via `python-docx`. |
+| `@pptx` | Create PowerPoint slide decks via `python-pptx`. |
+| `@pdf` | Generate and inspect PDF files via `reportlab` and `pdftoppm`. |
+| `@docs` | Shared document layout and visual check helpers. |
+| `@playtest` | Drive headless Chrome over CDP using text-only DOM refs (`[e1]`, `[e2]`), console logs, and network error capture. Works with non-vision models (`@browser` alias). |
+| `@reviewer` | Spawn an independent review pass over output and diffs (`@review` alias). |
+| `@mcp` | Connect configured stdio JSON-RPC 2.0 MCP servers. |
+
+Place custom plugins in `~/.config/kiko/plugins/<name>/plugin.toml` with an optional `SKILL.md`.
 
 ## Commands
 
 ```sh
-kiko                         # open prompt bar
+kiko                         # open full-screen prompt
 cmd | kiko "explain this"    # pipe command output into context
-kiko fix                     # diagnose the last command from shell history
-kiko undo                    # pick and restore a saved file edit
-kiko undo --list             # list backups with timestamps and line deltas
-kiko undo --last             # restore the most recent backup
-kiko settings                # alias: kiko s
-kiko model                   # alias: kiko m
-kiko --mode deep               # fast, normal, deep, safe
+kiko --profile coder         # launch in coder profile
+kiko --mode deep             # set depth: auto, fast, normal, deep
+kiko --session last          # resume the latest local session
+kiko -s <id-or-prefix>       # resume a session by ID or prefix
+kiko sessions                # list saved local sessions
+kiko --search / --no-search  # override web search for one run
 kiko --effort xhigh          # default, none, minimal, low, medium, high, xhigh, max
-kiko --search / --no-search  # override always-search for one run
 kiko -m provider/model       # override model for one run
 kiko --no-mascot             # hide animation
-kiko info                    # show host profile, prompt size, memory, log paths
+kiko fix                     # diagnose the last command from shell history
+kiko undo                    # pick and restore a saved file edit
+kiko settings                # alias: kiko s
+kiko model                   # alias: kiko m
+kiko info                    # show host profile, prompt size, memory, session paths
 kiko config                  # print active config (API key masked)
-kiko update                  # check GitHub releases and install latest binary
-kiko demo                    # offline preview (--prompt, --showcase, --complex)
+kiko update                  # check GitHub releases and update binary
+kiko demo                    # offline TUI preview
 ```
 
 ## Shortcuts
 
-### Prompt bar
-
-| Key / Command | Action |
-| --- | --- |
-| <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> | Cycle mode (`fast`, `normal`, `deep`, `safe`) and save to `config.toml`. |
-| <kbd>Ctrl</kbd>+<kbd>K</kbd> or `/model` | Open searchable model picker (EN and RU layouts). |
-| <kbd>Ctrl</kbd>+<kbd>T</kbd> | Cycle reasoning efforts supported by the active model (EN and RU layouts). |
-| <kbd>Ctrl</kbd>+<kbd>F</kbd> | Toggle model-driven Turn-1 web research (`web:on` / `web:off`, EN and RU layouts). |
-| <kbd>Ctrl</kbd>+<kbd>U</kbd> | Start local voice dictation (rebindable under `Settings → Voice`). Press <kbd>Enter</kbd> to transcribe, <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>U</kbd> to cancel. |
-| <kbd>Ctrl</kbd>+<kbd>P</kbd> or `/settings` | Open settings. |
-| `/undo` | Open saved edit backups. |
-| `/update` | Run the release updater. |
-| `/remember <fact>` | Save a core memory fact without leaving the prompt bar. |
-
-### Session
+### Prompt screen
 
 | Key | Action |
 | --- | --- |
-| <kbd>Ctrl</kbd>+<kbd>O</kbd> | Open step trace. Move with <kbd>↑</kbd>/<kbd>↓</kbd>, expand a step across the card with <kbd>Enter</kbd>, step back with <kbd>Esc</kbd>. |
+| <kbd>Tab</kbd> | Switch between `assistant` and `coder` and save to `config.toml`. |
+| <kbd>Ctrl</kbd>+<kbd>G</kbd> | Cycle sub-mode (`auto`/`fast`/`normal`/`deep` or `normal`/`persistent`). |
+| <kbd>Ctrl</kbd>+<kbd>K</kbd> | Open searchable model picker (EN and RU layouts). |
+| <kbd>Ctrl</kbd>+<kbd>T</kbd> | Cycle reasoning efforts supported by the active model (EN and RU layouts). |
+| <kbd>Ctrl</kbd>+<kbd>U</kbd> | Start local voice dictation (rebind in `Settings -> Voice`). Press <kbd>Enter</kbd> to transcribe, <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>U</kbd> to cancel. |
+| <kbd>Ctrl</kbd>+<kbd>P</kbd> | Open settings. |
+
+### Active session
+
+| Key | Action |
+| --- | --- |
+| <kbd>Ctrl</kbd>+<kbd>O</kbd> | Open step trace. Move with <kbd>↑</kbd>/<kbd>↓</kbd>, expand with <kbd>Enter</kbd>, go back with <kbd>Esc</kbd>. |
+| <kbd>Ctrl</kbd>+<kbd>B</kbd> | Open the Swarm Board with worker states and `@mention` messages. |
 | <kbd>←</kbd>/<kbd>→</kbd> | Pick `Run`/`Apply`, `Edit`, or `Skip` on confirmations. |
-| <kbd>Esc</kbd> | Step back from any submenu or trace view. |
-| <kbd>Enter</kbd> / <kbd>Ctrl</kbd>+<kbd>C</kbd> | Exit on an empty follow-up line (or cancel) to a plain log in scrollback. |
+| <kbd>Esc</kbd> | Return from any submenu, trace view, or board view. |
+| <kbd>Enter</kbd> / <kbd>Ctrl</kbd>+<kbd>C</kbd> | Exit on an empty follow-up line to scrollback with summary and session ID. |
 
 ## Architecture
 
 | Component | Details |
 | --- | --- |
-| Host probe | Reads distro, kernel, CPU, RAM, GPU, desktop session, `sudo`, and package managers at startup. |
-| Parallel tools & output index | Runs `research_batch` and concurrent read-only tool calls in parallel. Stores outputs over `2 KB` and piped stdin in memory (`#1`, `#2`, ...) so `query_output` reads exact slices (`head:`, `tail:`, `lines:A-B`, or keywords) without re-running commands. |
-| Prompt caching | Sends `cache_control: ephemeral` on Anthropic and OpenRouter `anthropic/*` routes. Compacts older tool results after context exceeds `36k` chars. |
-| Two-tier memory | Keeps up to 15 core facts in every prompt and up to 100 extended notes searchable via `memory_read` (`chmod 600`). |
-| Diff edits & undo | Previews colored unified diffs before writes, keeps owner and permissions when updating root-owned files, authenticates `sudo` in-TUI before restoring root backups, and stores reverse diffs on disk. |
-| Search & deep research | Pairs fast search (`web`, `flathub`, `archwiki`, `github`, `qa`, `news`, `docs`) with `deep_research` for multi-round recursive semantic retrieval (Unicode BM25 + char 3-gram cosine reranking, passage extraction, entity expansion, and citation traversal). Launches `deep_research` with `background: true` in parallel while auditing locally, delivers dossiers automatically on completion, and blocks with `wait_research` before finishing. Falls back across StackExchange, HN Algolia, Wikipedia, Google News RSS, and DDG Instant Answer when DuckDuckGo throttles (`HTTP 202`). Skips search on greetings and local-only queries. |
-| Sudo & TTY handling | Caches `sudo -v` inside the card for the active session. Captures non-interactive command output so installers and archive tools stay inside the card; switches to a raw TTY for editors, `ssh`, and interactive programs. |
-| Read-only guard | Rejects mutating commands, output redirection, and command substitution (`$(...)` and backticks) inside `check_system`. |
-| Local voice | Captures raw PipeWire PCM (`--container=raw`), runs an 80 Hz high-pass filter, adaptive VAD silence trimming, and 99th-percentile AGC soft limiting, then decodes via native `whisper-cli` with `ggml-small-q5_1.bin` (`181 MB` multilingual model, Vulkan on discrete GPUs with CPU fallback). Strips non-speech tokens, repetition loops, and silence hallucinations. |
-| Updates & logs | Checks `github.com/maxy618/kiko/releases/latest` at startup without API quota and shows `Update` / `Skip` when a newer version exists. Disable in `Settings → Auto-update` or set `KIKO_NO_AUTO_UPDATE=1`. Rotates logs at 50 files, 14 days, or 5 MB. Retries `429`, `5xx`, and transient network errors with exponential backoff. |
+| Recursive search | Routes queries across Context7 REST API (optional API key in Settings), DuckDuckGo HTML and Lite, Wikipedia (EN/RU), Google News RSS, Reddit JSON, StackExchange, GitHub, crates.io, npm, PyPI, Flathub, and local `man`/`tldr`. Fetches top pages in parallel inside a single tool call. Toggle web search in `Settings -> Web search` (`on` by default). |
+| Hybrid memory | Pure-Rust 128-dim L2-normalized vector index (EN/RU word unigrams, bigrams, char 3-4 grams) paired with BM25, recency decay, cwd bonus, secret redaction, and cosine deduplication across `core`, `semantic`, and `episodic` tiers (`memory_v2.json`). Migrates legacy `memory.toml` on load. |
+| Local sessions | Saves conversations to `~/.local/state/kiko/sessions/<id>.json` (`0700` dir, `0600` files, pruned to 200). Resume with `kiko --session <id>` or `kiko --session last`. |
+| Context & code mode | Stores large tool outputs under `#N` handles for slice or regex inspection via `query_output`. Scales message compaction to each model's `context_length`. Runs Python/bash/node code through `code_exec` to fold multi-step logic into one turn. |
+| Swarm engine | Manages worker lifecycles (`waiting`, `working`, `stopped`, `killed`), isolated `git worktree` workspaces (`share`/`branch`, with non-git copy fallback), `@mention` wakeups, and model switching. |
+| Diff edits & undo | Previews colored unified diffs, keeps owner and permissions on root-owned files, authenticates `sudo` inside the card when required, and stores `0600` reverse backups. |
+| Local voice | Captures raw PipeWire PCM (`--container=raw`), applies an 80 Hz high-pass filter, VAD trimming, and AGC limiting, then decodes with `whisper-cli` and `ggml-small-q5_1.bin`. |
+| Updates & logs | Checks `github.com/maxy618/kiko/releases/latest` at startup (disable in `Settings -> Auto-update` or set `KIKO_NO_AUTO_UPDATE=1`) and verifies SHA-256 checksums before replacing the binary. Rotates logs at 50 files, 14 days, or 5 MB. |
 
 ## Files
 
 | Path | Contents |
 | --- | --- |
-| `~/.config/kiko/config.toml` | Provider, model, mode, effort, search, voice, and update settings (`0600`). |
-| `~/.config/kiko/memory.toml` | Core facts and searchable extended notes (`0600`). |
-| `~/.local/share/kiko/voice/` | `whisper-cli` binary and downloaded Whisper models. |
-| `~/.local/state/kiko/logs/` · `backups/` | Rotated session logs and timestamped undo snapshots. |
+| `~/.config/kiko/config.toml` | Provider, model, profile, depth, effort, search, voice, MCP, and update settings (`0600`). |
+| `~/.config/kiko/memory_v2.json` | Core, semantic, and episodic vector memory (`0600`). |
+| `~/.config/kiko/plugins/` | Custom user plugins (`plugin.toml` + optional `SKILL.md`). |
+| `~/.local/state/kiko/sessions/` | Saved local sessions (`0600`, pruned to 200). |
+| `~/.local/state/kiko/logs/` · `backups/` | Rotated session logs and undo snapshots (`0600`). |
+| `~/.local/share/kiko/voice/` · `docvenv/` | Whisper binary/models and lazy document plugin venv. |
 
 ## Providers
 
