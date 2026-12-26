@@ -171,8 +171,15 @@ enum Commands {
     },
 }
 
+fn main() -> Result<()> {
+    if let Some(code) = kiko::sudo_askpass::maybe_run_from_args() {
+        std::process::exit(code);
+    }
+    run_main()
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn run_main() -> Result<()> {
     let cli = Cli::parse();
     let profile = SystemProfile::probe();
 

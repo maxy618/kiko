@@ -13,6 +13,7 @@ pub mod sandbox;
 pub mod search;
 pub mod server;
 pub mod session;
+pub mod sudo_askpass;
 pub mod swarm;
 pub mod sysprobe;
 #[cfg(feature = "tui")]

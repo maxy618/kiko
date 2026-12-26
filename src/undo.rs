@@ -287,8 +287,12 @@ pub fn preview_file_edit(
     let current = match fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let out = Command::new("sudo")
-                .args(["-n", "cat", "--"])
+            let mut cat_cmd = crate::sudo_askpass::sudo_std_command();
+            if !crate::sudo_askpass::has_active_credential() {
+                cat_cmd.arg("-n");
+            }
+            let out = cat_cmd
+                .args(["cat", "--"])
                 .arg(path)
                 .output()
                 .with_context(|| format!("Failed reading `{}` (permission denied)", path.display()))?;
@@ -351,8 +355,12 @@ pub fn write_file_with_backup_maybe_sudo(
         match fs::read(path) {
             Ok(b) => b,
             Err(e) if needs_sudo && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                let out = Command::new("sudo")
-                    .args(["-n", "cat", "--"])
+                let mut cat_cmd = crate::sudo_askpass::sudo_std_command();
+                if !crate::sudo_askpass::has_active_credential() {
+                    cat_cmd.arg("-n");
+                }
+                let out = cat_cmd
+                    .args(["cat", "--"])
                     .arg(path)
                     .output()
                     .with_context(|| format!("Failed reading `{}` (permission denied)", path.display()))?;
@@ -572,7 +580,7 @@ pub fn restore_entry_from(store_dir: &Path, id: &str) -> Result<String> {
         write_file_maybe_sudo_bytes(target, &orig_bytes, entry.needs_sudo)?;
     } else if target.exists() {
         if entry.needs_sudo {
-            let status = Command::new("sudo")
+            let status = crate::sudo_askpass::sudo_std_command()
                 .args(["rm", "-f", "--", &entry.path])
                 .status()
                 .context("Failed executing sudo rm")?;
@@ -677,7 +685,7 @@ fn write_file_maybe_sudo_bytes(path: &Path, content: &[u8], needs_sudo: bool) ->
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
-            let _ = Command::new("sudo")
+            let _ = crate::sudo_askpass::sudo_std_command()
                 .args(["mkdir", "-p", "--"])
                 .arg(parent)
                 .status();
@@ -688,12 +696,12 @@ fn write_file_maybe_sudo_bytes(path: &Path, content: &[u8], needs_sudo: bool) ->
         // `dd` writes directly into the existing inode, preserving its owner, group, and mode.
         let of_arg = format!("of={}", path.to_string_lossy());
         let if_arg = format!("if={}", stage.to_string_lossy());
-        Command::new("sudo")
+        crate::sudo_askpass::sudo_std_command()
             .args(["dd", &if_arg, &of_arg, "conv=fsync", "status=none"])
             .status()
             .context("Failed running sudo dd")?
     } else {
-        Command::new("sudo")
+        crate::sudo_askpass::sudo_std_command()
             .args(["install", "-m", "0644", "--"])
             .arg(&stage)
             .arg(path)

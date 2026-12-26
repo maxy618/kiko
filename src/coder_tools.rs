@@ -470,6 +470,7 @@ pub async fn run_code_exec(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::sudo_askpass::apply_env_tokio(&mut cmd);
 
     let out = tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(5, 120)), cmd.output())
         .await

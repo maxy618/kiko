@@ -257,40 +257,18 @@ impl BackgroundResearchPool {
 }
 
 #[derive(Default)]
-pub struct SudoSession {
-    keepalive: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for SudoSession {
-    fn drop(&mut self) {
-        if let Some(h) = self.keepalive.take() {
-            h.abort();
-        }
-    }
-}
+pub struct SudoSession;
 
 impl SudoSession {
-    fn start_keepalive(&mut self) {
-        if self.keepalive.is_some() {
-            return;
-        }
-        self.keepalive = Some(tokio::spawn(async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(55)).await;
-                let _ = Command::new("sudo")
-                    .args(["-n", "-v"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-            }
-        }));
-    }
-
     pub async fn ensure_authenticated<S: SessionSink>(&mut self, ui: &mut S) -> std::result::Result<bool, UiError> {
-        let already = Command::new("sudo")
-            .args(["-n", "true"])
+        // Reuse process-wide askpass credential (survives across daemon sessions and forked pipelines).
+        if crate::sudo_askpass::has_active_credential() {
+            return Ok(true);
+        }
+
+        // Check whether passwordless sudo actually works inside a forked pipeline (not just daemon ppid).
+        let already = Command::new("sh")
+            .args(["-c", "true | sudo -n true"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -299,13 +277,12 @@ impl SudoSession {
             .map(|s| s.success())
             .unwrap_or(false);
         if already {
-            self.start_keepalive();
             return Ok(true);
         }
 
         for attempt in 0..3 {
             let hint = if attempt == 0 {
-                "cached once for this session via sudo -v · never saved"
+                "cached in memory for 5m · works across piped commands · never saved"
             } else {
                 "wrong password — try again (esc to skip)"
             };
@@ -343,13 +320,16 @@ impl SudoSession {
                 let _ = stdin.shutdown().await;
                 buf.clear();
             }
-            pw.clear();
 
             let ok = child.wait().await.map(|s| s.success()).unwrap_or(false);
             if ok {
-                self.start_keepalive();
+                if let Err(e) = crate::sudo_askpass::store_verified_password(pw) {
+                    ui.push_note(StepKind::Guard, StepStatus::Warn, format!("sudo bridge err: {e}"));
+                    return Ok(false);
+                }
                 return Ok(true);
             }
+            pw.clear();
         }
 
         ui.push_note(StepKind::Guard, StepStatus::Warn, "sudo auth failed");
@@ -2417,6 +2397,15 @@ async fn run_loop<S: SessionSink>(
                         ));
                         continue;
                     }
+                    if ask_user_requests_password(&questions) {
+                        session_log.log_event("guard", "blocked ask_user password prompt");
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            "POLICY_REJECT: Never ask the user for sudo or account passwords via ask_user. Include 'sudo ' in run_command with requires_sudo: true so kiko handles authentication securely via a masked prompt.",
+                        ));
+                        continue;
+                    }
                     let q_titles: Vec<String> =
                         questions.iter().map(|q| q.question.clone()).collect();
                     let answers = ui.ask_poll_batch(questions).await?;
@@ -2461,10 +2450,21 @@ async fn run_loop<S: SessionSink>(
                 }
 
                 "run_command" => {
-                    let cmd = str_arg(args, "command");
+                    let mut cmd = str_arg(args, "command");
                     let label = str_arg_or(args, "label", "running command");
                     let impact = str_arg_or(args, "impact", "normal");
                     let requires_sudo = bool_arg_or(args, "requires_sudo", false);
+
+                    // Prevent `requires_sudo: true` without `sudo` prefix (e.g. bare `dnf remove`).
+                    if requires_sudo
+                        && !command_uses_sudo(&cmd)
+                        && !cmd.trim().is_empty()
+                        && !['|', ';', '\n'].iter().any(|c| cmd.contains(*c))
+                        && !cmd.contains("&&")
+                        && !cmd.contains("||")
+                    {
+                        cmd = format!("sudo {}", cmd.trim_start());
+                    }
 
                     if let Err(sb_err) = rt.sandbox.check_shell(&cmd) {
                         messages.push(Message::tool_result(
@@ -3956,7 +3956,8 @@ pub fn needs_interactive_tty(cmd: &str, _requires_sudo: bool) -> bool {
                         | "htop"
                         | "btop"
                         | "fzf"
-                ) {
+                ) || (bin == "chsh" && !command_uses_sudo(cmd))
+                {
                     return true;
                 }
             }
@@ -4031,6 +4032,27 @@ pub(crate) fn repair_orphan_tool_calls(messages: &mut Vec<Message>) {
     }
 }
 
+fn ask_user_requests_password(questions: &[PollQuestion]) -> bool {
+    const PW_WORDS: &[&str] = &["password", "passphrase", "пароль", "пароля", "паролем"];
+    const ASK_VERBS: &[&str] = &[
+        "sudo", "root", "enter ", "type ", "provide ", "give ", "input ",
+        "введи", "введите", "напиши", "укажи", "дай ",
+    ];
+    for q in questions {
+        let mut hay = q.question.to_lowercase();
+        for o in &q.options {
+            hay.push(' ');
+            hay.push_str(&o.label.to_lowercase());
+        }
+        let mentions_pw = PW_WORDS.iter().any(|w| hay.contains(w));
+        let asks_for_it = ASK_VERBS.iter().any(|v| hay.contains(v));
+        if mentions_pw && asks_for_it {
+            return true;
+        }
+    }
+    false
+}
+
 async fn run_captured_command_in(cmd: &str, cwd: &str) -> (i32, String) {
     let mut c = Command::new("sh");
     c.arg("-c")
@@ -4040,6 +4062,7 @@ async fn run_captured_command_in(cmd: &str, cwd: &str) -> (i32, String) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::sudo_askpass::apply_env_tokio(&mut c);
     if !cwd.is_empty() && Path::new(cwd).is_dir() {
         c.current_dir(cwd);
     }
@@ -4425,7 +4448,31 @@ mod tests {
         assert!(!needs_interactive_tty("pacman -S --noconfirm telegram-desktop", false));
         assert!(needs_interactive_tty("ssh user@host", false));
         assert!(needs_interactive_tty("vim /etc/fstab", false));
+        assert!(needs_interactive_tty("chsh -s /bin/bash maxim", false));
+        assert!(!needs_interactive_tty("sudo chsh -s /bin/bash maxim", true));
         assert!(!needs_interactive_tty("unzip -o foo.zip", true));
+
+        let bad_ru = vec![PollQuestion {
+            question: "Введи пароль пользователя maxim (для sudo установки пакетов):".into(),
+            options: vec![],
+            allow_custom: true,
+            is_question: true,
+        }];
+        assert!(ask_user_requests_password(&bad_ru));
+        let bad_en = vec![PollQuestion {
+            question: "Enter your sudo password to continue".into(),
+            options: vec![],
+            allow_custom: true,
+            is_question: true,
+        }];
+        assert!(ask_user_requests_password(&bad_en));
+        let ok_q = vec![PollQuestion {
+            question: "Disable password login in sshd_config?".into(),
+            options: vec![],
+            allow_custom: false,
+            is_question: true,
+        }];
+        assert!(!ask_user_requests_password(&ok_q));
         assert!(command_uses_sudo("pkexec apt update"));
     }
 

@@ -104,7 +104,7 @@ pub fn build_system_prompt(
 {search_rule}\n\
 - **Greetings:** Reply directly in 1-2 lines without calling tools.\n\
 - **Reality check:** Inspect paths, archives, configs, and logs before acting. If disk state conflicts with the request, stop and call `ask_user`.\n\
-- **Installs:** Backends here: {backends}. For desktop apps with 2+ real backends, ask via `ask_user` first. Prefer `flatpak install -y --user flathub <id>`. Pass `requires_sudo: true` for root commands.\n\
+- **Installs:** Backends here: {backends}. For desktop apps with 2+ real backends, ask via `ask_user` first. Prefer `flatpak install -y --user flathub <id>`. Pass `requires_sudo: true` AND include `sudo ` in `command` (e.g. `sudo chsh -s ...`, never bare `chsh`). Never ask for sudo/account passwords via `ask_user`.\n\
 - **Large outputs:** Query `[full output in #N]` handles via `query_output` instead of re-running.\n\
 {memory_rule}\n\
 - **Plugins:** {plugin_catalog}\n\
@@ -142,7 +142,7 @@ pub fn build_system_prompt(
 - **Large outputs:** Use `query_output` on `#N` (`stats`, `regex:<pat>`, `lines:A-B`, keywords).\n\
 {memory_rule}\n\
 - **Plugins:** {plugin_catalog}\n\
-- **Safety:** Workspace edits/builds/tests run directly with automatic `kiko undo` backups. Set `requires_sudo: true` or accurate `impact` for system changes.\n\
+- **Safety:** Workspace edits/builds/tests run directly with automatic `kiko undo` backups. Set `requires_sudo: true` AND include `sudo ` in `command` for root commands. Never ask for sudo/account passwords via `ask_user`.\n\
 - **Finish:** Call `finish` with concise factual summary (what changed, exact checks run, pass/fail counts)."
             )
         }

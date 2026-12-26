@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/kiko-hero.gif" alt="kiko v2.5.0" width="760" />
+  <img src="assets/kiko-hero.gif" alt="kiko v2.5.1" width="760" />
 
   <p>Linux terminal assistant, coding agent, and local client-server daemon in Rust.</p>
 

@@ -322,6 +322,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         }
     }
 
+    crate::sudo_askpass::clear();
     if let Some(ref sock_path) = uds_path_cleanup {
         let _ = fs::remove_file(sock_path);
     }
