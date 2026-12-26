@@ -5,6 +5,7 @@ pub mod prompt_bar;
 pub mod remote;
 pub mod settings;
 pub mod setup;
+pub mod swarm_ui;
 
 use crate::agent::guard::ImpactLevel;
 use crate::config::{
@@ -15,7 +16,7 @@ pub use crate::agent::format::{
     clean_step_label, compact_fallback_title, format_friendly_error, strip_markdown_plain,
 };
 use crate::llm::models::ModelOption;
-use crate::swarm::{SwarmBoard, WorkerState};
+use crate::swarm::{BoardPost, SwarmBoard, SwarmControlHandle, SwarmMember, SwarmWorkerLogEntry};
 use crate::undo::DiffLine;
 use crate::updater::{download_and_apply_update, ReleaseInfo, UpdateProgress};
 use crate::voice::{
@@ -33,9 +34,9 @@ use crossterm::terminal::{
     LeaveAlternateScreen,
 };
 use mascot::{
-    render_inline_face_spans, render_mascot_lines_for_profile, render_shimmer_spans,
-    MascotMood, MascotProfile, MASCOT_HEIGHT, MASCOT_STAGE_WIDTH, MASCOT_WIDE_HEIGHT,
-    MASCOT_WIDE_STAGE_WIDTH,
+    render_inline_face_spans, render_mascot_lines_tiered, render_shimmer_spans_themed,
+    MascotMood, MascotProfile, MascotTier, MASCOT_HEIGHT, MASCOT_SMALL_HEIGHT,
+    MASCOT_WIDE_HEIGHT,
 };
 use prompt_bar::{DisplaySegment, PromptLineState};
 use ratatui::backend::CrosstermBackend;
@@ -53,9 +54,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::interval;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const DEFAULT_HEIGHT: u16 = 19;
-pub const MIN_MASCOT_TERMINAL_WIDTH: u16 = 62;
-pub const WIDE_MASCOT_TERMINAL_WIDTH: u16 = 92;
+pub const SMALL_MASCOT_TERMINAL_WIDTH: u16 = 48;
+pub const MIN_MASCOT_TERMINAL_WIDTH: u16 = 56;
+pub const WIDE_MASCOT_TERMINAL_WIDTH: u16 = 74;
 const MODEL_PILL_INNER_W: usize = 16;
 const TICK_MS: u64 = 80;
 #[derive(Debug, Clone, Copy)]
@@ -654,8 +655,9 @@ pub struct KikoUi {
     mascot_profile: MascotProfile,
     mood: MascotMood,
     swarm_board: Option<Arc<Mutex<SwarmBoard>>>,
-    swarm_view_open: bool,
-    swarm_scroll: usize,
+    swarm_handle: Option<SwarmControlHandle>,
+    swarm_ui: swarm_ui::SwarmViewState,
+    status_banner: Option<String>,
     chat_turns: Vec<kiko_protocol::ChatTurnDto>,
     session_interrupted: bool,
     tick: usize,
@@ -680,6 +682,19 @@ pub struct KikoUi {
     restored: bool,
 }
 
+fn restore_terminal_state() {
+    if RAW_MODE_ACTIVE.load(Ordering::SeqCst) || ALT_SCREEN_ACTIVE.load(Ordering::SeqCst) {
+        let mut stdout = io::stdout();
+        if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+            let _ = execute!(stdout, LeaveAlternateScreen);
+        }
+        let _ = execute!(stdout, DisableBracketedPaste, Show);
+        let _ = stdout.flush();
+        let _ = disable_raw_mode();
+        RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
 fn ensure_panic_hook() {
     static HOOK_SET: AtomicBool = AtomicBool::new(false);
     if HOOK_SET
@@ -688,15 +703,7 @@ fn ensure_panic_hook() {
     {
         let prev = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            if RAW_MODE_ACTIVE.load(Ordering::SeqCst) || ALT_SCREEN_ACTIVE.load(Ordering::SeqCst) {
-                let mut stdout = io::stdout();
-                if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
-                    let _ = execute!(stdout, LeaveAlternateScreen);
-                }
-                let _ = execute!(stdout, DisableBracketedPaste, Show);
-                let _ = disable_raw_mode();
-                RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
-            }
+            restore_terminal_state();
             prev(info);
         }));
     }
@@ -721,7 +728,7 @@ impl KikoUi {
         ensure_panic_hook();
         let mut ui = Self {
             terminal: None,
-            height: DEFAULT_HEIGHT,
+            height: 24,
             last_term_size: term_size().unwrap_or((80, 24)),
             distro_tag,
             model_tag,
@@ -738,8 +745,9 @@ impl KikoUi {
             mascot_profile: MascotProfile::Assistant,
             mood: MascotMood::Idle,
             swarm_board: None,
-            swarm_view_open: false,
-            swarm_scroll: 0,
+            swarm_handle: None,
+            swarm_ui: swarm_ui::SwarmViewState::default(),
+            status_banner: None,
             chat_turns: Vec::new(),
             session_interrupted: false,
             tick: 0,
@@ -783,9 +791,12 @@ impl KikoUi {
         self.mascot_profile = match (profile, sub_mode) {
             (AgentProfile::Coder, "architect") => MascotProfile::CoderArchitect,
             (AgentProfile::Coder, _) => MascotProfile::CoderBuild,
-            (AgentProfile::Assistant, "research") => MascotProfile::Research,
             _ => MascotProfile::Assistant,
         };
+    }
+
+    pub fn set_status_banner(&mut self, msg: Option<String>) {
+        self.status_banner = msg;
     }
 
     pub fn set_chat_history(&mut self, turns: Vec<kiko_protocol::ChatTurnDto>, interrupted: bool) {
@@ -794,11 +805,92 @@ impl KikoUi {
     }
 
     pub fn set_swarm_board(&mut self, board: Option<Arc<Mutex<SwarmBoard>>>) {
-        if board.is_some() {
+        let was_none = self.swarm_board.is_none();
+        if let Some(ref b) = board {
             self.mascot_profile = MascotProfile::Swarm;
+            if let Ok(g) = b.lock() {
+                self.swarm_ui.note_post_count(g.posts.len());
+                if was_none {
+                    self.swarm_ui.open_view(g.posts.len());
+                }
+            }
         }
         self.swarm_board = board;
         let _ = self.render();
+    }
+
+    pub fn set_swarm_handle(&mut self, handle: Option<SwarmControlHandle>) {
+        if let Some(ref h) = handle {
+            let b = Arc::clone(&h.board);
+            self.swarm_handle = Some(h.clone());
+            self.set_swarm_board(Some(b));
+        } else {
+            self.swarm_handle = None;
+            self.set_swarm_board(None);
+        }
+    }
+
+    pub fn apply_swarm_post(&mut self, post: BoardPost) {
+        if let Some(ref arc) = self.swarm_board {
+            if let Ok(mut b) = arc.lock() {
+                if !b.posts.iter().any(|p| p.id == post.id) {
+                    b.posts.push(post);
+                }
+                self.swarm_ui.note_post_count(b.posts.len());
+            }
+        }
+    }
+
+    pub fn apply_swarm_member(&mut self, member: SwarmMember) {
+        if let Some(ref arc) = self.swarm_board {
+            if let Ok(mut b) = arc.lock() {
+                if let Some(existing) = b.members.iter_mut().find(|m| m.name == member.name) {
+                    *existing = member;
+                } else {
+                    b.members.push(member);
+                }
+            }
+        }
+    }
+
+    pub fn apply_swarm_log(&mut self, entry: SwarmWorkerLogEntry) {
+        if let Some(ref arc) = self.swarm_board {
+            if let Ok(mut b) = arc.lock() {
+                let list = b.worker_logs.entry(entry.worker.clone()).or_default();
+                if !list.iter().any(|e| e.seq == entry.seq) {
+                    list.push(entry);
+                    if list.len() > 120 {
+                        let drop_n = list.len() - 120;
+                        list.drain(0..drop_n);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn flush_local_swarm_actions(&mut self) {
+        if let Some(ref handle) = self.swarm_handle {
+            for act in self.swarm_ui.take_actions() {
+                match act {
+                    swarm_ui::SwarmUiAction::PostMessage(msg) => {
+                        handle.post_user_message(&msg);
+                    }
+                    swarm_ui::SwarmUiAction::KillWorker(name) => handle.kill_worker(&name),
+                    swarm_ui::SwarmUiAction::NudgeWorker { name, message } => {
+                        handle.nudge_worker(&name, &message);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn take_pending_swarm_actions(&mut self) -> Vec<swarm_ui::SwarmUiAction> {
+        if self.swarm_handle.is_some() {
+            self.flush_local_swarm_actions();
+            Vec::new()
+        } else {
+            self.swarm_ui.take_actions()
+        }
     }
 
     pub fn set_pipe_badge(&mut self, lines: Option<usize>) {
@@ -889,18 +981,11 @@ impl KikoUi {
             return;
         }
         let _ = self.terminal.take();
-        let mut stdout = io::stdout();
-        if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
-            let _ = execute!(stdout, LeaveAlternateScreen);
-        }
-        let _ = execute!(stdout, DisableBracketedPaste, Show);
-        let _ = stdout.flush();
-        let _ = disable_raw_mode();
-        RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
+        restore_terminal_state();
         self.restored = true;
     }
 
-    /// Erases the interactive rounded box and prints a clean multiline plain session log.
+    /// Prints a plain multiline session log after leaving the alternate screen.
     pub fn finish_session_log(&mut self, data: &ExitLogData<'_>) {
         self.cancel_and_restore();
         let (term_w, _) = term_size().unwrap_or((80, 24));
@@ -1099,7 +1184,7 @@ impl KikoUi {
     }
 
     fn toggle_trace(&mut self) {
-        self.swarm_view_open = false;
+        self.swarm_ui.close_view();
         self.expanded_thinking = !self.expanded_thinking;
         if self.expanded_thinking {
             self.trace_age = 0;
@@ -1114,36 +1199,61 @@ impl KikoUi {
     }
 
     fn toggle_swarm_view(&mut self) {
-        if self.swarm_board.is_some() {
+        if let Some(ref arc) = self.swarm_board {
             self.expanded_thinking = false;
-            self.swarm_view_open = !self.swarm_view_open;
+            if self.swarm_ui.open {
+                self.swarm_ui.close_view();
+            } else {
+                let total = arc.lock().map(|b| b.posts.len()).unwrap_or(0);
+                self.swarm_ui.open_view(total);
+            }
         }
     }
 
     pub(crate) fn poll_trace_events(&mut self) -> UiResult<()> {
         while let Some(ev) = poll_event_immediate() {
-            if let Event::Key(key) = ev {
-                if key.kind == KeyEventKind::Release {
-                    continue;
+            match ev {
+                Event::Resize(w, h) => {
+                    let _ = self.handle_resize(w, h);
                 }
-                if is_ctrl(&key, 'c') {
-                    self.cancel_and_restore();
-                    return Err(UiError::Cancelled);
-                }
-                if is_toggle_trace(&key) {
-                    self.toggle_trace();
-                } else if is_ctrl(&key, 'b') && self.swarm_board.is_some() {
-                    self.toggle_swarm_view();
-                } else if self.swarm_view_open {
-                    match key.code {
-                        KeyCode::Up | KeyCode::Char('k') => self.swarm_scroll = self.swarm_scroll.saturating_sub(1),
-                        KeyCode::Down | KeyCode::Char('j') => self.swarm_scroll = self.swarm_scroll.saturating_add(1),
-                        KeyCode::Esc => self.swarm_view_open = false,
-                        _ => {}
+                Event::Key(key) => {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
                     }
-                } else if self.expanded_thinking {
-                    let _ = self.handle_trace_scroll_key(&key);
+                    if is_ctrl(&key, 'c') {
+                        if self.swarm_ui.open {
+                            self.swarm_ui.close_view();
+                            continue;
+                        }
+                        if self.trace_detail_open {
+                            self.trace_detail_open = false;
+                            self.trace_detail_scroll = 0;
+                            continue;
+                        }
+                        if self.expanded_thinking {
+                            self.expanded_thinking = false;
+                            continue;
+                        }
+                        self.cancel_and_restore();
+                        return Err(UiError::Cancelled);
+                    }
+                    if self.swarm_ui.open && self.swarm_ui.composer_focused {
+                        let _ = swarm_ui::handle_swarm_key(&mut self.swarm_ui, &self.swarm_board, &key);
+                        self.flush_local_swarm_actions();
+                        continue;
+                    }
+                    if is_ctrl(&key, 'o') {
+                        self.toggle_trace();
+                    } else if is_ctrl(&key, 'b') && self.swarm_board.is_some() {
+                        self.toggle_swarm_view();
+                    } else if self.swarm_ui.open {
+                        let _ = swarm_ui::handle_swarm_key(&mut self.swarm_ui, &self.swarm_board, &key);
+                        self.flush_local_swarm_actions();
+                    } else if self.expanded_thinking {
+                        let _ = self.handle_trace_scroll_key(&key);
+                    }
                 }
+                _ => {}
             }
         }
         Ok(())
@@ -1443,8 +1553,8 @@ impl KikoUi {
                 continue;
             }
             if is_ctrl(&key, 'c') {
-                if self.swarm_view_open {
-                    self.swarm_view_open = false;
+                if self.swarm_ui.open {
+                    self.swarm_ui.close_view();
                     let _ = self.render();
                     continue;
                 }
@@ -1479,7 +1589,7 @@ impl KikoUi {
                 self.cancel_and_restore();
                 return Err(UiError::Cancelled);
             }
-            if is_toggle_trace(&key) {
+            if is_ctrl(&key, 'o') {
                 self.toggle_trace();
                 let _ = self.render();
                 continue;
@@ -1489,13 +1599,9 @@ impl KikoUi {
                 let _ = self.render();
                 continue;
             }
-            if self.swarm_view_open {
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => self.swarm_scroll = self.swarm_scroll.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => self.swarm_scroll = self.swarm_scroll.saturating_add(1),
-                    KeyCode::Esc => self.swarm_view_open = false,
-                    _ => {}
-                }
+            if self.swarm_ui.open {
+                let _ = swarm_ui::handle_swarm_key(&mut self.swarm_ui, &self.swarm_board, &key);
+                self.flush_local_swarm_actions();
                 let _ = self.render();
                 continue;
             }
@@ -1856,8 +1962,8 @@ impl KikoUi {
                 continue;
             }
             if is_ctrl(&key, 'c') {
-                if self.swarm_view_open {
-                    self.swarm_view_open = false;
+                if self.swarm_ui.open {
+                    self.swarm_ui.close_view();
                     let _ = self.render();
                     continue;
                 }
@@ -1892,7 +1998,7 @@ impl KikoUi {
                 self.cancel_and_restore();
                 return Err(UiError::Cancelled);
             }
-            if is_toggle_trace(&key) {
+            if is_ctrl(&key, 'o') {
                 self.toggle_trace();
                 let _ = self.render();
                 continue;
@@ -1902,13 +2008,9 @@ impl KikoUi {
                 let _ = self.render();
                 continue;
             }
-            if self.swarm_view_open {
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => self.swarm_scroll = self.swarm_scroll.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => self.swarm_scroll = self.swarm_scroll.saturating_add(1),
-                    KeyCode::Esc => self.swarm_view_open = false,
-                    _ => {}
-                }
+            if self.swarm_ui.open {
+                let _ = swarm_ui::handle_swarm_key(&mut self.swarm_ui, &self.swarm_board, &key);
+                self.flush_local_swarm_actions();
                 let _ = self.render();
                 continue;
             }
@@ -2053,8 +2155,8 @@ impl KikoUi {
                 continue;
             }
             if is_ctrl(&key, 'c') {
-                if self.swarm_view_open {
-                    self.swarm_view_open = false;
+                if self.swarm_ui.open {
+                    self.swarm_ui.close_view();
                     let _ = self.render();
                     continue;
                 }
@@ -2089,7 +2191,7 @@ impl KikoUi {
                 self.cancel_and_restore();
                 return Err(UiError::Cancelled);
             }
-            if is_toggle_trace(&key) {
+            if is_ctrl(&key, 'o') {
                 self.toggle_trace();
                 let _ = self.render();
                 continue;
@@ -2099,13 +2201,9 @@ impl KikoUi {
                 let _ = self.render();
                 continue;
             }
-            if self.swarm_view_open {
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => self.swarm_scroll = self.swarm_scroll.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => self.swarm_scroll = self.swarm_scroll.saturating_add(1),
-                    KeyCode::Esc => self.swarm_view_open = false,
-                    _ => {}
-                }
+            if self.swarm_ui.open {
+                let _ = swarm_ui::handle_swarm_key(&mut self.swarm_ui, &self.swarm_board, &key);
+                self.flush_local_swarm_actions();
                 let _ = self.render();
                 continue;
             }
@@ -2378,8 +2476,8 @@ impl KikoUi {
             }
             if is_ctrl(&key, 'c') {
                 // Smart Ctrl+C: close overlay -> clear non-empty input -> exit cleanly.
-                if self.swarm_view_open {
-                    self.swarm_view_open = false;
+                if self.swarm_ui.open {
+                    self.swarm_ui.close_view();
                     let _ = self.render();
                     continue;
                 }
@@ -2403,7 +2501,7 @@ impl KikoUi {
                 self.panel = ActivePanel::None;
                 return Ok(None);
             }
-            if is_toggle_trace(&key) {
+            if is_ctrl(&key, 'o') {
                 self.toggle_trace();
                 let _ = self.render();
                 continue;
@@ -2413,13 +2511,9 @@ impl KikoUi {
                 let _ = self.render();
                 continue;
             }
-            if self.swarm_view_open {
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => self.swarm_scroll = self.swarm_scroll.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => self.swarm_scroll = self.swarm_scroll.saturating_add(1),
-                    KeyCode::Esc => self.swarm_view_open = false,
-                    _ => {}
-                }
+            if self.swarm_ui.open {
+                let _ = swarm_ui::handle_swarm_key(&mut self.swarm_ui, &self.swarm_board, &key);
+                self.flush_local_swarm_actions();
                 let _ = self.render();
                 continue;
             }
@@ -2478,13 +2572,13 @@ impl KikoUi {
                                 did_scroll = true;
                             }
                         }
-                        KeyCode::Home => {
+                        KeyCode::Home if input.is_empty() => {
                             *summary_scroll = Some(0);
                             if max_scroll > 0 {
                                 did_scroll = true;
                             }
                         }
-                        KeyCode::End => {
+                        KeyCode::End if input.is_empty() => {
                             *summary_scroll = None;
                             if max_scroll > 0 {
                                 did_scroll = true;
@@ -2660,7 +2754,7 @@ impl KikoUi {
     pub async fn download_voice_model_overlay(&mut self, size: VoiceModelSize) -> UiResult<bool> {
         let saved_panel = self.panel.clone();
         let saved_mood = self.mood;
-        let progress = DownloadProgress::new(size.display_name());
+        let progress = DownloadProgress::new("voice model");
         let p_clone = Arc::clone(&progress);
         let task = tokio::spawn(async move { ensure_voice_ready(size, p_clone).await });
         self.mood = MascotMood::Working;
@@ -2951,6 +3045,9 @@ impl KikoUi {
         let _ = write!(io::stdout(), "\x1b[?2026l");
         let _ = io::stdout().flush();
 
+        self.swarm_ui.board_max_scroll = draw_state.swarm_ui.board_max_scroll;
+        self.swarm_ui.agent_log_max_scroll = draw_state.swarm_ui.agent_log_max_scroll;
+        self.swarm_ui.overview_max_scroll = draw_state.swarm_ui.overview_max_scroll;
         self.apply_draw_metrics(metrics, draw_state.poll_scroll_out);
         Ok(())
     }
@@ -2974,8 +3071,24 @@ impl KikoUi {
             mascot_profile: self.mascot_profile,
             mood: self.mood,
             swarm_snapshot: self.swarm_board.as_ref().and_then(|b| b.lock().ok().map(|g| g.clone())),
-            swarm_view_open: self.swarm_view_open,
-            swarm_scroll: self.swarm_scroll,
+            swarm_ui: swarm_ui::SwarmViewState {
+                open: self.swarm_ui.open,
+                tab: self.swarm_ui.tab,
+                selected_worker: self.swarm_ui.selected_worker,
+                board_scroll: self.swarm_ui.board_scroll,
+                board_max_scroll: self.swarm_ui.board_max_scroll,
+                agent_log_scroll: self.swarm_ui.agent_log_scroll,
+                agent_log_max_scroll: self.swarm_ui.agent_log_max_scroll,
+                overview_scroll: self.swarm_ui.overview_scroll,
+                overview_max_scroll: self.swarm_ui.overview_max_scroll,
+                unread: self.swarm_ui.unread,
+                last_seen_posts: self.swarm_ui.last_seen_posts,
+                composer_focused: self.swarm_ui.composer_focused,
+                input: self.swarm_ui.input.clone(),
+                confirm_kill: self.swarm_ui.confirm_kill.clone(),
+                pending_actions: Vec::new(),
+            },
+            status_banner: self.status_banner.clone(),
             chat_turns: self.chat_turns.clone(),
             session_interrupted: self.session_interrupted,
             tick: self.tick,
@@ -3036,8 +3149,8 @@ struct DrawState {
     mascot_profile: MascotProfile,
     mood: MascotMood,
     swarm_snapshot: Option<SwarmBoard>,
-    swarm_view_open: bool,
-    swarm_scroll: usize,
+    swarm_ui: swarm_ui::SwarmViewState,
+    status_banner: Option<String>,
     chat_turns: Vec<kiko_protocol::ChatTurnDto>,
     session_interrupted: bool,
     tick: usize,
@@ -3155,14 +3268,15 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 );
 
             // Top header row, hairline divider, middle body+mascot row, optional todo bar, hairline divider, footer.
+            // Keep middle height monotonically non-decreasing by only enabling extra spacer/divider rows at inner.height >= 14.
             let (header_chunk, header_div_chunk, middle_chunk, todo_chunk, footer_div_chunk, footer_chunk) =
-                if show_todos && inner.height >= 12 {
+                if show_todos && inner.height >= 14 {
                     let rows = Layout::default()
                         .direction(Direction::Vertical)
                         .constraints([
                             Constraint::Length(1),
                             Constraint::Length(1),
-                            Constraint::Min(4),
+                            Constraint::Min(3),
                             Constraint::Length(1),
                             Constraint::Length(1),
                             Constraint::Length(1),
@@ -3182,6 +3296,18 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         ])
                         .split(inner);
                     (rows[0], Some(rows[1]), rows[2], Some(rows[3]), None, rows[4])
+                } else if inner.height <= 7 {
+                    let rows = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                            Constraint::Min(3),
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                        ])
+                        .split(inner);
+                    (rows[0], Some(rows[1]), rows[2], None, Some(rows[3]), rows[4])
                 } else {
                     let rows = Layout::default()
                         .direction(Direction::Vertical)
@@ -3207,17 +3333,23 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             }
 
             let mascot_profile = state.mascot_profile;
-            let wide_buddy = show_mascot
-                && !state.swarm_view_open
-                && !(expanded && trace_detail_open)
-                && card_w >= WIDE_MASCOT_TERMINAL_WIDTH
-                && middle_chunk.height >= MASCOT_WIDE_HEIGHT + 2;
-            let has_side_buddy = show_mascot
-                && !state.swarm_view_open
-                && !(expanded && trace_detail_open)
-                && card_w >= MIN_MASCOT_TERMINAL_WIDTH
-                && middle_chunk.height >= MASCOT_HEIGHT + 2;
-            let show_inline_buddy = show_mascot && !has_side_buddy && !state.swarm_view_open && !(expanded && trace_detail_open);
+            let hide_buddy = !show_mascot
+                || state.swarm_ui.open
+                || (expanded && trace_detail_open)
+                || (matches!(panel, ActivePanel::ConfirmDiff { .. }) && card_w < 68);
+            let mascot_tier = if hide_buddy {
+                None
+            } else if card_w >= WIDE_MASCOT_TERMINAL_WIDTH && middle_chunk.height >= MASCOT_WIDE_HEIGHT {
+                Some(MascotTier::Large)
+            } else if card_w >= MIN_MASCOT_TERMINAL_WIDTH && middle_chunk.height >= MASCOT_HEIGHT {
+                Some(MascotTier::Medium)
+            } else if card_w >= SMALL_MASCOT_TERMINAL_WIDTH && middle_chunk.height >= MASCOT_SMALL_HEIGHT {
+                Some(MascotTier::Small)
+            } else {
+                None
+            };
+            let has_side_buddy = mascot_tier.is_some();
+            let show_inline_buddy = !hide_buddy && !has_side_buddy;
 
             let ((br, bg, bb), (er, eg, eb), (fr, fg, fb)) = theme.palette();
             let theme_body = Color::Rgb(br, bg, bb);
@@ -3285,9 +3417,13 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 }
             }
             if let Some(ref sb) = state.swarm_snapshot {
-                let active_n = sb.members.iter().filter(|m| m.state != WorkerState::Killed).count();
-                let s_txt = format!(" swarm:{active_n} ");
-                if header_w >= h_used + s_txt.width() + 10 {
+                let active_n = sb.members.iter().filter(|m| m.state != crate::swarm::WorkerState::Killed).count();
+                let s_txt = if state.swarm_ui.unread > 0 {
+                    format!(" swarm:{active_n} +{} ", state.swarm_ui.unread)
+                } else {
+                    format!(" swarm:{active_n} ")
+                };
+                if header_w >= h_used + s_txt.width() + 8 {
                     h_spans.push(Span::raw(" "));
                     h_spans.push(Span::styled(
                         s_txt.clone(),
@@ -3323,14 +3459,17 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 let rem = header_w.saturating_sub(h_used + 1);
                 if rem >= 4 {
                     h_spans.push(Span::raw(" "));
-                    h_spans.extend(render_shimmer_spans(mood, tick, seed, rem));
+                    h_spans.extend(render_shimmer_spans_themed(mood, theme, tick, seed, rem));
                 }
             } else {
-                // Desktop/laptop layout: calm gray title + wider static model pill when space allows
                 let short_model = model.rsplit('/').next().unwrap_or(&model);
+                let dup_model = short_model.is_empty()
+                    || session_title
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(short_model));
                 let pill_inner_w = if header_w >= 96 { 24 } else { MODEL_PILL_INNER_W };
                 let pill_total_w = pill_inner_w + 2;
-                let show_model = header_w >= h_used + pill_total_w + 8;
+                let show_model = !dup_model && header_w >= h_used + pill_total_w + 8;
                 let right_reserve = if show_model { pill_total_w + 3 } else { 0 };
 
                 if let Some(t) = &session_title {
@@ -3366,13 +3505,17 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             }
             frame.render_widget(Paragraph::new(Line::from(h_spans)), header_chunk);
 
-            // Middle row: main left column + 1-col gutter (scrollbar when overflowing) + 16-col right buddy stage
-            let stage_w = if wide_buddy { MASCOT_WIDE_STAGE_WIDTH } else { MASCOT_STAGE_WIDTH };
-            let (body_chunk, gutter_area, mascot_area) = if has_side_buddy {
+            let (body_chunk, gutter_area, mascot_area) = if let Some(tier) = mascot_tier {
+                let stage_w = tier.stage_width();
+                let body_min = match tier {
+                    MascotTier::Large => 40,
+                    MascotTier::Medium => 30,
+                    MascotTier::Small => 24,
+                };
                 let cols = Layout::default()
                     .direction(Direction::Horizontal)
                     .constraints([
-                        Constraint::Min(36),
+                        Constraint::Min(body_min),
                         Constraint::Length(1),
                         Constraint::Length(stage_w),
                     ])
@@ -3402,15 +3545,12 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
             );
             let spinner = SPINNER_FRAMES[(tick / 2) % SPINNER_FRAMES.len()];
 
-            // Three strictly separate, non-overlapping body states:
-            //   State A: expanded `ctrl+o` trace list or full-card Enter detail view
-            //   State B: interactive panel (Poll/Confirm/ConfirmDiff/UpdatePrompt/TextInput/ModelPicker)
-            //   State C: chronological compact step stream fills all body_h rows
             let has_trace = !steps.is_empty();
-            let footer_line = if state.swarm_view_open && state.swarm_snapshot.is_some() {
+            let swarm_open_active = state.swarm_ui.open && state.swarm_snapshot.is_some();
+            let footer_line = if swarm_open_active {
                 let sb = state.swarm_snapshot.as_ref().unwrap();
-                render_swarm_board_into(sb, left_w, body_h, state.swarm_scroll, &mut lines);
-                render_keycap_footer(&[("↑↓", "scroll"), ("ctrl+b", "close"), ("esc", "back"), ("ctrl+c", "exit")], footer_w)
+                let caps = swarm_ui::render_swarm_view(frame, middle_chunk, sb, &mut state.swarm_ui, tick);
+                render_keycap_footer(&caps, footer_w)
             } else if expanded && trace_detail_open && !steps.is_empty() {
                 let sel_idx = trace_cursor.min(steps.len() - 1);
                 let step = &steps[sel_idx];
@@ -3426,12 +3566,12 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 if overflow {
                     active_scrollbar = Some((body_h, detail_lines.len(), body_h, start, false));
                     render_keycap_footer(
-                        &[("↑↓", "scroll"), ("esc", "list"), ("ctrl+o", "close"), ("ctrl+c", "exit")],
+                        &[("↑↓", "scroll"), ("esc", "list"), ("ctrl+c", "exit")],
                         footer_w,
                     )
                 } else {
                     render_keycap_footer(
-                        &[("esc", "list"), ("ctrl+o", "close"), ("ctrl+c", "exit")],
+                        &[("esc", "list"), ("ctrl+c", "exit")],
                         footer_w,
                     )
                 }
@@ -3456,16 +3596,11 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 }
                 if steps.len() > body_h {
                     active_scrollbar = Some((body_h, steps.len(), body_h, start, false));
-                    render_keycap_footer(
-                        &[("↑↓", "pick"), ("enter", "detail"), ("esc", "back"), ("ctrl+o", "close")],
-                        footer_w,
-                    )
-                } else {
-                    render_keycap_footer(
-                        &[("↑↓", "pick"), ("enter", "detail"), ("esc", "back"), ("ctrl+o", "close")],
-                        footer_w,
-                    )
                 }
+                render_keycap_footer(
+                    &[("↑↓", "pick"), ("enter", "detail"), ("esc", "close")],
+                    footer_w,
+                )
             } else if !panel_is_interactive {
                 let visible: Vec<&StepEntry> = steps
                     .iter()
@@ -3478,13 +3613,17 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     let mut chat_lines: Vec<Line<'static>> = Vec::new();
                     for (t_idx, turn) in state.chat_turns.iter().enumerate() {
                         let is_last_pending = t_idx + 1 == state.chat_turns.len() && turn.assistant_summary.is_none();
-                        let u_wrap = wrap_words(&turn.user_text, wrap_w.saturating_sub(4).max(8));
+                        let u_wrap = wrap_words(&turn.user_text, wrap_w.saturating_sub(8).max(8));
                         for (ui_idx, ul) in u_wrap.iter().take(if is_last_pending { 3 } else { 2 }).enumerate() {
                             let prefix = if ui_idx == 0 { "▌ you › " } else { "▌       " };
-                            chat_lines.push(Line::from(vec![
-                                Span::styled(prefix, Style::default().fg(pal().accent).bg(pal().surface_card)),
-                                Span::styled(ul.clone(), Style::default().fg(pal().text_bright).bg(pal().surface_card)),
-                            ]));
+                            chat_lines.push(pad_card_line(
+                                vec![
+                                    Span::styled(prefix, Style::default().fg(pal().accent).bg(pal().surface_card)),
+                                    Span::styled(ul.clone(), Style::default().fg(pal().text_bright).bg(pal().surface_card)),
+                                ],
+                                left_w,
+                                pal().surface_card,
+                            ));
                         }
                         if let Some(ref ans) = turn.assistant_summary {
                             let status_line = if turn.worked_secs > 0 || turn.steps_count > 0 {
@@ -3557,7 +3696,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     caps.push(("ctrl+o", "trace"));
                 }
                 if state.swarm_snapshot.is_some() {
-                    caps.push(("ctrl+b", "board"));
+                    caps.push(("ctrl+b", "swarm"));
                 }
                 caps.push(("ctrl+c", "cancel"));
                 render_keycap_footer(&caps, footer_w)
@@ -3577,6 +3716,18 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                     let cur_q = &questions[*current];
                     let q_total = questions.len();
                     let opts_needed = cur_q.options.len() + usize::from(cur_q.allow_custom);
+                    if let Some(ref banner) = state.status_banner {
+                        if lines.len() + 2 < body_h {
+                            lines.push(Line::from(vec![
+                                Span::styled(" i ", Style::default().fg(pal().ink_dark).bg(pal().secondary).add_modifier(Modifier::BOLD)),
+                                Span::raw(" "),
+                                Span::styled(
+                                    fit_single_line(banner, left_w.saturating_sub(5)),
+                                    Style::default().fg(pal().text_bright),
+                                ),
+                            ]));
+                        }
+                    }
                     if lines.len() < body_h {
                         if cur_q.is_question {
                             // Crisp ` ? ` badge at start + optional ` 1/N ` counter pill at the end
@@ -3756,8 +3907,12 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                         let mut caps = vec![("↑↓", "pick"), ("enter", ok_lbl)];
                         if *current > 0 || *allow_back {
                             caps.push(("esc", "back"));
-                        } else if has_trace {
-                            caps.push(("ctrl+o", if expanded { "hide" } else { "trace" }));
+                        }
+                        if has_trace {
+                            caps.push(("ctrl+o", "trace"));
+                        }
+                        if state.swarm_snapshot.is_some() {
+                            caps.push(("ctrl+b", "swarm"));
                         }
                         caps.push(("ctrl+c", "exit"));
                         render_keycap_footer(&caps, footer_w)
@@ -3941,7 +4096,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                     " danger ",
                                     Style::default()
                                         .fg(pal().red)
-                                        .bg(Color::Rgb(62, 26, 32))
+                                        .bg(tint_bg(pal().red))
                                         .add_modifier(Modifier::BOLD),
                                 ));
                                 used += 9;
@@ -4046,11 +4201,15 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             }
                         }
 
-                        let t_lbl = if expanded { "hide" } else { "trace" };
-                        render_keycap_footer(
-                            &[("←→", "pick"), ("enter", "ok"), ("ctrl+o", t_lbl), ("ctrl+c", "exit")],
-                            footer_w,
-                        )
+                        let mut caps = vec![("←→", "pick"), ("enter", "ok")];
+                        if has_trace {
+                            caps.push(("ctrl+o", "trace"));
+                        }
+                        if state.swarm_snapshot.is_some() {
+                            caps.push(("ctrl+b", "swarm"));
+                        }
+                        caps.push(("ctrl+c", "exit"));
+                        render_keycap_footer(&caps, footer_w)
                     }
                 }
                 ActivePanel::ConfirmDiff {
@@ -4098,7 +4257,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                                     " danger ",
                                     Style::default()
                                         .fg(pal().red)
-                                        .bg(Color::Rgb(62, 26, 32))
+                                        .bg(tint_bg(pal().red))
                                         .add_modifier(Modifier::BOLD),
                                 ));
                                 used += 9;
@@ -4397,12 +4556,16 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                             let wrapped = wrap_words(&plain_sum, wrap_w);
                             if let Some(last_t) = state.chat_turns.last() {
                                 if !last_t.user_text.trim().is_empty() {
-                                    let uw = wrap_words(&last_t.user_text, wrap_w.saturating_sub(4).max(8));
+                                    let uw = wrap_words(&last_t.user_text, wrap_w.saturating_sub(8).max(8));
                                     if let Some(first_u) = uw.first() {
-                                        all_lines.push(Line::from(vec![
-                                            Span::styled("▌ you › ", Style::default().fg(pal().accent).bg(pal().surface_card)),
-                                            Span::styled(first_u.clone(), Style::default().fg(pal().text_bright).bg(pal().surface_card)),
-                                        ]));
+                                        all_lines.push(pad_card_line(
+                                            vec![
+                                                Span::styled("▌ you › ", Style::default().fg(pal().accent).bg(pal().surface_card)),
+                                                Span::styled(first_u.clone(), Style::default().fg(pal().text_bright).bg(pal().surface_card)),
+                                            ],
+                                            left_w,
+                                            pal().surface_card,
+                                        ));
                                     }
                                     if last_t.worked_secs > 0 || last_t.steps_count > 0 {
                                         let st_lbl = if last_t.interrupted {
@@ -4651,22 +4814,22 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 }
             };
 
-            if !expanded
-                && !matches!(panel, ActivePanel::ModelPicker(_) | ActivePanel::FollowUp { .. })
-                && lines.len() < body_h
-            {
-                let remaining = body_h - lines.len();
-                if !lines.is_empty() && remaining >= 2 {
-                    // Clean breathing row right below content before subtle stars
-                    lines.push(Line::default());
+            if !swarm_open_active {
+                if !expanded
+                    && !matches!(panel, ActivePanel::ModelPicker(_) | ActivePanel::FollowUp { .. })
+                    && lines.len() < body_h
+                {
+                    let remaining = body_h - lines.len();
+                    if !lines.is_empty() && remaining >= 2 {
+                        lines.push(Line::default());
+                    }
+                    while lines.len() < body_h {
+                        let row_idx = lines.len();
+                        lines.push(render_ambient_star_row(row_idx, left_w, tick, seed, mood));
+                    }
                 }
-                while lines.len() < body_h {
-                    let row_idx = lines.len();
-                    lines.push(render_ambient_star_row(row_idx, left_w, tick, seed, mood));
-                }
+                frame.render_widget(Paragraph::new(lines), body_chunk);
             }
-
-            frame.render_widget(Paragraph::new(lines), body_chunk);
             if let Some(t_chunk) = todo_chunk {
                 frame.render_widget(
                     Paragraph::new(render_bottom_todo_strip(
@@ -4710,16 +4873,15 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
                 }
             }
 
-            // Centered mini-buddy + shimmering synonym hugging right edge inside the rounded frame
-            if let Some(m_area) = mascot_area {
-                let mascot_seed = seed;
-                let sprite_h = if wide_buddy { MASCOT_WIDE_HEIGHT } else { MASCOT_HEIGHT };
+            // Keep the side mascot centered inside its stage area using theme-derived margin stars.
+            if let (Some(m_area), Some(tier)) = (mascot_area, mascot_tier) {
+                let sprite_h = tier.stage_height();
                 let top_pad = m_area.height.saturating_sub(sprite_h) / 2;
                 let mut m_lines: Vec<Line<'static>> = Vec::with_capacity(m_area.height as usize);
                 for r in 0..top_pad as usize {
                     m_lines.push(render_buddy_margin_stars(r, m_area.width as usize, tick, seed, mood));
                 }
-                m_lines.extend(render_mascot_lines_for_profile(mood, mascot_profile, theme, tick, mascot_seed, wide_buddy));
+                m_lines.extend(render_mascot_lines_tiered(mood, mascot_profile, theme, tick, seed, tier));
                 let mut r_idx = (top_pad + sprite_h) as usize;
                 while m_lines.len() < m_area.height as usize {
                     m_lines.push(render_buddy_margin_stars(r_idx, m_area.width as usize, tick, seed, mood));
@@ -4740,14 +4902,7 @@ fn draw_kiko_frame(frame: &mut ratatui::Frame, state: &mut DrawState) -> DrawMet
 impl Drop for KikoUi {
     fn drop(&mut self) {
         if !self.restored {
-            let mut stdout = io::stdout();
-            if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
-                let _ = execute!(stdout, LeaveAlternateScreen);
-            }
-            let _ = execute!(stdout, DisableBracketedPaste, Show);
-            let _ = stdout.flush();
-            let _ = disable_raw_mode();
-            RAW_MODE_ACTIVE.store(false, Ordering::SeqCst);
+            restore_terminal_state();
             self.restored = true;
         }
     }
@@ -5124,10 +5279,13 @@ fn render_buddy_margin_stars(
     if width < 6 {
         return Line::default();
     }
+    let p = pal();
     let peak_color = match mood {
-        MascotMood::Working | MascotMood::Searching => Color::Rgb(110, 152, 196),
-        MascotMood::Confirm => Color::Rgb(176, 146, 98),
-        _ => Color::Rgb(126, 120, 184),
+        MascotMood::Working | MascotMood::Searching | MascotMood::Reading => p.secondary,
+        MascotMood::Confirm => p.amber,
+        MascotMood::Success => p.green,
+        MascotMood::Error => p.red,
+        _ => p.star_hi,
     };
     let h = star_hash(seed ^ 0x5a5a, row_idx, 99);
     if (h >> 48) % 3 == 0 {
@@ -5137,8 +5295,8 @@ fn render_buddy_margin_stars(
     let phase = (tick + (((h >> 16) as usize) % 48)) % 48;
     let (glyph, color) = match phase {
         0 | 1 | 47 => ("✧", peak_color),
-        2..=5 | 43..=46 => ("∙", Color::Rgb(68, 74, 108)),
-        _ => ("·", Color::Rgb(38, 42, 62)),
+        2..=5 | 43..=46 => ("∙", p.star_mid),
+        _ => ("·", p.star_lo),
     };
     Line::from(vec![
         Span::raw(" ".repeat(col)),
@@ -5631,8 +5789,7 @@ fn pad_card_line(mut spans: Vec<Span<'static>>, width: usize, bg: Color) -> Line
     Line::from(spans)
 }
 
-/// Reworked single-item Todo focus bar unmistakably separated from step lines.
-/// Displays: ` tasks ` badge + ` done/total ` + compact dots + active item + ` ctrl+o trace ` hint (wide).
+/// Single-item task progress bar.
 fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Line<'static> {
     if todos.is_empty() || width == 0 {
         return Line::default();
@@ -5678,7 +5835,7 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
             TodoStatus::Done => ("●", pal().green),
             TodoStatus::InProgress => ("◉", pal().accent),
             TodoStatus::Skipped => ("·", pal().text_dim),
-            TodoStatus::Pending => ("○", Color::Rgb(78, 86, 118)),
+            TodoStatus::Pending => ("○", pal().text_dim),
         })
         .collect::<Vec<_>>();
     let dots_w = dots_str.len() * 2;
@@ -5694,11 +5851,7 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
         used += dots_w.saturating_sub(1);
     }
 
-    let right_hint = " ctrl+o trace ";
-    let show_hint = width >= used + right_hint.width() + 20;
-    let right_w = if show_hint { right_hint.width() } else { 0 };
-
-    let text_avail = width.saturating_sub(used + right_w + 4);
+    let text_avail = width.saturating_sub(used + 4);
     if text_avail >= 4 {
         let arrow_col = match active.status {
             TodoStatus::Done => pal().green,
@@ -5728,18 +5881,6 @@ fn render_bottom_todo_strip(todos: &[TodoItem], width: usize, tick: usize) -> Li
             tick,
             bar_bg,
             pal().text_dim,
-        ));
-    }
-
-    if show_hint {
-        let cur_w: usize = spans.iter().map(|s| s.content.width()).sum();
-        let gap = width.saturating_sub(cur_w + right_w);
-        if gap > 0 {
-            spans.push(Span::styled(" ".repeat(gap), Style::default().bg(bar_bg)));
-        }
-        spans.push(Span::styled(
-            right_hint,
-            Style::default().fg(pal().text_dim).bg(bar_bg),
         ));
     }
 
@@ -5792,76 +5933,6 @@ fn poll_event_immediate() -> Option<Event> {
 fn is_ctrl(key: &KeyEvent, ch: char) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char(c) if cyrillic_to_latin_qwerty(c).eq_ignore_ascii_case(&ch))
-}
-
-fn is_toggle_trace(key: &KeyEvent) -> bool {
-    is_ctrl(key, 'o')
-}
-
-/// Renders an Antigravity-inspired Swarm Board (roster + @mention public message feed).
-fn render_swarm_board_into(
-    board: &SwarmBoard,
-    w: usize,
-    h: usize,
-    scroll: usize,
-    out: &mut Vec<Line<'static>>,
-) {
-    let title = if board.title.is_empty() { "swarm board" } else { &board.title };
-    out.push(Line::from(vec![
-        Span::styled(" swarm ", Style::default().fg(pal().ink_dark).bg(pal().accent).add_modifier(Modifier::BOLD)),
-        Span::raw(" "),
-        Span::styled(fit_single_line(title, w.saturating_sub(10)), Style::default().fg(pal().text_bright).add_modifier(Modifier::BOLD)),
-    ]));
-    if !board.goal.is_empty() && out.len() < h {
-        out.push(Line::from(Span::styled(
-            fit_single_line(&format!("goal: {}", board.goal), w),
-            Style::default().fg(pal().text_muted),
-        )));
-    }
-    if out.len() < h {
-        out.push(Line::from(Span::styled("─".repeat(w.max(1)), Style::default().fg(pal().divider))));
-    }
-
-    // Roster strip (compact horizontal pills when narrow, multi-line table when spacious)
-    let mut roster_spans = Vec::new();
-    for m in &board.members {
-        let (dot, col) = match m.state {
-            WorkerState::Working => ("●", Color::Rgb(56, 189, 248)),
-            WorkerState::Waiting => ("○", Color::Rgb(148, 163, 184)),
-            WorkerState::Killed => ("×", pal().red),
-        };
-        roster_spans.push(Span::styled(format!(" {dot} {} ", m.name), Style::default().fg(col).bg(pal().surface_keycap)));
-        roster_spans.push(Span::raw(" "));
-    }
-    if !roster_spans.is_empty() && out.len() < h {
-        out.push(Line::from(roster_spans));
-    }
-    if out.len() < h {
-        out.push(Line::from(Span::styled("─".repeat(w.max(1)), Style::default().fg(pal().divider))));
-    }
-
-    let rem_h = h.saturating_sub(out.len());
-    let mut post_lines: Vec<Line<'static>> = Vec::new();
-    if board.posts.is_empty() {
-        post_lines.push(Line::from(Span::styled("no board messages yet", Style::default().fg(pal().text_dim))));
-    } else {
-        for p in &board.posts {
-            post_lines.push(Line::from(vec![
-                Span::styled(format!("#{} ", p.id), Style::default().fg(pal().text_dim)),
-                Span::styled(p.author.clone(), Style::default().fg(pal().accent_soft).add_modifier(Modifier::BOLD)),
-                Span::styled(format!(" · {}", p.timestamp_hms), Style::default().fg(pal().text_dim)),
-            ]));
-            for wl in wrap_words(&p.content, w.saturating_sub(2).max(16)) {
-                post_lines.push(Line::from(Span::styled(format!("  {wl}"), Style::default().fg(pal().text_main))));
-            }
-        }
-    }
-    let max_s = post_lines.len().saturating_sub(rem_h);
-    let start = scroll.min(max_s);
-    let end = (start + rem_h).min(post_lines.len());
-    for l in &post_lines[start..end] {
-        out.push(l.clone());
-    }
 }
 
 #[cfg(test)]
@@ -5971,7 +6042,7 @@ mod tests {
         assert!(tw.contains("● ◉ ○"));
         assert!(tw.contains("▸ install discord"));
         assert!(!tw.contains("uninstall discord"));
-        assert!(tw.ends_with(" ctrl+o trace "));
+        assert!(!tw.contains("ctrl+o"));
 
         let narrow = render_bottom_todo_strip(&make_items(&labels3, 1), 38, 0);
         let tn = line_text(&narrow);
@@ -6174,8 +6245,8 @@ mod tests {
             mascot_profile: MascotProfile::Assistant,
             mood: MascotMood::Idle,
             swarm_snapshot: None,
-            swarm_view_open: false,
-            swarm_scroll: 0,
+            swarm_ui: swarm_ui::SwarmViewState::default(),
+            status_banner: None,
             chat_turns: Vec::new(),
             session_interrupted: false,
             tick: 0,
@@ -6770,8 +6841,9 @@ mod tests {
             mascot_profile: MascotProfile::Assistant,
             mood: MascotMood::Idle,
             swarm_board: None,
-            swarm_view_open: false,
-            swarm_scroll: 0,
+            swarm_handle: None,
+            swarm_ui: swarm_ui::SwarmViewState::default(),
+            status_banner: None,
             chat_turns: Vec::new(),
             session_interrupted: false,
             tick: 0,
@@ -6960,32 +7032,54 @@ mod tests {
         board.goal = "split handlers cleanly".into();
         board.members.push(crate::swarm::SwarmMember {
             name: "coordinator".into(),
+            role: "orchestrator".into(),
             model: "test".into(),
-            state: WorkerState::Working,
+            state: crate::swarm::WorkerState::Working,
             workspace: crate::swarm::SwarmWorkspace::Inherit,
             workdir: std::path::PathBuf::from("."),
             branch: None,
             is_worktree: false,
+            owned_files: Vec::new(),
+            current_task: "coordinating".into(),
+            current_tool: None,
+            step: 0,
+            max_steps: 0,
+            files_changed: Vec::new(),
+            started_at_unix: 0,
+            last_activity_unix: 0,
+            last_error: None,
         });
         board.members.push(crate::swarm::SwarmMember {
             name: "backend".into(),
+            role: "api".into(),
             model: "test".into(),
-            state: WorkerState::Waiting,
+            state: crate::swarm::WorkerState::Waiting,
             workspace: crate::swarm::SwarmWorkspace::Branch,
             workdir: std::path::PathBuf::from("."),
             branch: Some("kiko-swarm/backend".into()),
             is_worktree: true,
+            owned_files: vec!["src/api.rs".into()],
+            current_task: "split api".into(),
+            current_tool: Some("edit_file".into()),
+            step: 2,
+            max_steps: 24,
+            files_changed: vec!["src/api.rs".into()],
+            started_at_unix: 0,
+            last_activity_unix: 0,
+            last_error: None,
         });
         board.post("coordinator", "@backend split src/api.rs");
         board.post("backend", "@coordinator done");
 
         st.swarm_snapshot = Some(board);
-        st.swarm_view_open = true;
+        st.swarm_ui.open = true;
         for (w, h) in [(120, 35), (80, 24), (56, 18), (44, 14)] {
             let (sbuf, _) = render_buf(&mut st, w, h);
             let stxt = buf_text(&sbuf);
             assert!(stxt.contains("swarm"), "missing swarm badge at {w}x{h}");
-            assert!(stxt.contains("backend"), "missing worker name at {w}x{h}");
+            if w >= 56 {
+                assert!(stxt.contains("backend"), "missing worker name at {w}x{h}: {stxt}");
+            }
         }
 
         // Tiny terminal shows clean notice instead of panicking
@@ -7096,5 +7190,92 @@ mod tests {
         assert!(m.followup_max_scroll > 0);
         let txt = buf_text(&buf);
         assert!(txt.contains("answer number 11"), "sticky-bottom must show latest turn");
+    }
+
+    #[test]
+    fn test_v260_swarm_split_pane_tabs_and_no_dup_trace_hint() {
+        let mut st = make_draw_state(ActivePanel::None);
+        st.todos = vec![
+            TodoItem { text: "audit mascot".into(), status: TodoStatus::Done },
+            TodoItem { text: "build swarm ui".into(), status: TodoStatus::InProgress },
+        ];
+        let (buf, _) = render_buf(&mut st, 80, 24);
+        assert_rounded_border(&buf, 80, 24);
+        let txt = buf_text(&buf);
+        assert_eq!(txt.matches("ctrl+o").count(), 0, "todo strip must not duplicate ctrl+o trace hint");
+
+        let mut board = SwarmBoard::default();
+        board.title = "v2.6 swarm".into();
+        board.goal = "parallel audit".into();
+        board.members.push(crate::swarm::SwarmMember {
+            name: "coordinator".into(),
+            role: "orchestrator".into(),
+            model: "m".into(),
+            state: crate::swarm::WorkerState::Working,
+            workspace: crate::swarm::SwarmWorkspace::Inherit,
+            workdir: std::path::PathBuf::from("."),
+            branch: None,
+            is_worktree: false,
+            owned_files: Vec::new(),
+            current_task: "lead".into(),
+            current_tool: None,
+            step: 0,
+            max_steps: 0,
+            files_changed: Vec::new(),
+            started_at_unix: 0,
+            last_activity_unix: 0,
+            last_error: None,
+        });
+        board.members.push(crate::swarm::SwarmMember {
+            name: "auditor".into(),
+            role: "tui".into(),
+            model: "m".into(),
+            state: crate::swarm::WorkerState::Working,
+            workspace: crate::swarm::SwarmWorkspace::Branch,
+            workdir: std::path::PathBuf::from("."),
+            branch: Some("kiko-swarm/auditor".into()),
+            is_worktree: true,
+            owned_files: vec!["src/tui/mod.rs".into()],
+            current_task: "check borders".into(),
+            current_tool: Some("read_file".into()),
+            step: 4,
+            max_steps: 24,
+            files_changed: vec!["src/tui/mod.rs".into()],
+            started_at_unix: 0,
+            last_activity_unix: 0,
+            last_error: None,
+        });
+        board.append_log("auditor", "tool_done", "read_file", Some("ok".into()), None);
+        board.post_kind("coordinator", "@auditor inspect borders", crate::swarm::SwarmPostKind::Brief, "main");
+        board.file_claims.insert("src/tui/mod.rs".into(), "auditor".into());
+
+        st.swarm_snapshot = Some(board);
+        st.swarm_ui.open = true;
+        for tab in [swarm_ui::SwarmViewTab::Board, swarm_ui::SwarmViewTab::Agents, swarm_ui::SwarmViewTab::Overview] {
+            st.swarm_ui.tab = tab;
+            let (sbuf, _) = render_buf(&mut st, 120, 32);
+            assert_rounded_border(&sbuf, 120, 32);
+            let stxt = buf_text(&sbuf);
+            assert!(stxt.contains("auditor"), "wide split-pane missing roster at {tab:?}");
+            assert!(!stxt.contains("ctrl+b close"), "must not duplicate ctrl+b close + esc");
+        }
+    }
+
+    #[test]
+    fn test_v260_mascot_large_on_80x24_and_monotonic_todos() {
+        let mut st = make_draw_state(ActivePanel::None);
+        st.mood = MascotMood::Thinking;
+        let (buf80, _) = render_buf(&mut st, 80, 24);
+        assert_rounded_border(&buf80, 80, 24);
+        // Large tier stage width is 26 inside outer border (col 78 is right border, inner ends at 77).
+        let txt80 = buf_text(&buf80);
+        assert!(txt80.contains("thinking") || txt80.contains("reasoning") || txt80.contains("analyzing") || txt80.contains("evaluating") || txt80.contains("synthesizing") || txt80.contains("calculating") || txt80.contains("deciphering") || txt80.contains("untangling") || txt80.contains("weighing") || txt80.contains("tracing") || txt80.contains("resolving") || txt80.contains("sorting") || txt80.contains("parsing") || txt80.contains("checking") || txt80.contains("distilling") || txt80.contains("figuring"), "80x24 mascot caption missing: {txt80}");
+
+        // Monotonic behavior across h = 13..16 with todos: taller terminal never crashes or corrupts borders.
+        st.todos = vec![TodoItem { text: "step 1".into(), status: TodoStatus::InProgress }];
+        for h in 13..=16u16 {
+            let (b, _) = render_buf(&mut st, 80, h);
+            assert_rounded_border(&b, 80, h);
+        }
     }
 }

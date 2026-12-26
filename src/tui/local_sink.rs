@@ -6,7 +6,7 @@ use crate::agent::sink::{
     SinkResult, StepKind, StepStatus, TodoItem,
 };
 use crate::config::{AgentProfile, VoiceConfig};
-use crate::swarm::SwarmBoard;
+use crate::swarm::{SwarmBoard, SwarmControlHandle};
 use crate::tui::mascot::MascotMood as UiMood;
 use crate::tui::{
     ConfirmAction as UiConfirmAction, ExitLogData as UiExitLogData, KikoUi,
@@ -26,6 +26,7 @@ pub(crate) fn map_mood(m: MascotMood) -> UiMood {
         MascotMood::Planning => UiMood::Planning,
         MascotMood::Reading => UiMood::Reading,
         MascotMood::Working => UiMood::Working,
+        MascotMood::Editing => UiMood::Editing,
         MascotMood::Testing => UiMood::Testing,
         MascotMood::Swarm => UiMood::Swarm,
         MascotMood::Happy => UiMood::Success,
@@ -101,6 +102,9 @@ impl SessionSink for LocalTuiSink {
     }
     fn set_swarm_board(&mut self, board: Option<Arc<Mutex<SwarmBoard>>>) {
         self.ui.set_swarm_board(board);
+    }
+    fn set_swarm_handle(&mut self, handle: Option<SwarmControlHandle>) {
+        self.ui.set_swarm_handle(handle);
     }
     fn set_chat_history(&mut self, turns: Vec<kiko_protocol::ChatTurnDto>, interrupted: bool) {
         self.ui.set_chat_history(turns, interrupted);

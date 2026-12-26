@@ -284,7 +284,7 @@ impl SudoSession {
             let hint = if attempt == 0 {
                 "cached in memory for 5m · works across piped commands · never saved"
             } else {
-                "wrong password — try again (esc to skip)"
+                "wrong password, try again (esc to skip)"
             };
             let Some(mut pw) = ui
                 .prompt_text_backable(
@@ -389,10 +389,25 @@ impl SessionRuntime {
                 cfg.clone(),
                 self.sandbox.clone(),
             );
-            ui.set_swarm_board(Some(Arc::clone(&srt.board)));
+            ui.set_swarm_handle(Some(srt.control_handle()));
             self.swarm = Some(srt);
         }
         self.swarm.as_mut().unwrap()
+    }
+
+    fn drain_swarm_unread(&mut self, messages: &mut Vec<Message>) {
+        if let Some(ref mut srt) = self.swarm {
+            srt.process_pending_commands();
+            let unread = srt.drain_coordinator_unread();
+            if !unread.is_empty() {
+                let text = unread
+                    .iter()
+                    .map(|p| format!("- #{} [{}] {}: {}", p.id, p.kind.label(), p.author, p.content))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                messages.push(Message::user(format!("[Swarm board updates]\n{text}")));
+            }
+        }
     }
 
     async fn connect_single_mcp(&mut self, sc: &crate::config::McpServerConfig) -> Result<usize> {
@@ -1341,6 +1356,7 @@ async fn run_loop<S: SessionSink>(
                 )));
             }
         }
+        rt.drain_swarm_unread(messages);
 
         let pinned_rules = memory_store.core_rules_block();
         let compact_ctx = trim::CompactionContext {
@@ -1451,8 +1467,29 @@ async fn run_loop<S: SessionSink>(
                     .wait_for(None, true, ui, output_store, session_log)
                     .await?;
                 messages.push(Message::user(format!(
-                    "[Background research completed before finalizing — incorporate these findings]\n{results}"
+                    "[Background research completed before finalizing, incorporate these findings]\n{results}"
                 )));
+                continue 'step;
+            }
+            if rt.swarm.as_ref().is_some_and(|s| s.has_active_workers()) {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+                let board = Arc::clone(&rt.swarm.as_ref().unwrap().board);
+                let _ = ui
+                    .wait_while_polling(MascotMood::Swarm, |_| {
+                        let any_working = board
+                            .lock()
+                            .map(|b| b.members.iter().any(|m| m.name != "coordinator" && m.state == crate::swarm::WorkerState::Working))
+                            .unwrap_or(false);
+                        !any_working || std::time::Instant::now() >= deadline
+                    })
+                    .await;
+                rt.drain_swarm_unread(messages);
+                if let Some(ref mut srt) = rt.swarm {
+                    let st = srt.handle_tool(&serde_json::json!({"action": "status"}), messages).unwrap_or_default();
+                    messages.push(Message::user(format!(
+                        "[Swarm workers are active or just reported back; review status before finishing]\n{st}"
+                    )));
+                }
                 continue 'step;
             }
             if step_idx == 0 && !*title_set_by_llm {
@@ -1661,7 +1698,7 @@ async fn run_loop<S: SessionSink>(
                 messages.push(Message::tool_result(
                     call.id,
                     call.name,
-                    "Error: architect mode is strictly read-only. Switch to build or persist mode to edit files, run mutating commands, or spawn swarm workers.".to_string(),
+                    "Error: architect mode is strictly read-only. Switch to build mode to edit files, run mutating commands, or spawn swarm workers.".to_string(),
                 ));
                 continue;
             }
@@ -2146,6 +2183,7 @@ async fn run_loop<S: SessionSink>(
                 }
 
                 "edit_file" => {
+                    ui.set_mood(MascotMood::Editing);
                     let path_str = str_arg(args, "path");
                     let old_text = str_arg(args, "old_text");
                     let new_text = str_arg(args, "new_text");
@@ -2809,6 +2847,42 @@ async fn run_loop<S: SessionSink>(
                         }
                         continue 'step;
                     }
+                    if rt.swarm.as_ref().is_some_and(|s| s.has_active_workers()) {
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+                        let board = Arc::clone(&rt.swarm.as_ref().unwrap().board);
+                        let _ = ui
+                            .wait_while_polling(MascotMood::Swarm, |_| {
+                                let any_working = board
+                                    .lock()
+                                    .map(|b| b.members.iter().any(|m| m.name != "coordinator" && m.state == crate::swarm::WorkerState::Working))
+                                    .unwrap_or(false);
+                                !any_working || std::time::Instant::now() >= deadline
+                            })
+                            .await;
+                        rt.drain_swarm_unread(messages);
+                        let st = rt
+                            .swarm
+                            .as_mut()
+                            .and_then(|s| s.handle_tool(&serde_json::json!({"action": "status"}), messages).ok())
+                            .unwrap_or_default();
+                        messages.push(Message::tool_result(
+                            call.id,
+                            call.name,
+                            format!(
+                                "Swarm workers were still running. Review their updates, merge/verify changes, then call finish again:\n{st}"
+                            ),
+                        ));
+                        for rem in &sibling_calls {
+                            if !messages.iter().any(|m| m.tool_call_id.as_deref() == Some(&rem.id)) {
+                                messages.push(Message::tool_result(
+                                    rem.id.clone(),
+                                    rem.name.clone(),
+                                    "Deferred until swarm updates are reviewed.",
+                                ));
+                            }
+                        }
+                        continue 'step;
+                    }
                     let summary = str_arg_or(args, "summary", "All done!");
                     if rt.agent_profile == AgentProfile::Coder && rt.persist_active {
                         if let Some(nudge) = check_persistent_gates(
@@ -2920,6 +2994,7 @@ async fn run_loop<S: SessionSink>(
                 }
 
                 "write_file" => {
+                    ui.set_mood(MascotMood::Editing);
                     let p = str_arg(args, "path");
                     let content = str_arg(args, "content");
                     let lbl = str_arg_or(args, "label", &format!("writing {p}"));
@@ -3014,6 +3089,7 @@ async fn run_loop<S: SessionSink>(
                 }
 
                 "apply_patch" => {
+                    ui.set_mood(MascotMood::Editing);
                     let patch = str_arg(args, "patch");
                     let lbl = str_arg_or(args, "label", "applying patch");
                     let mut sandbox_err: Option<String> = None;
@@ -3340,20 +3416,52 @@ async fn run_loop<S: SessionSink>(
                 }
 
                 "swarm" => {
-                    let srt = rt.ensure_swarm(config, ui);
+                    let action = str_arg(args, "action");
                     ui.set_mood(MascotMood::Swarm);
-                    let msg = match srt.handle_tool(args, messages) {
-                        Ok(s) => s,
-                        Err(e) => format!("swarm error: {e}"),
+                    let msg = if action == "wait" {
+                        let timeout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(45).clamp(1, 180);
+                        let srt = rt.ensure_swarm(config, ui);
+                        let board = Arc::clone(&srt.board);
+                        let start_posts = board.lock().map(|b| b.posts.len()).unwrap_or(0);
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+                        ui.wait_while_polling(MascotMood::Swarm, |_| {
+                            let Ok(b) = board.lock() else { return true };
+                            let any_working = b
+                                .members
+                                .iter()
+                                .any(|m| m.name != "coordinator" && m.state == crate::swarm::WorkerState::Working);
+                            let new_coord_post = b.posts.iter().skip(start_posts).any(|p| {
+                                !p.author.eq_ignore_ascii_case("coordinator")
+                                    && (p.mentions.iter().any(|m| m == "coordinator" || m == "all")
+                                        || p.author.eq_ignore_ascii_case("user"))
+                            });
+                            !any_working || new_coord_post || std::time::Instant::now() >= deadline
+                        })
+                        .await?;
+                        match srt.handle_tool(args, messages) {
+                            Ok(s) => s,
+                            Err(e) => format!("swarm error: {e}"),
+                        }
+                    } else {
+                        let srt = rt.ensure_swarm(config, ui);
+                        match srt.handle_tool(args, messages) {
+                            Ok(s) => s,
+                            Err(e) => format!("swarm error: {e}"),
+                        }
                     };
-                    ui.push_completed_step(StepKind::Check, StepStatus::Done, "swarm", Some(str_arg(args, "action")), None);
+                    ui.push_completed_step(StepKind::Check, StepStatus::Done, "swarm", Some(action), None);
                     messages.push(Message::tool_result(call.id, call.name, msg));
                 }
 
                 "post_board" => {
                     let msg_txt = str_arg(args, "message");
+                    let kind = args
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .map(crate::swarm::SwarmPostKind::from_str_lossy)
+                        .unwrap_or(crate::swarm::SwarmPostKind::Chat);
                     if let Some(ref srt) = rt.swarm {
-                        let res = srt.post_board("coordinator", &msg_txt);
+                        let res = srt.post_board_kind("coordinator", &msg_txt, kind);
                         messages.push(Message::tool_result(call.id, call.name, res));
                     } else {
                         messages.push(Message::tool_result(call.id, call.name, "Swarm is not active. Call `swarm(action=\"title\", ...)` first."));
@@ -3475,6 +3583,7 @@ async fn run_loop<S: SessionSink>(
                 )));
             }
         }
+        rt.drain_swarm_unread(messages);
     }
 
     Ok(FinalSummary {
@@ -3617,7 +3726,7 @@ async fn check_persistent_gates<S: SessionSink>(
                     config.clone(),
                     rt.cwd.clone(),
                     rt.sandbox.clone(),
-                    guard.clone_readonly(),
+                    guard.clone(),
                     user_prompt.to_string(),
                     all_changes.to_vec(),
                 ),
@@ -3783,10 +3892,14 @@ async fn run_blind_verifier_subagent(
                         .unwrap_or_else(|e| format!("Error: {e}"))
                 }
                 "list_dir" => {
-                    let p = tc.arguments.get("path").and_then(|v| v.as_str());
-                    let d = tc.arguments.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
-                    coder_tools::list_dir_tree(&cwd, p, d)
-                        .unwrap_or_else(|e| format!("Error: {e}"))
+                    let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                    if let Err(e) = sandbox.resolve_path(std::path::Path::new(&cwd), p, false) {
+                        format!("Blocked: {e}")
+                    } else {
+                        let d = tc.arguments.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                        coder_tools::list_dir_tree(&cwd, Some(p), d)
+                            .unwrap_or_else(|e| format!("Error: {e}"))
+                    }
                 }
                 "check_system" => {
                     let cmd = tc.arguments.get("command").and_then(|v| v.as_str()).unwrap_or("");

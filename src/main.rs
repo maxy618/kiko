@@ -378,10 +378,8 @@ async fn run_main() -> Result<()> {
                     println!("Path     : {}", path.display());
                     println!("Provider : {}", cfg.provider.preset().display_name);
                     println!("Model    : {}", cfg.model);
-                    println!("Profile  : {} ({})", cfg.profile.display_name(), match cfg.profile {
-                        AgentProfile::Assistant => cfg.assistant_depth.display_name(),
-                        AgentProfile::Coder => cfg.coder_mode.display_name(),
-                    });
+                    println!("Assistant: {}", cfg.assistant_depth.display_name());
+                    println!("Coder    : {}", cfg.coder_mode.display_name());
                     println!("Effort   : {}", cfg.reasoning_effort.display_name());
                     println!("Approval : {} ({})", cfg.approval_mode.display_name(), cfg.approval_mode.hint());
                     println!("Search   : {} ({})", cfg.search.provider.display_name(), if cfg.search.enabled { "auto on" } else { "off" });
@@ -403,7 +401,7 @@ async fn run_main() -> Result<()> {
                     println!("Custom   : {} saved", cfg.custom_models.len());
                     println!(
                         "Voice    : {} ({}, {})",
-                        cfg.voice.model.display_name(),
+                        if kiko::voice::is_voice_ready(cfg.voice.model) { "ready" } else { "not downloaded" },
                         cfg.voice.language,
                         config::hotkey_display(&cfg.voice.hotkey)
                     );
@@ -876,7 +874,7 @@ async fn run_undo_cli(
         .unwrap_or((true, config::UiTheme::default()));
     let mut ui = KikoUi::new_anchored(
         profile.short_distro(),
-        "undo".to_string(),
+        String::new(),
         cfg_mascot,
         cfg_theme,
         anchor_origin_y,

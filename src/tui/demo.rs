@@ -69,7 +69,6 @@ pub async fn run_demo(
 
     let flow: std::result::Result<FinalSummary, UiError> = if complex {
         async {
-            // Phase 1: visible `planning...` state + scrambling title before checklist appears
             let _ = ui
                 .run_with_spinner(
                     MascotMood::Planning,
@@ -101,14 +100,13 @@ pub async fn run_demo(
                     .collect()
             };
 
-            // Phase 2: step 1 — Audit
             ui.set_todos(None, make_plan(0));
             ui.push_trace_with_output(
                 StepKind::Todo,
                 StepStatus::Done,
                 "5 steps",
                 Some("multi-step turbo boost change".to_string()),
-                Some("● 1. Audit — inspect sysfs driver\n○ 2. Search — verify persistence\n○ 3. Method — pick backend\n○ 4. Service — propose config\n○ 5. Verify — check result".to_string()),
+                Some("● 1. Audit: inspect sysfs driver\n○ 2. Search: verify persistence\n○ 3. Method: pick backend\n○ 4. Service: propose config\n○ 5. Verify: check result".to_string()),
             );
             let audit_cmd = "ls /sys/devices/system/cpu/intel_pstate/no_turbo /sys/devices/system/cpu/cpufreq/boost 2>/dev/null || echo 'acpi-cpufreq'";
             let audit_out = ui
@@ -129,7 +127,6 @@ pub async fn run_demo(
                 Some(audit_out),
             );
 
-            // Phase 3: step 2 — Search & Read
             ui.set_todos(None, make_plan(1));
             let _ = ui
                 .run_with_spinner(
@@ -166,7 +163,6 @@ pub async fn run_demo(
                 Some("Write 1 to /sys/devices/system/cpu/intel_pstate/no_turbo using systemd-tmpfiles or a oneshot service.".to_string()),
             );
 
-            // Phase 4: step 3 — Method (slides `2. Search` crossed-out left, `● 3. Method` active)
             ui.set_todos(None, make_plan(2));
             let answers = ui
                 .ask_poll_batch(vec![
@@ -212,7 +208,6 @@ pub async fn run_demo(
             };
             ui.push_note(StepKind::Ask, StepStatus::Done, format!("chose {choice}"));
 
-            // Phase 5: step 4 — Service (slides `3. Method` crossed-out left, `● 4. Service` active)
             ui.set_todos(None, make_plan(3));
             let demo_cmd = if choice.to_lowercase().contains("systemd") {
                 "sudo systemctl enable --now disable-turbo.service".to_string()
@@ -245,7 +240,7 @@ pub async fn run_demo(
                     is_error: false,
                 },
                 ConfirmAction::Skip => FinalSummary {
-                    summary: "Skipped — no changes made.".to_string(),
+                    summary: "Skipped, no changes made.".to_string(),
                     changes: Vec::new(),
                     next_tip: Some("kiko".to_string()),
                     is_error: false,
@@ -255,7 +250,6 @@ pub async fn run_demo(
         .await
     } else {
         async {
-            // Simple mode: NO todo list!
             ui.push_trace(
                 StepKind::Think,
                 StepStatus::Done,
@@ -378,7 +372,7 @@ pub async fn run_demo(
                     is_error: false,
                 },
                 ConfirmAction::Skip => FinalSummary {
-                    summary: "Skipped — no changes made.".to_string(),
+                    summary: "Skipped, no changes made.".to_string(),
                     changes: Vec::new(),
                     next_tip: Some("kiko".to_string()),
                     is_error: false,

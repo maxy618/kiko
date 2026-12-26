@@ -116,7 +116,11 @@ async fn setup_voice_step(ui: &mut KikoUi, cfg: &mut Config) -> UiResult<bool> {
             } else {
                 "Download whisper model now".to_string()
             },
-            hint: Some(format!("{} (~186 MB)", cfg.voice.model.display_name())),
+            hint: Some(if ready {
+                "installed · configure language & hotkey".to_string()
+            } else {
+                format!("~{} MB download on demand", cfg.voice.model.approx_mb())
+            }),
         },
     ];
     match ui
@@ -142,7 +146,7 @@ pub async fn run_setup_wizard(profile: &SystemProfile) -> UiResult<Config> {
 
     let mut ui = KikoUi::new_anchored(
         profile.short_distro(),
-        "setup".to_string(),
+        String::new(),
         true,
         cfg.ui.theme,
         None,

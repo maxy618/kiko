@@ -8,11 +8,12 @@ use crate::memory::{MemoryStore, MemoryTier};
 use crate::plugins::PluginRegistry;
 use crate::sandbox::SandboxEnforcer;
 use crate::session::{SavedSession, SessionStore};
+use crate::swarm::SwarmControlHandle;
 use crate::sysprobe::SystemProfile;
 use kiko_protocol::{
     ActiveSessionSummary, ClientMethod, ClientRequest, HealthResponse, InteractionPrompt,
     InteractionReply, MoodDto, ServerMessage, SessionEvent, SessionStateSnapshot,
-    StartSessionParams, PROTOCOL_VERSION,
+    StartSessionParams, SwarmControlActionDto, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -30,6 +31,7 @@ pub struct ActiveSession {
     pub snapshot: Mutex<SessionStateSnapshot>,
     pub tx: broadcast::Sender<ServerMessage>,
     pending: Mutex<Option<PendingInteraction>>,
+    swarm_ctrl: Mutex<Option<SwarmControlHandle>>,
     pub cancel_tx: watch::Sender<bool>,
     seq: AtomicU64,
     next_req: AtomicU64,
@@ -65,6 +67,7 @@ impl ActiveSession {
             snapshot: Mutex::new(snapshot),
             tx,
             pending: Mutex::new(None),
+            swarm_ctrl: Mutex::new(None),
             cancel_tx,
             seq: AtomicU64::new(0),
             next_req: AtomicU64::new(0),
@@ -516,6 +519,12 @@ impl SessionManager {
                 interaction_tx,
                 cancel_rx,
             );
+            let a_sw = Arc::clone(&active_bg);
+            sink.set_swarm_register_cb(Arc::new(move |h| {
+                if let Ok(mut g) = a_sw.swarm_ctrl.lock() {
+                    *g = h;
+                }
+            }));
             sink.set_profile_badge(cfg.profile, &sub_mode);
             sink.emit_started(init_title, init_pending, pipe_lines);
 
@@ -638,6 +647,45 @@ impl SessionManager {
                         .resolve_interaction(&request_id, reply)
                         .map(|_| json!({ "accepted": true })),
                     None => Err(format!("Active session '{session_id}' not found")),
+                }
+            }
+            ClientMethod::SwarmPost {
+                session_id,
+                message,
+            } => {
+                let handle = self
+                    .sessions
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&session_id).cloned())
+                    .and_then(|s| s.swarm_ctrl.lock().ok().and_then(|g| g.clone()));
+                match handle {
+                    Some(h) if !message.trim().is_empty() => {
+                        let post = h.post_user_message(&message);
+                        Ok(json!({ "posted": true, "id": post.id }))
+                    }
+                    Some(_) => Err("Message cannot be empty".to_string()),
+                    None => Err(format!("No active swarm in session '{session_id}'")),
+                }
+            }
+            ClientMethod::SwarmControl { session_id, action } => {
+                let handle = self
+                    .sessions
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&session_id).cloned())
+                    .and_then(|s| s.swarm_ctrl.lock().ok().and_then(|g| g.clone()));
+                match handle {
+                    Some(h) => {
+                        match action {
+                            SwarmControlActionDto::KillWorker { name } => h.kill_worker(&name),
+                            SwarmControlActionDto::NudgeWorker { name, message } => {
+                                h.nudge_worker(&name, &message)
+                            }
+                        }
+                        Ok(json!({ "accepted": true }))
+                    }
+                    None => Err(format!("No active swarm in session '{session_id}'")),
                 }
             }
             ClientMethod::ListSessions => Ok(self.list_sessions_json()),

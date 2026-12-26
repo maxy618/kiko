@@ -5,13 +5,12 @@
 
 use crate::agent::guard::ImpactLevel;
 use crate::config::{AgentProfile, VoiceConfig};
-use crate::swarm::{SwarmBoard, WorkerState};
+use crate::swarm::{SwarmBoard, SwarmControlHandle, SwarmEvent};
 use crate::undo::DiffLine;
 use kiko_protocol::{
     ChatTurnDto, DiffLineDto, DiffLineKindDto, ExitLogDto, ImpactLevelDto, InteractionPrompt,
     InteractionReply, MoodDto, PollAnswerDto, PollOptionDto, PollQuestionDto, SessionEvent,
-    StepKindDto, StepStatusDto, SwarmBoardDto, SwarmMemberDto, SwarmMessageDto, TodoItemDto,
-    TodoStatusDto, WorkerStateDto,
+    StepKindDto, StepStatusDto, SwarmBoardDto, TodoItemDto, TodoStatusDto,
 };
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -148,75 +147,11 @@ pub fn dto_to_diff_lines(lines: &[DiffLineDto]) -> Vec<DiffLine> {
 }
 
 pub fn swarm_board_to_dto(board: &SwarmBoard) -> SwarmBoardDto {
-    SwarmBoardDto {
-        title: board.title.clone(),
-        goal: board.goal.clone(),
-        members: board
-            .members
-            .iter()
-            .map(|m| SwarmMemberDto {
-                name: m.name.clone(),
-                model: m.model.clone(),
-                state: match m.state {
-                    WorkerState::Waiting => WorkerStateDto::Waiting,
-                    WorkerState::Working => WorkerStateDto::Working,
-                    WorkerState::Killed => WorkerStateDto::Killed,
-                },
-                workspace: m.workspace.display_name().to_string(),
-                workdir: m.workdir.to_string_lossy().to_string(),
-                branch: m.branch.clone(),
-                parent: String::new(),
-                is_worktree: m.is_worktree,
-            })
-            .collect(),
-        messages: board
-            .posts
-            .iter()
-            .map(|p| SwarmMessageDto {
-                id: p.id,
-                author: p.author.clone(),
-                mentions: p.mentions.clone(),
-                content: p.content.clone(),
-                timestamp_hms: p.timestamp_hms.clone(),
-            })
-            .collect(),
-    }
+    board.to_dto()
 }
 
 pub fn dto_to_swarm_board(dto: &SwarmBoardDto) -> SwarmBoard {
-    SwarmBoard {
-        title: dto.title.clone(),
-        goal: dto.goal.clone(),
-        members: dto
-            .members
-            .iter()
-            .map(|m| crate::swarm::SwarmMember {
-                name: m.name.clone(),
-                model: m.model.clone(),
-                state: match m.state {
-                    WorkerStateDto::Waiting => WorkerState::Waiting,
-                    WorkerStateDto::Working => WorkerState::Working,
-                    WorkerStateDto::Stopped => WorkerState::Waiting,
-                    WorkerStateDto::Killed => WorkerState::Killed,
-                },
-                workspace: crate::swarm::SwarmWorkspace::from_str_lossy(&m.workspace),
-                workdir: std::path::PathBuf::from(&m.workdir),
-                branch: m.branch.clone(),
-                is_worktree: m.is_worktree,
-            })
-            .collect(),
-        posts: dto
-            .messages
-            .iter()
-            .map(|p| crate::swarm::BoardPost {
-                id: p.id,
-                author: p.author.clone(),
-                mentions: p.mentions.clone(),
-                content: p.content.clone(),
-                timestamp_hms: p.timestamp_hms.clone(),
-            })
-            .collect(),
-    }
+    SwarmBoard::from_dto(dto)
 }
 
 /// Abstract frontend interface driven by `agent::runner`.
@@ -229,6 +164,7 @@ pub trait SessionSink {
     fn set_profile_badge(&mut self, profile: AgentProfile, sub_mode: &str);
     fn set_pipe_badge(&mut self, lines: Option<usize>);
     fn set_swarm_board(&mut self, board: Option<Arc<Mutex<SwarmBoard>>>);
+    fn set_swarm_handle(&mut self, _handle: Option<SwarmControlHandle>) {}
     fn set_chat_history(&mut self, turns: Vec<ChatTurnDto>, interrupted: bool);
     fn set_title_pending(&mut self, pending: bool);
     fn set_session_title(&mut self, title: String);
@@ -363,12 +299,21 @@ pub struct SessionEventSink {
         Arc<dyn Fn(InteractionPrompt) -> oneshot::Receiver<InteractionReply> + Send + Sync>,
     cancel_rx: watch::Receiver<bool>,
     swarm_board: Option<Arc<Mutex<SwarmBoard>>>,
-    last_swarm_sig: (String, Vec<(String, u8)>, usize),
+    swarm_sub: Option<tokio::task::JoinHandle<()>>,
+    swarm_register_cb: Option<Arc<dyn Fn(Option<SwarmControlHandle>) + Send + Sync>>,
     session_id: String,
     model: String,
     distro: String,
     profile_name: String,
     sub_mode: String,
+}
+
+impl Drop for SessionEventSink {
+    fn drop(&mut self) {
+        if let Some(h) = self.swarm_sub.take() {
+            h.abort();
+        }
+    }
 }
 
 impl SessionEventSink {
@@ -388,13 +333,21 @@ impl SessionEventSink {
             interaction_tx,
             cancel_rx,
             swarm_board: None,
-            last_swarm_sig: (String::new(), Vec::new(), 0),
+            swarm_sub: None,
+            swarm_register_cb: None,
             session_id,
             model,
             distro,
             profile_name: "assistant".to_string(),
             sub_mode: "auto".to_string(),
         }
+    }
+
+    pub fn set_swarm_register_cb(
+        &mut self,
+        cb: Arc<dyn Fn(Option<SwarmControlHandle>) + Send + Sync>,
+    ) {
+        self.swarm_register_cb = Some(cb);
     }
 
     pub fn emit_started(
@@ -424,18 +377,9 @@ impl SessionEventSink {
             return;
         };
         if let Ok(guard) = b.lock() {
-            let member_states: Vec<(String, u8)> = guard
-                .members
-                .iter()
-                .map(|m| (m.name.clone(), m.state as u8))
-                .collect();
-            let sig = (guard.title.clone(), member_states, guard.posts.len());
-            if sig != self.last_swarm_sig {
-                self.last_swarm_sig = sig;
-                (self.event_tx)(SessionEvent::SwarmBoardUpdated {
-                    board: swarm_board_to_dto(&guard),
-                });
-            }
+            (self.event_tx)(SessionEvent::SwarmBoardUpdated {
+                board: swarm_board_to_dto(&guard),
+            });
         }
     }
 
@@ -477,6 +421,50 @@ impl SessionSink for SessionEventSink {
     fn set_swarm_board(&mut self, board: Option<Arc<Mutex<SwarmBoard>>>) {
         self.swarm_board = board;
         self.sync_swarm_board();
+    }
+
+    fn set_swarm_handle(&mut self, handle: Option<SwarmControlHandle>) {
+        if let Some(prev) = self.swarm_sub.take() {
+            prev.abort();
+        }
+        if let Some(ref cb) = self.swarm_register_cb {
+            cb(handle.clone());
+        }
+        if let Some(h) = handle {
+            self.swarm_board = Some(Arc::clone(&h.board));
+            self.sync_swarm_board();
+            let mut rx = h.tx.subscribe();
+            let board = Arc::clone(&h.board);
+            let event_tx = Arc::clone(&self.event_tx);
+            self.swarm_sub = Some(tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(SwarmEvent::PostAdded(p)) => {
+                            event_tx(SessionEvent::SwarmPostAdded { post: p.to_dto() });
+                        }
+                        Ok(SwarmEvent::WorkerUpdated(m)) => {
+                            event_tx(SessionEvent::SwarmWorkerUpdated { member: m.to_dto() });
+                        }
+                        Ok(SwarmEvent::WorkerLogAppended(e)) => {
+                            event_tx(SessionEvent::SwarmWorkerLogAppended { entry: e.to_dto() });
+                        }
+                        Ok(SwarmEvent::OverviewUpdated) => {
+                            if let Ok(b) = board.lock() {
+                                event_tx(SessionEvent::SwarmBoardUpdated { board: b.to_dto() });
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Ok(b) = board.lock() {
+                                event_tx(SessionEvent::SwarmBoardUpdated { board: b.to_dto() });
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }));
+        } else {
+            self.swarm_board = None;
+        }
     }
 
     fn set_chat_history(&mut self, turns: Vec<ChatTurnDto>, interrupted: bool) {
@@ -653,12 +641,9 @@ impl SessionSink for SessionEventSink {
         });
     }
 
-    fn advance_tick(&mut self) {
-        self.sync_swarm_board();
-    }
+    fn advance_tick(&mut self) {}
 
     fn render(&mut self) -> SinkResult<()> {
-        self.sync_swarm_board();
         Ok(())
     }
 
@@ -666,7 +651,6 @@ impl SessionSink for SessionEventSink {
         if self.is_cancelled() {
             return Err(SinkError::Cancelled);
         }
-        self.sync_swarm_board();
         Ok(())
     }
 
@@ -704,7 +688,6 @@ impl SessionSink for SessionEventSink {
             if self.is_cancelled() {
                 return Err(SinkError::Cancelled);
             }
-            self.sync_swarm_board();
             if poll_fn(self) {
                 return Ok(());
             }

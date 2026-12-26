@@ -46,7 +46,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::Google,
         display_name: "Google Gemini",
-        short_desc: "free tier in AI Studio · fast & native tools",
+        short_desc: "free tier · native tools",
         api_style: ApiStyle::GeminiNative,
         default_base_url: "https://generativelanguage.googleapis.com/v1beta",
         env_var: "GEMINI_API_KEY",
@@ -56,7 +56,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::OpenRouter,
         display_name: "OpenRouter",
-        short_desc: "one key for many models · built-in or native search",
+        short_desc: "multi-provider model router",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://openrouter.ai/api/v1",
         env_var: "OPENROUTER_API_KEY",
@@ -66,7 +66,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::Groq,
         display_name: "Groq",
-        short_desc: "fast inference for terminal use",
+        short_desc: "low-latency inference",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.groq.com/openai/v1",
         env_var: "GROQ_API_KEY",
@@ -76,7 +76,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::OpenAi,
         display_name: "OpenAI",
-        short_desc: "GPT and o-series standard API",
+        short_desc: "GPT and o-series API",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.openai.com/v1",
         env_var: "OPENAI_API_KEY",
@@ -86,7 +86,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::Anthropic,
         display_name: "Anthropic",
-        short_desc: "Claude · strong coding & tool use",
+        short_desc: "Claude models",
         api_style: ApiStyle::AnthropicNative,
         default_base_url: "https://api.anthropic.com/v1",
         env_var: "ANTHROPIC_API_KEY",
@@ -96,7 +96,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::DeepSeek,
         display_name: "DeepSeek",
-        short_desc: "very cheap & strong reasoning",
+        short_desc: "low-cost reasoning API",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.deepseek.com/v1",
         env_var: "DEEPSEEK_API_KEY",
@@ -106,7 +106,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::Mistral,
         display_name: "Mistral",
-        short_desc: "fast European models + free experiment tier",
+        short_desc: "Mistral API",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.mistral.ai/v1",
         env_var: "MISTRAL_API_KEY",
@@ -116,7 +116,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::Xai,
         display_name: "xAI (Grok)",
-        short_desc: "Grok models via OpenAI-compatible API",
+        short_desc: "Grok models",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.x.ai/v1",
         env_var: "XAI_API_KEY",
@@ -126,7 +126,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::Cerebras,
         display_name: "Cerebras",
-        short_desc: "fast wafer-scale open models",
+        short_desc: "fast open models",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.cerebras.ai/v1",
         env_var: "CEREBRAS_API_KEY",
@@ -136,7 +136,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::Together,
         display_name: "Together AI",
-        short_desc: "open-weight models at scale",
+        short_desc: "open-weight model API",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "https://api.together.xyz/v1",
         env_var: "TOGETHER_API_KEY",
@@ -146,7 +146,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::Ollama,
         display_name: "Ollama (Local)",
-        short_desc: "100% local & private · no API key needed",
+        short_desc: "local server, no key",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "http://localhost:11434/v1",
         env_var: "OLLAMA_API_KEY",
@@ -156,7 +156,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::LmStudio,
         display_name: "LM Studio (Local)",
-        short_desc: "local OpenAI-compatible server on :1234",
+        short_desc: "local server on :1234",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "http://localhost:1234/v1",
         env_var: "LMSTUDIO_API_KEY",
@@ -166,7 +166,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         kind: ProviderKind::Custom,
         display_name: "Custom OpenAI-Compatible",
-        short_desc: "any custom base URL + model + optional key",
+        short_desc: "custom URL, model, optional key",
         api_style: ApiStyle::OpenAiCompat,
         default_base_url: "http://localhost:8000/v1",
         env_var: "KIKO_API_KEY",
@@ -355,16 +355,16 @@ impl UiTheme {
 
     pub fn hint(self) -> &'static str {
         match self {
-            UiTheme::TokyoNight => "deep indigo canvas, electric blue & violet",
-            UiTheme::Catppuccin => "mocha pastel mauve, lavender & teal",
-            UiTheme::Dracula => "classic dark purple, pink & cyan",
-            UiTheme::Monokai => "warm charcoal, vibrant magenta, lime & gold",
-            UiTheme::AyuDark => "deep obsidian, warm amber & sky cyan",
-            UiTheme::Darcula => "JetBrains charcoal, burnt orange & steel blue",
-            UiTheme::Gruvbox => "retro warm dark, orange, olive & mustard",
-            UiTheme::Nord => "arctic frost slate, glacier cyan & aurora",
-            UiTheme::RosePine => "muted plum twilight, rose, gold & foam",
-            UiTheme::OneDark => "Atom slate dark, crisp blue, purple & sage",
+            UiTheme::TokyoNight => "indigo, blue, violet",
+            UiTheme::Catppuccin => "mocha mauve, lavender",
+            UiTheme::Dracula => "dark purple, pink, cyan",
+            UiTheme::Monokai => "charcoal, magenta, lime",
+            UiTheme::AyuDark => "obsidian, amber, cyan",
+            UiTheme::Darcula => "charcoal, orange, blue",
+            UiTheme::Gruvbox => "warm dark, orange, olive",
+            UiTheme::Nord => "slate, glacier cyan",
+            UiTheme::RosePine => "plum, rose, foam",
+            UiTheme::OneDark => "slate, blue, purple",
         }
     }
 
@@ -655,14 +655,6 @@ impl UiTheme {
             diff_add_bg: mix_rgb(bg, green, 18),
             diff_del_bg: mix_rgb(bg, red, 18),
         }
-    }
-
-    pub fn accent_rgb(self) -> (u8, u8, u8) {
-        self.theme_palette().accent
-    }
-
-    pub fn accent_soft_rgb(self) -> (u8, u8, u8) {
-        self.theme_palette().accent_soft
     }
 
     /// Harmonized `(body, eyes, feet)` RGB palette decoupled from agent profile/mode.
@@ -973,7 +965,7 @@ pub enum VoiceModelSize {
 
 impl VoiceModelSize {
     pub fn display_name(self) -> &'static str {
-        "small"
+        "whisper"
     }
 
     pub fn filename(self) -> &'static str {
@@ -1067,10 +1059,16 @@ pub fn format_captured_key(key: &crossterm::event::KeyEvent) -> Option<String> {
         KeyCode::Char(c) if c.is_ascii_alphabetic() => {
             let lc = c.to_ascii_lowercase();
             if key.modifiers.contains(KeyModifiers::CONTROL)
-                && !matches!(lc, 'c' | 'o' | 'e' | 'p' | 'a' | 'w' | 't' | 'k' | 'g' | 'b')
+                && !matches!(
+                    lc,
+                    'c' | 'o' | 'e' | 'p' | 'a' | 'w' | 't' | 'k' | 'g' | 'b'
+                        | 'r' | 'i' | 'm' | 'j' | 'h' | 's' | 'q' | 'z' | 'd'
+                )
             {
                 Some(format!("ctrl+{lc}"))
-            } else if key.modifiers.contains(KeyModifiers::ALT) {
+            } else if key.modifiers.contains(KeyModifiers::ALT)
+                && !matches!(lc, 'a' | 'm' | 'e')
+            {
                 Some(format!("alt+{lc}"))
             } else {
                 None

@@ -1035,7 +1035,7 @@ async fn read_inline_action_with_toggles(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x9E37_79B9_7F4A_7C15);
-    let mut walker = WalkerState::new(seed, (init_w as isize / 3).max(4), init_w as usize);
+    let mut walker = WalkerState::new(seed, (init_w.saturating_sub(4) as isize / 3).max(4), init_w.saturating_sub(4) as usize);
     let mut voice_state = BarVoiceState::Idle;
     let mut status_notice: Option<(String, Instant)> = None;
     let mut ac_selected: usize = 0;
@@ -1217,7 +1217,7 @@ async fn read_inline_action_with_toggles(
                             needs_redraw = true;
                         }
                         Event::Resize(w, _h) => {
-                            walker.clamp_to_width(w as usize);
+                            walker.clamp_to_width(w.saturating_sub(4) as usize);
                             needs_redraw = true;
                         }
                         _ => {}
@@ -1368,7 +1368,7 @@ async fn read_inline_action_with_toggles(
                             *profile = profile.toggle();
                             ac_selected = 0;
                             walker.trigger_reaction(profile.display_name());
-                        } else if is_ctrl(&key, 'g') || is_alt(&key, 'm') {
+                        } else if is_ctrl(&key, 'g') {
                             let quip = match *profile {
                                 AgentProfile::Assistant => {
                                     *depth = depth.next();
@@ -1385,7 +1385,7 @@ async fn read_inline_action_with_toggles(
                             *approval = approval.next();
                             walker.trigger_reaction(approval.display_name());
                             persist_toggles(*depth, *coder_mode, *effort, *approval);
-                        } else if is_ctrl(&key, 't') || is_alt(&key, 'e') {
+                        } else if is_ctrl(&key, 't') {
                             if allowed_efforts.len() <= 1 {
                                 *effort = ReasoningEffort::Default;
                                 status_notice = Some((
@@ -1415,7 +1415,7 @@ async fn read_inline_action_with_toggles(
                                     }
                                 }
                             } else {
-                                let progress = DownloadProgress::new(voice_cfg.model.display_name());
+                                let progress = DownloadProgress::new("voice model");
                                 let p_clone = Arc::clone(&progress);
                                 let size = voice_cfg.model;
                                 let task = tokio::spawn(async move {
@@ -1525,7 +1525,7 @@ fn draw_fullscreen_prompt(
     let bg_rgb = rgb_str(pal.bg);
     let card_rgb = rgb_str(pal.surface_card);
     let active_rgb = rgb_str(pal.surface_active);
-    let keycap_rgb = rgb_str(pal.surface_keycap);
+    let _keycap_rgb = rgb_str(pal.surface_keycap);
     let face_rgb = rgb_str(pal.face_bg);
     let border_rgb = rgb_str(pal.border);
     let divider_rgb = rgb_str(pal.divider);
@@ -1576,10 +1576,20 @@ fn draw_fullscreen_prompt(
     };
 
     let dock_rows: u16 = if inner_w >= 72 { 2 } else if inner_w >= 44 { 3 } else { 2 };
-    let input_y = h.saturating_sub(2 + dock_rows + 1);
+    let input_y = h.saturating_sub(2 + dock_rows);
     let ground_y = input_y.saturating_sub(1);
     let sky_top_y = 3u16;
-    let show_walker = show_mascot && ground_y >= sky_top_y + 4;
+    let sky_h = ground_y.saturating_sub(sky_top_y);
+    let landing_tier = if show_mascot && sky_h >= 10 && inner_w >= 60 {
+        Some(crate::tui::mascot::MascotTier::Large)
+    } else if show_mascot && sky_h >= 8 && inner_w >= 44 {
+        Some(crate::tui::mascot::MascotTier::Medium)
+    } else if show_mascot && sky_h >= 4 {
+        Some(crate::tui::mascot::MascotTier::Small)
+    } else {
+        None
+    };
+    let show_walker = landing_tier.is_some();
 
     // Anchor right border explicitly at column `w` so no ANSI width quirk can notch the frame.
     let push_framed_row = |buf: &mut String, y: u16, content: &str, content_cols: usize| {
@@ -1601,7 +1611,7 @@ fn draw_fullscreen_prompt(
         "─".repeat(w_us.saturating_sub(2))
     );
 
-    // Row 1: header (priority: kiko, profile, sub_mode, pipe, distro, model)
+    // Row 1: header (dock below owns profile/sub_mode/model controls — no duplicate badges).
     let sub_lbl = match profile {
         AgentProfile::Assistant => depth.display_name(),
         AgentProfile::Coder => coder_mode.display_name(),
@@ -1617,19 +1627,9 @@ fn draw_fullscreen_prompt(
     );
     let mut used_h = 6usize;
     let distro_chip_w = 1 + distro_tag.width() + 2;
-    let prof_chip_w = 1 + profile.display_name().len() + 2;
-    let sub_chip_w = 1 + sub_lbl.len() + 2;
-    if inner_w >= used_h + distro_chip_w + prof_chip_w + sub_chip_w + 4 {
+    if inner_w >= used_h + distro_chip_w + 2 {
         header.push_str(&format!(" \x1b[1;38;2;{ink_rgb};48;2;{secondary_rgb}m {distro_tag} {reset}"));
         used_h += distro_chip_w;
-    }
-    if inner_w >= used_h + prof_chip_w {
-        header.push_str(&format!(" \x1b[1;38;2;{ink_rgb};48;2;{body_rgb}m {} {reset}", profile.display_name()));
-        used_h += prof_chip_w;
-    }
-    if inner_w >= used_h + sub_chip_w {
-        header.push_str(&format!(" \x1b[1;38;2;{sub_fg};48;2;{keycap_rgb}m {sub_lbl} {reset}"));
-        used_h += sub_chip_w;
     }
     if let Some(pl) = pipe_lines {
         let p_chip = format!(" pipe:{pl}L ");
@@ -1639,16 +1639,27 @@ fn draw_fullscreen_prompt(
         }
     }
     if show_mascot && !show_walker && used_h + 8 <= inner_w {
+        let spans = crate::tui::mascot::render_inline_face_spans(
+            if matches!(voice_state, BarVoiceState::Recording { .. }) {
+                crate::tui::mascot::MascotMood::Listening
+            } else {
+                crate::tui::mascot::MascotMood::Idle
+            },
+            mascot_prof,
+            theme,
+            tick,
+            seed as usize,
+        );
+        let expr = spans.get(2).map(|s| s.content.as_ref()).unwrap_or("•‿•");
         header.push_str(&format!(
-            " \x1b[38;2;{body_rgb}m▐\x1b[48;2;{face_rgb};1;38;2;{eye_rgb}m •‿• {reset}\x1b[38;2;{body_rgb}m▌{reset}"
+            " \x1b[38;2;{body_rgb}m▐\x1b[48;2;{face_rgb};1;38;2;{eye_rgb}m {expr} {reset}\x1b[38;2;{body_rgb}m▌{reset}"
         ));
         used_h += 8;
     }
-    let m_short = short_model_label(model_tag, if inner_w >= 110 { 32 } else { 20 });
-    let m_pill_w = m_short.width() + 2;
-    if inner_w > used_h + m_pill_w + 2 {
-        let gap = inner_w - used_h - m_pill_w;
-        header.push_str(&format!("{}\x1b[38;2;{muted_rgb};48;2;{keycap_rgb}m {m_short} {reset}", " ".repeat(gap)));
+    let ver_hdr = format!("v{}", env!("CARGO_PKG_VERSION"));
+    if inner_w > used_h + ver_hdr.len() + 2 {
+        let gap = inner_w - used_h - ver_hdr.len();
+        header.push_str(&format!("{}\x1b[38;2;{dim_rgb}m{ver_hdr}{reset}", " ".repeat(gap)));
         used_h = inner_w;
     }
     push_framed_row(&mut buf, 1, &header, used_h);
@@ -1660,10 +1671,6 @@ fn draw_fullscreen_prompt(
         "─".repeat(w_us.saturating_sub(2))
     );
 
-    // Prepare walker coordinates & optional restrained reaction bubble
-    let ww = crate::tui::mascot::MASCOT_WALKER_WIDTH;
-    let max_pad = inner_w.saturating_sub(ww + 1);
-    let pad = (walker.x.max(0) as usize).min(max_pad);
     let listening = matches!(voice_state, BarVoiceState::Recording { .. });
     let walker_mood = if listening {
         crate::tui::mascot::MascotMood::Listening
@@ -1673,19 +1680,26 @@ fn draw_fullscreen_prompt(
         crate::tui::mascot::MascotMood::Idle
     };
     let facing_right = matches!(walker.mode, WalkerMode::Stroll { goal_x, .. } if goal_x >= walker.x);
-    let (_, walker_rows) = crate::tui::mascot::render_walker_ansi(
+    let tier = landing_tier.unwrap_or(crate::tui::mascot::MascotTier::Small);
+    let (ww, walker_rows) = crate::tui::mascot::render_landing_mascot_ansi(
+        tier,
         walker_mood,
         mascot_prof,
         theme,
         tick,
+        seed as usize,
         facing_right,
         Some(pal.bg),
     );
-    let hop_off: u16 = if !listening && walker.hopping && ground_y >= sky_top_y + 4 { 1 } else { 0 };
-    let base_y = ground_y.saturating_sub(3 + hop_off);
+    let wh = walker_rows.len() as u16;
+    let max_pad = inner_w.saturating_sub(ww + 1);
+    let pad = (walker.x.max(0) as usize).min(max_pad);
+    let hop_off: u16 = if !listening && walker.hopping && ground_y >= sky_top_y + wh + 1 { 1 } else { 0 };
+    let base_y = ground_y.saturating_sub(wh + hop_off);
     let quip_row: Option<(u16, usize, String, usize)> = if show_walker {
         walker.reaction.as_ref().and_then(|rx| {
-            let qy = base_y.checked_sub(1)?;
+            // Keep 1 blank breathing row above the mascot whenever sky height permits.
+            let qy = base_y.checked_sub(2).or_else(|| base_y.checked_sub(1))?;
             if qy < sky_top_y {
                 return None;
             }
@@ -1698,9 +1712,9 @@ fn draw_fullscreen_prompt(
         None
     };
 
-    // Prepare floating autocomplete popup anchored cleanly at fixed left X above ground_y.
+    // Floating autocomplete popup works even on short terminals (`ground_y > sky_top_y`).
     let mut popup_bounds: Option<(usize, usize)> = None;
-    let popup_lines: Vec<(u16, usize, usize, String)> = if !ac_items.is_empty() && ground_y > sky_top_y + 2 {
+    let popup_lines: Vec<(u16, usize, usize, String)> = if !ac_items.is_empty() && ground_y > sky_top_y {
         let max_body = ((ground_y - sky_top_y).saturating_sub(2) as usize).min(5).max(1);
         let sel = ac_selected.min(ac_items.len() - 1);
         let scroll = sel.saturating_sub(max_body.saturating_sub(1)).min(ac_items.len().saturating_sub(max_body));
@@ -1796,11 +1810,12 @@ fn draw_fullscreen_prompt(
                         return Some((bx, bw, format!("\x1b[38;2;{eye_rgb}m{bubble}{reset}")));
                     }
                 }
-                if sy >= base_y && sy < base_y + 3 {
+                if sy >= base_y && sy < base_y + wh {
                     let row_i = (sy - base_y) as usize;
                     Some((pad, ww, walker_rows[row_i].clone()))
                 } else if hop_off == 1 && sy == ground_y.saturating_sub(1) {
-                    Some((pad, ww, format!(" \x1b[38;2;{dim_rgb}m······{reset} ")))
+                    let dots = "·".repeat(ww.saturating_sub(2));
+                    Some((pad, ww, format!(" \x1b[38;2;{dim_rgb}m{dots}{reset} ")))
                 } else {
                     None
                 }
@@ -1827,17 +1842,23 @@ fn draw_fullscreen_prompt(
     }
 
     if ground_y > 1 && ground_y < input_y {
-        let mut g = String::with_capacity(inner_w * 2);
-        for col in 0..inner_w {
-            if (col + seed) % 19 == 0 {
-                g.push_str(&format!("\x1b[38;2;{dim_rgb}m╵{reset}"));
-            } else if (col + seed) % 13 == 0 {
-                g.push_str(&format!("\x1b[38;2;{border_rgb}m·{reset}"));
-            } else {
-                g.push_str(&format!("\x1b[38;2;{divider_rgb}m─{reset}"));
+        if let Some(n) = notice {
+            let ns = truncate_display_width(n, inner_w.saturating_sub(4));
+            let badge = format!("\x1b[38;2;{amber_rgb}m! {ns}{reset}");
+            push_framed_row(&mut buf, ground_y, &badge, 2 + ns.width());
+        } else {
+            let mut g = String::with_capacity(inner_w * 2);
+            for col in 0..inner_w {
+                if (col + seed) % 19 == 0 {
+                    g.push_str(&format!("\x1b[38;2;{dim_rgb}m╵{reset}"));
+                } else if (col + seed) % 13 == 0 {
+                    g.push_str(&format!("\x1b[38;2;{border_rgb}m·{reset}"));
+                } else {
+                    g.push_str(&format!("\x1b[38;2;{divider_rgb}m─{reset}"));
+                }
             }
+            push_framed_row(&mut buf, ground_y, &g, inner_w);
         }
-        push_framed_row(&mut buf, ground_y, &g, inner_w);
     }
 
     // Input row
@@ -1846,9 +1867,9 @@ fn draw_fullscreen_prompt(
             let (stage, dl, tot, pct) = progress.snapshot();
             let filled = (pct.min(100) as usize * 10) / 100;
             let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
-            let full_plain = format!("↓ {stage} {bar} {pct}% ({:.1}/{:.1} MiB)", dl as f64 / (1024.0 * 1024.0), tot as f64 / (1024.0 * 1024.0));
+            let full_plain = format!("↓ {stage} {bar} {pct}% ({:.1}/{:.1} MB)", dl as f64 / (1024.0 * 1024.0), tot as f64 / (1024.0 * 1024.0));
             if full_plain.width() <= inner_w {
-                let s = format!("\x1b[1;38;2;{red_rgb}m↓ {stage}{reset} \x1b[38;2;{eye_rgb}m{bar}{reset} {pct}% ({:.1}/{:.1} MiB)", dl as f64 / (1024.0 * 1024.0), tot as f64 / (1024.0 * 1024.0));
+                let s = format!("\x1b[1;38;2;{red_rgb}m↓ {stage}{reset} \x1b[38;2;{eye_rgb}m{bar}{reset} {pct}% ({:.1}/{:.1} MB)", dl as f64 / (1024.0 * 1024.0), tot as f64 / (1024.0 * 1024.0));
                 (s, full_plain.width())
             } else {
                 let compact = truncate_display_width(&format!("↓ {stage} {pct}%"), inner_w);
@@ -1887,11 +1908,7 @@ fn draw_fullscreen_prompt(
                 "ask anything, /research, or @mcp..."
             };
             let p_avail = inner_w.saturating_sub(4);
-            if let Some(n) = notice {
-                let ns = truncate_display_width(n, p_avail);
-                let nw = 2 + ns.width();
-                (format!("\x1b[1;38;2;{body_rgb}m»{reset} \x1b[38;2;{amber_rgb}m{ns}{reset}"), nw)
-            } else if state.is_empty() {
+            if state.is_empty() {
                 let cur = if (tick / 7) % 2 == 0 {
                     format!("\x1b[38;2;{eye_rgb}m▏{reset}")
                 } else {
@@ -2006,7 +2023,12 @@ fn draw_fullscreen_prompt(
         }
         push_framed_row(&mut buf, y1 + 1, &r2, r2_w);
     } else if inner_w >= 44 {
-        let r1 = format!("\x1b[38;2;{muted_rgb}mtab{reset} \x1b[1;38;2;{body_rgb}m{}{reset}  \x1b[38;2;{muted_rgb}mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}  \x1b[38;2;{muted_rgb}malt+a{reset} \x1b[38;2;{appr_rgb}m{appr_lbl}{reset}", profile.display_name());
+        let r1_plain = format!("tab {}  ctrl+g {sub_lbl}  alt+a {appr_lbl}", profile.display_name());
+        let r1 = if r1_plain.width() <= inner_w {
+            format!("\x1b[38;2;{muted_rgb}mtab{reset} \x1b[1;38;2;{body_rgb}m{}{reset}  \x1b[38;2;{muted_rgb}mctrl+g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset}  \x1b[38;2;{muted_rgb}malt+a{reset} \x1b[38;2;{appr_rgb}m{appr_lbl}{reset}", profile.display_name())
+        } else {
+            format!("\x1b[38;2;{muted_rgb}mtab{reset} \x1b[1;38;2;{body_rgb}m{}{reset} \x1b[38;2;{muted_rgb}m^g{reset} \x1b[38;2;{sub_fg}m{sub_lbl}{reset} \x1b[38;2;{muted_rgb}m!a{reset} \x1b[38;2;{appr_rgb}m{appr_lbl}{reset}", profile.display_name())
+        };
         let r2 = format!("\x1b[38;2;{muted_rgb}mctrl+k{reset} model  \x1b[38;2;{muted_rgb}mctrl+t{reset} {eff_lbl}");
         let r3 = format!("\x1b[38;2;{red_rgb}m{voice_badge}{reset} voice  \x1b[38;2;{muted_rgb}mctrl+p{reset} settings");
         push_framed_row(&mut buf, y1, &r1, strip_ansi_width(&r1));
@@ -2014,7 +2036,7 @@ fn draw_fullscreen_prompt(
         push_framed_row(&mut buf, y1 + 2, &r3, strip_ansi_width(&r3));
     } else {
         let r1 = format!("\x1b[38;2;{muted_rgb}mtab{reset} {}  \x1b[38;2;{appr_rgb}m{appr_lbl}{reset}", profile.display_name());
-        let r2 = format!("\x1b[38;2;{muted_rgb}mctrl+k{reset} mdl  \x1b[38;2;{muted_rgb}mctrl+p{reset} cfg");
+        let r2 = format!("\x1b[38;2;{muted_rgb}m^k{reset} mdl  \x1b[38;2;{muted_rgb}m^t{reset} {eff_lbl}  \x1b[38;2;{muted_rgb}m^p{reset} cfg");
         push_framed_row(&mut buf, y1, &r1, strip_ansi_width(&r1));
         push_framed_row(&mut buf, y1 + 1, &r2, strip_ansi_width(&r2));
     }

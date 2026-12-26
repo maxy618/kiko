@@ -432,12 +432,6 @@ fn parse_semver_full(s: &str) -> Option<(u64, u64, u64, Option<String>)> {
     Some((major, minor, patch, pre))
 }
 
-#[allow(dead_code)]
-fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
-    let (ma, mi, pa, _) = parse_semver_full(s)?;
-    Some((ma, mi, pa))
-}
-
 pub fn is_newer(remote: &str, local: &str) -> bool {
     match (parse_semver_full(remote), parse_semver_full(local)) {
         (Some((rma, rmi, rpa, rpre)), Some((lma, lmi, lpa, lpre))) => {
@@ -519,6 +513,6 @@ mod tests {
         assert!(!is_newer("1.0.0", "1.0.0"));
         assert!(is_newer("2.3.0", "2.3.0-rc1"));
         assert!(!is_newer("2.3.0-rc1", "2.3.0"));
-        assert_eq!(parse_semver("v1.2.3+build.4"), Some((1, 2, 3)));
+        assert_eq!(parse_semver_full("v1.2.3+build.4"), Some((1, 2, 3, None)));
     }
 }

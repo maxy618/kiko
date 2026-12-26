@@ -177,6 +177,18 @@ fn apply_event_to_ui(ui: &mut KikoUi, ev: &SessionEvent) {
         SessionEvent::SwarmBoardUpdated { board } => {
             ui.set_swarm_board(Some(Arc::new(Mutex::new(dto_to_swarm_board(board)))));
         }
+        SessionEvent::SwarmPostAdded { post } => {
+            let p = crate::swarm::BoardPost::from_dto(post);
+            ui.apply_swarm_post(p);
+        }
+        SessionEvent::SwarmWorkerUpdated { member } => {
+            let m = crate::swarm::SwarmMember::from_dto(member);
+            ui.apply_swarm_member(m);
+        }
+        SessionEvent::SwarmWorkerLogAppended { entry } => {
+            let e = crate::swarm::SwarmWorkerLogEntry::from_dto(entry);
+            ui.apply_swarm_log(e);
+        }
         SessionEvent::ChatHistoryUpdated { turns, interrupted } => {
             ui.set_chat_history(turns.clone(), *interrupted);
         }
@@ -437,6 +449,28 @@ pub async fn run_remote_session(
                 client.send_fire_and_forget(ClientMethod::CancelSession {
                     session_id: session_id.clone(),
                 });
+            }
+        }
+        for act in ui.take_pending_swarm_actions() {
+            match act {
+                super::swarm_ui::SwarmUiAction::PostMessage(message) => {
+                    client.send_fire_and_forget(ClientMethod::SwarmPost {
+                        session_id: session_id.clone(),
+                        message,
+                    });
+                }
+                super::swarm_ui::SwarmUiAction::KillWorker(name) => {
+                    client.send_fire_and_forget(ClientMethod::SwarmControl {
+                        session_id: session_id.clone(),
+                        action: kiko_protocol::SwarmControlActionDto::KillWorker { name },
+                    });
+                }
+                super::swarm_ui::SwarmUiAction::NudgeWorker { name, message } => {
+                    client.send_fire_and_forget(ClientMethod::SwarmControl {
+                        session_id: session_id.clone(),
+                        action: kiko_protocol::SwarmControlActionDto::NudgeWorker { name, message },
+                    });
+                }
             }
         }
 

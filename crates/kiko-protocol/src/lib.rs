@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const PROTOCOL_VERSION: &str = "2.2.0";
+pub const PROTOCOL_VERSION: &str = "2.6.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,6 +18,7 @@ pub enum MoodDto {
     Planning,
     Reading,
     Working,
+    Editing,
     Testing,
     Swarm,
     Waiting,
@@ -92,13 +93,65 @@ pub struct DiffLineDto {
 pub enum WorkerStateDto {
     Waiting,
     Working,
-    Stopped,
+    Done,
+    Stalled,
+    Error,
     Killed,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmPostKindDto {
+    Brief,
+    #[default]
+    Chat,
+    Question,
+    Handoff,
+    Claim,
+    Result,
+    Blocker,
+    Monitor,
+    User,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmWorkstreamDto {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub workers: Vec<String>,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmWorkerLogEntryDto {
+    pub seq: usize,
+    pub worker: String,
+    #[serde(default)]
+    pub timestamp_hms: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SwarmControlActionDto {
+    KillWorker { name: String },
+    NudgeWorker { name: String, message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwarmMemberDto {
     pub name: String,
+    #[serde(default)]
+    pub role: String,
     pub model: String,
     pub state: WorkerStateDto,
     #[serde(default)]
@@ -108,9 +161,25 @@ pub struct SwarmMemberDto {
     #[serde(default)]
     pub branch: Option<String>,
     #[serde(default)]
-    pub parent: String,
-    #[serde(default)]
     pub is_worktree: bool,
+    #[serde(default)]
+    pub owned_files: Vec<String>,
+    #[serde(default)]
+    pub current_task: String,
+    #[serde(default)]
+    pub current_tool: Option<String>,
+    #[serde(default)]
+    pub step: usize,
+    #[serde(default)]
+    pub max_steps: usize,
+    #[serde(default)]
+    pub files_changed: Vec<String>,
+    #[serde(default)]
+    pub started_at_unix: u64,
+    #[serde(default)]
+    pub last_activity_unix: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +188,10 @@ pub struct SwarmMessageDto {
     pub author: String,
     #[serde(default)]
     pub mentions: Vec<String>,
+    #[serde(default)]
+    pub kind: SwarmPostKindDto,
+    #[serde(default)]
+    pub channel: String,
     pub content: String,
     #[serde(default)]
     pub timestamp_hms: String,
@@ -131,9 +204,15 @@ pub struct SwarmBoardDto {
     #[serde(default)]
     pub goal: String,
     #[serde(default)]
+    pub workstreams: Vec<SwarmWorkstreamDto>,
+    #[serde(default)]
+    pub file_claims: Vec<(String, String)>,
+    #[serde(default)]
     pub members: Vec<SwarmMemberDto>,
     #[serde(default)]
     pub messages: Vec<SwarmMessageDto>,
+    #[serde(default)]
+    pub worker_logs: std::collections::BTreeMap<String, Vec<SwarmWorkerLogEntryDto>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,6 +460,15 @@ pub enum SessionEvent {
     SwarmBoardUpdated {
         board: SwarmBoardDto,
     },
+    SwarmPostAdded {
+        post: SwarmMessageDto,
+    },
+    SwarmWorkerUpdated {
+        member: SwarmMemberDto,
+    },
+    SwarmWorkerLogAppended {
+        entry: SwarmWorkerLogEntryDto,
+    },
     ChatHistoryUpdated {
         turns: Vec<ChatTurnDto>,
         #[serde(default)]
@@ -574,6 +662,31 @@ impl SessionStateSnapshot {
             SessionEvent::SwarmBoardUpdated { board } => {
                 self.swarm_board = Some(board.clone());
             }
+            SessionEvent::SwarmPostAdded { post } => {
+                let board = self.swarm_board.get_or_insert_with(SwarmBoardDto::default);
+                if !board.messages.iter().any(|m| m.id == post.id) {
+                    board.messages.push(post.clone());
+                }
+            }
+            SessionEvent::SwarmWorkerUpdated { member } => {
+                let board = self.swarm_board.get_or_insert_with(SwarmBoardDto::default);
+                if let Some(existing) = board.members.iter_mut().find(|m| m.name == member.name) {
+                    *existing = member.clone();
+                } else {
+                    board.members.push(member.clone());
+                }
+            }
+            SessionEvent::SwarmWorkerLogAppended { entry } => {
+                let board = self.swarm_board.get_or_insert_with(SwarmBoardDto::default);
+                let list = board.worker_logs.entry(entry.worker.clone()).or_default();
+                if !list.iter().any(|e| e.seq == entry.seq) {
+                    list.push(entry.clone());
+                    if list.len() > 120 {
+                        let drop_n = list.len() - 120;
+                        list.drain(0..drop_n);
+                    }
+                }
+            }
             SessionEvent::ChatHistoryUpdated { turns, interrupted } => {
                 self.turns = turns.clone();
                 self.interrupted = *interrupted;
@@ -652,6 +765,14 @@ pub enum ClientMethod {
         session_id: String,
         request_id: String,
         reply: InteractionReply,
+    },
+    SwarmPost {
+        session_id: String,
+        message: String,
+    },
+    SwarmControl {
+        session_id: String,
+        action: SwarmControlActionDto,
     },
     ListSessions,
     GetSession {
@@ -749,14 +870,17 @@ pub fn protocol_schema_json() -> Value {
         "sandbox_modes": ["host", "workspace_jail", "read_only"],
         "client_methods": [
             "hello", "health", "start_session", "attach_session", "cancel_session",
-            "respond_interaction", "list_sessions", "get_session", "list_active_sessions",
+            "respond_interaction", "swarm_post", "swarm_control",
+            "list_sessions", "get_session", "list_active_sessions",
             "get_system_info", "get_config", "update_config", "list_plugins",
             "list_memory", "remember_fact", "list_models", "shutdown"
         ],
         "server_events": [
             "session_started", "session_title_updated", "mood_changed",
             "step_pushed", "step_updated", "step_detail_set", "step_popped",
-            "note_pushed", "trace_pushed", "todos_updated", "swarm_board_updated",
+            "note_pushed", "trace_pushed", "todos_updated",
+            "swarm_board_updated", "swarm_post_added", "swarm_worker_updated",
+            "swarm_worker_log_appended",
             "chat_history_updated",
             "interaction_requested", "interaction_resolved",
             "session_finished", "session_cancelled"
@@ -936,5 +1060,101 @@ mod tests {
             },
         );
         assert_eq!(snap.title.as_deref(), Some("keep me"));
+    }
+
+    #[test]
+    fn incremental_swarm_events_and_control_rpcs_roundtrip() {
+        let mut snap = SessionStateSnapshot {
+            session_id: "s2".into(),
+            profile: "coder".into(),
+            sub_mode: "build".into(),
+            model: "m".into(),
+            distro: "fedora".into(),
+            title: None,
+            title_pending: false,
+            pipe_lines: None,
+            mood: MoodDto::Swarm,
+            steps: Vec::new(),
+            trace: Vec::new(),
+            todo_title: None,
+            todos: Vec::new(),
+            swarm_board: None,
+            turns: Vec::new(),
+            interrupted: false,
+            pending_interaction: None,
+            exit_log: None,
+            cancelled: false,
+            seq: 1,
+        };
+        snap.apply_event(
+            2,
+            &SessionEvent::SwarmWorkerUpdated {
+                member: SwarmMemberDto {
+                    name: "api".into(),
+                    role: "backend".into(),
+                    model: "m".into(),
+                    state: WorkerStateDto::Working,
+                    workspace: "branch".into(),
+                    workdir: "/tmp/w".into(),
+                    branch: Some("kiko-swarm/api".into()),
+                    is_worktree: true,
+                    owned_files: vec!["src/api.rs".into()],
+                    current_task: "build routes".into(),
+                    current_tool: Some("edit_file".into()),
+                    step: 3,
+                    max_steps: 24,
+                    files_changed: vec!["src/api.rs".into()],
+                    started_at_unix: 10,
+                    last_activity_unix: 20,
+                    last_error: None,
+                },
+            },
+        );
+        snap.apply_event(
+            3,
+            &SessionEvent::SwarmPostAdded {
+                post: SwarmMessageDto {
+                    id: 1,
+                    author: "api".into(),
+                    mentions: vec!["coordinator".into()],
+                    kind: SwarmPostKindDto::Result,
+                    channel: "main".into(),
+                    content: "@coordinator done".into(),
+                    timestamp_hms: "12:00:00".into(),
+                },
+            },
+        );
+        snap.apply_event(
+            4,
+            &SessionEvent::SwarmWorkerLogAppended {
+                entry: SwarmWorkerLogEntryDto {
+                    seq: 1,
+                    worker: "api".into(),
+                    timestamp_hms: "12:00:00".into(),
+                    kind: "tool_done".into(),
+                    label: "edit_file".into(),
+                    detail: Some("updated src/api.rs".into()),
+                    output: None,
+                },
+            },
+        );
+        let b = snap.swarm_board.as_ref().unwrap();
+        assert_eq!(b.members.len(), 1);
+        assert_eq!(b.messages.len(), 1);
+        assert_eq!(b.worker_logs.get("api").unwrap().len(), 1);
+
+        let req = ClientRequest {
+            id: "r9".into(),
+            method: ClientMethod::SwarmControl {
+                session_id: "s2".into(),
+                action: SwarmControlActionDto::NudgeWorker {
+                    name: "api".into(),
+                    message: "check tests".into(),
+                },
+            },
+        };
+        let raw = serde_json::to_string(&req).unwrap();
+        let back: ClientRequest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, req);
     }
 }

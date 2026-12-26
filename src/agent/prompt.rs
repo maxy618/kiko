@@ -513,7 +513,7 @@ pub fn build_tools(
     if agent_profile == AgentProfile::Coder {
         match coder_mode {
             CoderSubMode::Architect => {
-                tools.retain(|t| !matches!(t.name.as_str(), "edit_file" | "write_file" | "apply_patch" | "run_command" | "code_exec"));
+                tools.retain(|t| !matches!(t.name.as_str(), "edit_file" | "write_file" | "apply_patch" | "run_command" | "code_exec" | "swarm" | "post_board"));
             }
             CoderSubMode::Build => {}
         }

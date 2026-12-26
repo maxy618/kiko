@@ -243,18 +243,37 @@ pub fn swarm_tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "swarm".to_string(),
-            description: "Manage multi-agent swarm workers (title, status, models, add, model, kill).".to_string(),
+            description: "Manage multi-agent swarm workers (title, status, models, add, wait, diff, merge, model, kill).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "models", "add", "model", "kill", "title"] },
+                    "action": { "type": "string", "enum": ["status", "models", "add", "wait", "diff", "merge", "model", "kill", "title"] },
                     "name": { "type": "string" },
+                    "role": { "type": "string" },
                     "brief": { "type": "string" },
                     "title": { "type": "string" },
                     "goal": { "type": "string" },
                     "model": { "type": "string" },
                     "fork": { "type": "string" },
                     "workspace": { "type": "string", "enum": ["inherit", "share", "branch"] },
+                    "owned_files": { "type": "array", "items": { "type": "string" } },
+                    "done_criteria": { "type": "string" },
+                    "workstreams": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "title": { "type": "string" },
+                                "goal": { "type": "string" },
+                                "workers": { "type": "array", "items": { "type": "string" } },
+                                "status": { "type": "string" }
+                            },
+                            "required": ["title"]
+                        }
+                    },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 180 },
+                    "delete_after": { "type": "boolean" },
                     "n": { "type": "integer", "minimum": 1, "maximum": 6 },
                     "tasks": { "type": "array", "items": { "type": "string" } }
                 },
@@ -268,7 +287,8 @@ pub fn swarm_tool_defs() -> Vec<ToolDef> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "message": { "type": "string" }
+                    "message": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["chat", "brief", "question", "handoff", "claim", "result", "blocker"] }
                 },
                 "required": ["message"],
                 "additionalProperties": false
@@ -348,7 +368,7 @@ fn builtin_plugins() -> Vec<PluginDef> {
             aliases: Vec::new(),
             description: "Coordinator + parallel named workers on a shared @mention board with git worktrees.".into(),
             scope: PluginScope::All,
-            instructions: "## Workflow: /swarm\nUse `swarm(action=\"title\", title=..., goal=...)`, spawn focused named workers via `swarm(action=\"add\", name=..., workspace=\"share|branch|inherit\", brief=...)`, coordinate via `post_board(\"@worker ...\")`, and press `Ctrl+B` in the TUI to watch the live board. Kill workers once their work is landed.".into(),
+            instructions: "## Workflow: /swarm\n1. Set board overview via `swarm(action=\"title\", title=..., goal=..., workstreams=[...])`.\n2. Spawn focused workers with non-overlapping slices via `swarm(action=\"add\", name=..., role=..., owned_files=[...], done_criteria=..., workspace=\"branch|share|inherit\", brief=...)`.\n3. Coordinate peers with `post_board(\"@worker ...\", kind=\"chat|handoff|question\")`; workers can `@mention` each other and call `read_board`/`claim_file`.\n4. Call `swarm(action=\"wait\", timeout_secs=45)` to block cleanly until workers report back (never finish while workers are active).\n5. Inspect `swarm(action=\"diff\", name=...)`, land edits via `swarm(action=\"merge\", name=...)`, run final verification, and `kill` completed workers.".into(),
             tools: swarm_tool_defs(),
         },
         PluginDef {

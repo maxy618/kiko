@@ -42,7 +42,6 @@ pub struct PolicyGuard {
     pub approval_mode: ApprovalMode,
     pub workspace_root: Option<PathBuf>,
     pub asked_user_count: usize,
-    pub user_answers: Vec<String>,
     pub readonly_checks: usize,
     pub rejections: usize,
     pub backend_chosen_ever: bool,
@@ -84,7 +83,6 @@ impl PolicyGuard {
             approval_mode,
             workspace_root,
             asked_user_count: 0,
-            user_answers: Vec::new(),
             readonly_checks: 0,
             rejections: 0,
             backend_chosen_ever,
@@ -95,9 +93,8 @@ impl PolicyGuard {
         self.readonly_checks += 1;
     }
 
-    pub fn record_user_answer(&mut self, answer: String) {
+    pub fn record_user_answer(&mut self, _answer: String) {
         self.asked_user_count += 1;
-        self.user_answers.push(answer);
         self.backend_chosen_ever = true;
     }
 
@@ -107,10 +104,6 @@ impl PolicyGuard {
         }
         self.original_prompt = new_prompt;
         self.rejections = 0;
-    }
-
-    pub fn clone_readonly(&self) -> Self {
-        self.clone()
     }
 
     /// Strict allow/deny check for `check_system` read-only tool calls.
